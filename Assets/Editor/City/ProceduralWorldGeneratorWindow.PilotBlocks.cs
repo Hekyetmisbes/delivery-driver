@@ -46,7 +46,7 @@ namespace DeliveryDriver.EditorTools
         }
         [Serializable] private sealed class UrbanBlockReport
         {
-            public string sourceScene,sourceSha256,fingerprint,checkpoint,limitation;
+            public string sourceScene,sourceSha256,fingerprint,checkpoint,limitation,modelPolicy;
             public int originalBuildings,existingInfill,closedBlocks,measuredResidentialModels,proposedCourts,proposedHouses;
             public List<UrbanBlockDesign> blocks=new List<UrbanBlockDesign>();
         }
@@ -159,7 +159,7 @@ namespace DeliveryDriver.EditorTools
             return faces.Count==2&&faces.All(f=>Mathf.Abs(f.area-200f)<.01f)&&
                 BlockContainsRect(concave,new Rect(1,1,5,5))&&!BlockContainsRect(concave,new Rect(4,12,12,4));
         }
-        private static void PlanBlockDesign()
+        private static void PlanBlockDesign(UrbanBlockReport accepted=null, string acceptedPath=null)
         {
             Scene source=SceneManager.GetActiveScene();
             if(EditorApplication.isPlayingOrWillChangePlaymode||EditorApplication.isCompiling||PilotManualDriveWindow.HasLiveSession||
@@ -183,11 +183,16 @@ namespace DeliveryDriver.EditorTools
             Rect region=new Rect(Num(1)+1f,Num(2)+1f,Num(3)-2f,Num(4)-2f);
             if(!InfillFinite(region)||(Num(3)!=500f&&Num(3)!=375f)||Num(4)!=Num(3))throw new InvalidOperationException("Invalid district bounds.");
             string fingerprint=fp.Groups[1].Value,checkpoints=Path.Combine("Library","ProceduralWorldCheckpoints"),snapshot=null;
-            if(Directory.Exists(checkpoints))
+            if(accepted!=null&&(accepted.sourceScene!=source.path||accepted.sourceSha256!=InfillHash(source.path)||accepted.fingerprint!=fingerprint||
+                accepted.blocks==null||accepted.proposedCourts<1||accepted.proposedHouses<2||accepted.originalBuildings!=infill.originalBuildings||accepted.existingInfill!=infill.placed||
+                (!string.IsNullOrEmpty(accepted.modelPolicy)&&accepted.modelPolicy!="family-first-v1")))
+                throw new InvalidOperationException("BlockPlan source hash, evidence or policy mismatch.");
+            if(accepted!=null&&!string.IsNullOrEmpty(accepted.checkpoint)&&File.Exists(accepted.checkpoint))snapshot=accepted.checkpoint;
+            if(snapshot==null&&Directory.Exists(checkpoints))
                 snapshot=Directory.GetDirectories(checkpoints).Where(d=>Path.GetFileName(d).EndsWith(fingerprint.Substring(0,8),StringComparison.Ordinal))
                     .OrderByDescending(d=>d,StringComparer.Ordinal).Select(d=>Path.Combine(d,"final.json")).FirstOrDefault(File.Exists);
             if(snapshot==null)snapshot=EditorUtility.OpenFilePanel("Choose matching final.json",checkpoints,"json");
-            if(string.IsNullOrEmpty(snapshot))return;
+            if(string.IsNullOrEmpty(snapshot)){if(accepted!=null)throw new OperationCanceledException();return;}
             if(new FileInfo(snapshot).Length>150L*1024*1024)throw new InvalidOperationException("Preview checkpoint too large.");
             var plan=JsonUtility.FromJson<ProceduralWorldPlanner.PreviewSnapshot>(File.ReadAllText(snapshot));
             if(plan==null||plan.format!=1||plan.fingerprint!=fingerprint||plan.scenePath!="Assets/Scenes/GameScene.unity"||
@@ -289,7 +294,8 @@ namespace DeliveryDriver.EditorTools
                 models.Add(new PilotPrefab{path=item.name,asset=asset,bounds=b,scale=scale,width=w,depth=d});
             }
             string hash=InfillHash(source.path);
-            var report=new UrbanBlockReport{sourceScene=source.path,sourceSha256=hash,fingerprint=fingerprint,checkpoint=snapshot,
+            bool familyFirst=accepted==null||accepted.modelPolicy=="family-first-v1";
+            var report=new UrbanBlockReport{modelPolicy=familyFirst?"family-first-v1":null,sourceScene=source.path,sourceSha256=hash,fingerprint=fingerprint,checkpoint=snapshot,
                 originalBuildings=infill.originalBuildings,existingInfill=infill.placed,closedBlocks=faces.Count,
                 measuredResidentialModels=models.Count,limitation="Design proposals only; no constructed access, building, mesh, collider or driving validation. Closed whole-road faces only."};
             bool Free(BlockFace face,Rect r,int entranceA=-1,int entranceB=-1)
@@ -335,11 +341,21 @@ namespace DeliveryDriver.EditorTools
                 }
                 return true;
             }
+            if(accepted!=null&&(accepted.closedBlocks!=faces.Count||accepted.blocks.Count!=faces.Count||accepted.measuredResidentialModels!=models.Count))
+                throw new InvalidOperationException("BlockPlan face/catalogue scope changed.");
             foreach(var face in faces)
             {
                 var rec=new UrbanBlockDesign{number=report.blocks.Count+1,centerlineArea=face.area,boundary=face.polygon,
                     boundaryRoads=face.arcs.Select(a=>a.road.name).ToArray(),status="No screened residential court proposal"};
                 report.blocks.Add(rec);
+                UrbanBlockDesign requested=accepted==null?null:accepted.blocks[rec.number-1];
+                if(accepted!=null)
+                {
+                    if(requested==null||requested.number!=rec.number||Mathf.Abs(requested.centerlineArea-rec.centerlineArea)>.01f||
+                        requested.boundaryRoads==null||!requested.boundaryRoads.SequenceEqual(rec.boundaryRoads)||requested.boundary==null||
+                        !requested.boundary.SequenceEqual(rec.boundary))throw new InvalidOperationException("BlockPlan face changed: "+rec.number);
+                    if(requested.proposal?.houses==null||requested.proposal.houses.Count==0)continue;
+                }
                 if(face.area<10000f||models.Count==0){rec.status=face.area<10000f?"Small block: keep existing street frontage":"No measured residential model";continue;}
                 if(EditorUtility.DisplayCancelableProgressBar("V8.3 urban court design","Block "+rec.number,rec.number/(float)faces.Count))
                     throw new OperationCanceledException();
@@ -363,6 +379,8 @@ namespace DeliveryDriver.EditorTools
                             Mathf.Max(entryY,Mathf.Max(leftY,rightY))-Mathf.Min(entryY,Mathf.Min(leftY,rightY))>.02f)continue;
                         foreach(float length in new[]{60f,45f,30f})
                         {
+                            if(requested!=null&&(requested.proposal.entranceRoad!=arc.road.name||requested.proposal.length!=length||
+                                Vector2.Distance(PilotXZ(requested.proposal.sidewalkEntry),entry)>.001f))continue;
                             rec.checkedCourts++;
                             if(rec.checkedCourts%24==0&&EditorUtility.DisplayCancelableProgressBar("V8.3 urban court design",
                                 "Block "+rec.number+", candidates "+rec.checkedCourts,rec.number/(float)faces.Count))
@@ -382,14 +400,15 @@ namespace DeliveryDriver.EditorTools
                                 groundRelief=hi-lo,entryHeightDifference=Mathf.Abs(entryY-(hi+.02f)),entryTransitionLength=3f};
                             var used=new List<Rect>{stripBox};
                             var uses=new Dictionary<string,int>();
+                            var familyUses=new Dictionary<string,int>();
                             foreach(int side in new[]{-1,1})
                             {
                                 Vector2 outward=tangent*side;
                                 for(float station=14f;station<length-5f;station+=4f)
                                 {
                                     Vector2 anchor=start+inward*station;
-                                    foreach(var model in models.OrderBy(m=>uses.TryGetValue(m.path,out int n)?n:0)
-                                        .ThenByDescending(m=>m.width*m.depth).ThenBy(m=>m.path,StringComparer.Ordinal))
+                                    foreach(var model in models.OrderBy(m=>familyFirst&&familyUses.TryGetValue(CourtModelFamily(m.path),out int familyCount)?familyCount:0)
+                                        .ThenBy(m=>uses.TryGetValue(m.path,out int n)?n:0).ThenByDescending(m=>m.width*m.depth).ThenBy(m=>m.path,StringComparer.Ordinal))
                                     {
                                         if(station-model.width*.5f<5f||station+model.width*.5f>length-1f)continue;
                                         Vector2 footprintCenter=anchor+outward*(4.5f+model.depth*.5f);
@@ -412,15 +431,19 @@ namespace DeliveryDriver.EditorTools
                                             position=new Vector3(footprintCenter.x,bh1+.02f,footprintCenter.y)-offset,
                                             yaw=rot.eulerAngles.y,width=model.width,depth=model.depth,footprint=footprint,approach=branch,groundRelief=bh1-bh0});
                                         used.Add(padded);used.Add(branchBox);uses.TryGetValue(model.path,out int count);uses[model.path]=count+1;
+                                        string family=CourtModelFamily(model.path);familyUses.TryGetValue(family,out int fc);familyUses[family]=fc+1;
                                         break;
                                     }
                                 }
                             }
                             if(proposal.houses.Count>=2&&(best==null||proposal.houses.Count>best.houses.Count||
-                                (proposal.houses.Count==best.houses.Count&&proposal.length<best.length)))best=proposal;
+                                (proposal.houses.Count==best.houses.Count&&((familyFirst&&CourtFamilyCount(proposal)>CourtFamilyCount(best))||
+                                 ((!familyFirst||CourtFamilyCount(proposal)==CourtFamilyCount(best))&&proposal.length<best.length)))))best=proposal;
                         }
                     }
                 }
+                if(requested!=null&&(best==null||JsonUtility.ToJson(best)!=JsonUtility.ToJson(requested.proposal)))
+                    throw new InvalidOperationException("Accepted court no longer reproduces exactly in block "+rec.number+"; no scene created.");
                 if(best!=null)
                 {
                     rec.proposal=best;rec.status="Screened local residential court design, physical build pending";
@@ -431,6 +454,29 @@ namespace DeliveryDriver.EditorTools
             }
             if(source.isDirty||SceneManager.GetActiveScene()!=source||SceneManager.sceneCount!=1||InfillHash(source.path)!=hash)
                 throw new InvalidOperationException("Source changed during read-only design.");
+            if(accepted!=null)
+            {
+                if(report.proposedCourts!=accepted.proposedCourts||report.proposedHouses!=accepted.proposedHouses)
+                    throw new InvalidOperationException("Accepted court totals changed.");
+                // The short seam is intentionally adjacent to the entrance sidewalk only.
+                // Recheck all other actual paved meshes and reserved/occupied footprints before building.
+                foreach(var b in report.blocks.Where(x=>x.proposal!=null&&x.proposal.houses.Count>0))
+                {
+                    var p=b.proposal;var entry=PilotXZ(p.sidewalkEntry);var inward=(PilotXZ(p.axisEnd)-entry).normalized;
+                    var across=new Vector2(-inward.y,inward.x);var mid=entry+inward*.175f;
+                    var local=new Rect(-1.5f,-.175f,3f,.35f);Vector2 Local(Vector2 q)=>new Vector2(Vector2.Dot(q-mid,across),Vector2.Dot(q-mid,inward));
+                    var allowed=roads.Single(r=>r.name==p.entranceRoad).transform.Find("Sidewalks");
+                    foreach(var f in roadRoot.GetComponentsInChildren<MeshFilter>(false))
+                    {
+                        if(f.transform==allowed||f.sharedMesh==null)continue;
+                        var verts=f.sharedMesh.vertices.Select(v=>Local(PilotXZ(f.transform.TransformPoint(v)))).ToArray();var ids=f.sharedMesh.triangles;
+                        for(int i=0;i<ids.Length;i+=3)if(PilotTriangleOverlapsRect(verts[ids[i]],verts[ids[i+1]],verts[ids[i+2]],local))
+                            throw new InvalidOperationException("Court entry seam overlaps non-entrance pavement: "+f.name);
+                    }
+                }
+                BuildAcceptedCourts(source,dir,region,report,acceptedPath,infill,evidence);
+                return;
+            }
             string output=dir+"/BlockPlan_"+DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,8)+".json";
             File.WriteAllText(output,JsonUtility.ToJson(report,true));AssetDatabase.ImportAsset(output);
             displayedBlocks=report;SceneView.duringSceneGui+=DrawBlockDesign;SceneView.RepaintAll();
@@ -443,6 +489,8 @@ namespace DeliveryDriver.EditorTools
             Selection.activeObject=AssetDatabase.LoadAssetAtPath<TextAsset>(output);
             if(Selection.activeObject!=null)EditorGUIUtility.PingObject(Selection.activeObject);
         }
+        private static string CourtModelFamily(string path)=>Regex.Replace(Path.GetFileNameWithoutExtension(path),@"_color\d+$","",RegexOptions.IgnoreCase);
+        private static int CourtFamilyCount(CourtProposal p)=>p.houses.Select(h=>CourtModelFamily(h.prefab)).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         private static void DrawBlockDesign(SceneView view)
         {
             var report=displayedBlocks;
