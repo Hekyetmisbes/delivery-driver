@@ -63,11 +63,14 @@ namespace DeliveryDriver.EditorTools
             finally{EditorUtility.ClearProgressBar();}
         }
 
-        private static PhysicalCourtReport ReadUrbanLinkSource(Scene source,string dir,out PhysicalCourtReport middle,out PhysicalCourtReport first)
+        private static PhysicalCourtReport ReadUrbanLinkSource(Scene source,string dir,out PhysicalCourtReport middle,out PhysicalCourtReport first)=>
+            ReadUrbanLinkSource(source.path,dir,out middle,out first);
+
+        private static PhysicalCourtReport ReadUrbanLinkSource(string scenePath,string dir,out PhysicalCourtReport middle,out PhysicalCourtReport first)
         {
-            string path=dir+"/UrbanReport_"+source.name.Substring("UrbanPilot_".Length)+".json";
+            string path=dir+"/UrbanReport_"+Path.GetFileNameWithoutExtension(scenePath).Substring("UrbanPilot_".Length)+".json";
             var r=JsonUtility.FromJson<PhysicalCourtReport>(File.ReadAllText(path));
-            if(r==null||r.scene!=source.path||string.IsNullOrEmpty(r.sourceScene)||
+            if(r==null||r.scene!=scenePath||string.IsNullOrEmpty(r.sourceScene)||
                 !r.sourceScene.StartsWith(dir+"/NeighborhoodPilot_",StringComparison.Ordinal)||
                 !File.Exists(r.sourceScene)||InfillHash(r.sourceScene)!=r.sourceSha256||
                 string.IsNullOrEmpty(r.blockPlan)||!r.blockPlan.StartsWith(dir+"/UrbanPlan_",StringComparison.Ordinal)||
