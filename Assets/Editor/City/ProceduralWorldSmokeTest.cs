@@ -211,6 +211,7 @@ namespace DeliveryDriver.EditorTools
                     new Vector3(5,0,5),new Vector3(0,0,5)},4f);}
                 catch(InvalidOperationException){tightLoopRejected=true;}
                 Require(tightLoopRejected,"Overlapping vehicle turn fillets accepted.");
+                Require(ProceduralWorldGeneratorWindow.PilotBlockDesignSmoke(),"Closed urban block extraction or concave containment failed.");
                 var parkDistrict=new Rect(-725f,-2850f,498f,498f);
                 Require(!ProceduralWorldPilotDecoration.TryClipPark(new Rect(-229.41f,-2935.50f,159.33f,161.79f),parkDistrict,out _)&&
                     ProceduralWorldPilotDecoration.TryClipPark(new Rect(-717.76f,-2935.21f,233.22f,161.20f),parkDistrict,out Rect parkPortion)&&
