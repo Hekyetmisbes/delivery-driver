@@ -335,17 +335,19 @@ namespace DeliveryDriver.EditorTools
             }
             return null;
         }
-        private static void Check(bool dynamicTest=false,bool loopTest=false,bool manualTest=false)
+        private static void Check(bool dynamicTest=false,bool loopTest=false,bool manualTest=false,bool wide=false)
         {
             var scene=SceneManager.GetActiveScene();
             if(PilotManualDriveWindow.HasLiveSession)
                 throw new InvalidOperationException("Close the active pilot manual drive session first.");
             if(EditorApplication.isPlayingOrWillChangePlaymode||EditorApplication.isCompiling||
                 SceneManager.sceneCount!=1||scene.isDirty||!scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_",StringComparison.Ordinal)||
-                scene.name!="PhysicalPilot")
-                throw new InvalidOperationException("Open only a saved, unchanged V7.4 building pilot scene in Edit Mode.");
+                (wide?!scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal):scene.name!="PhysicalPilot"))
+                throw new InvalidOperationException(wide?"Open only the clean saved V9.0-audited MixedUsePilot in Edit Mode.":"Open only a saved, unchanged V7.4 building pilot scene in Edit Mode.");
+            Action verifyEvidence=wide?ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(scene):null;
+            if(wide&&verifyEvidence==null)return;
             string reportPath=Path.Combine(Path.GetDirectoryName(scene.path),"PilotReport.txt");
-            if(!File.Exists(reportPath)||!File.ReadAllText(reportPath).StartsWith("V7.4 PHYSICAL BUILDING PILOT PASS: "+scene.path+";",StringComparison.Ordinal))
+            if(!wide&&(!File.Exists(reportPath)||!File.ReadAllText(reportPath).StartsWith("V7.4 PHYSICAL BUILDING PILOT PASS: "+scene.path+";",StringComparison.Ordinal)))
                 throw new InvalidOperationException("Saved building pilot PASS report required.");
             var root=scene.GetRootGameObjects().SingleOrDefault(o=>o.name=="PW Physical Pilot - Neighborhood and Buildings");
             if(root==null)throw new InvalidOperationException("Expected generated pilot root missing.");
@@ -366,7 +368,8 @@ namespace DeliveryDriver.EditorTools
             // Exact original first, then progressively simplify redundant
             // dense samples on each edge, keeping junction positions fixed.
             // No radius, vehicle clearance or collider guard is relaxed.
-            foreach(var cycle in cycles.Take(24))
+            var candidates=wide?cycles.OrderByDescending(c=>c.roads.Sum(r=>r.GetTotalLength())).ToList():cycles;
+            foreach(var cycle in candidates.Take(24))
             {
                 string names=string.Join(", ",cycle.roads.Select(r=>r.name));
                 var original=Anchors(cycle,0f);
@@ -382,10 +385,14 @@ namespace DeliveryDriver.EditorTools
                     try{path=RoundedLoop(anchors,car.radius);}
                     catch(InvalidOperationException ex){failures.Add(names+" ["+label+"]: "+ex.Message);continue;}
                     constructed++;
+                    if(wide&&!TryPilotStraight(path,out _,out _))
+                    {failures.Add(names+" ["+label+"]: wide test requires 45m verified straight spawn corridor.");continue;}
                     string issue=CheckRoute(path,car,asphalt,ground,out int rays,out float length,out float spread,
                         out float nominalClearance,out float compressedClearance);
                     if(issue!=null){failures.Add(names+" ["+label+"]: "+issue);continue;}
-                    Debug.Log("[ProceduralWorld] V7.5 MINIVAN STATIC LOOP PASS: "+scene.path+
+                    if(wide&&length>1200f){failures.Add(names+" ["+label+"]: wide lap exceeds 1200m bounded test.");continue;}
+                    verifyEvidence?.Invoke();
+                    Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MINIVAN STATIC LOOP PASS: ":"[ProceduralWorld] V7.5 MINIVAN STATIC LOOP PASS: ")+scene.path+
                         "; prefab "+PrefabPath+"; body "+car.size.ToString("F2")+" m, wheelbase "+car.wheelbase.ToString("F2")+
                         " m, conservative turn radius "+car.radius.ToString("F2")+" m; closed route "+length.ToString("F1")+
                         " m, "+cycle.roads.Count+" roads, "+path.Count+" poses, "+rays+" asphalt probes, max wheel height spread "+
@@ -395,7 +402,8 @@ namespace DeliveryDriver.EditorTools
                         "; "+label+"; candidates tried/constructed "+trials+"/"+constructed+
                         "; route "+names+". Nominal upright static geometry only; compressed-envelope clearance is diagnostic, negative means potential bottoming. "+
                         "Not loaded equilibrium, lane routing, dynamic steering, braking, suspension, traffic or driving PASS. No scene/save changes.");
-                    if(dynamicTest)RunIsolatedDynamics(scene,root,car,path,asphalt,loopTest,manualTest);
+                    if(wide)Debug.Log("[ProceduralWorld] V9.1 SELECTED ROUTE: "+cycle.roads.Count+"/"+roads.Count+" road segments, "+length.ToString("F1")+" m; longest graph candidates first, not exhaustive. Full Generate locked.");
+                    if(dynamicTest)RunIsolatedDynamics(scene,root,car,path,asphalt,loopTest,manualTest,wide,verifyEvidence);
                     else
                     {
                         var view=SceneView.lastActiveSceneView;
@@ -404,7 +412,7 @@ namespace DeliveryDriver.EditorTools
                     return;
                 }
             }
-            throw new InvalidOperationException("V7.5 MINIVAN STATIC LOOP BLOCKED: candidates tried/constructed "+
+            throw new InvalidOperationException((wide?"V9.1 WIDE MINIVAN STATIC LOOP BLOCKED: candidates tried/constructed ":"V7.5 MINIVAN STATIC LOOP BLOCKED: candidates tried/constructed ")+
                 trials+"/"+constructed+"; "+string.Join(" | ",failures)+". No road geometry changed; no Play Mode performed.");
         }
     }

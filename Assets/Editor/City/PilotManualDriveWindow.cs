@@ -24,13 +24,13 @@ namespace DeliveryDriver.EditorTools
         private Func<string> report;
         private Action cleanup;
         private readonly HashSet<KeyCode> keys=new HashSet<KeyCode>();
-        private bool running,follow=true,showRoute=true;
+        private bool running,follow=true,showRoute=true,wideDrive,chaseView;
         private double lastTime,accumulator,nextRepaint;
         private string lastReport="",status="No session. Open the pilot manual drive menu.";
         private const float FixedStep=.02f;
 
         internal static void OpenSession(Scene source,Rigidbody body,WheelCollider[] wheels,Vector3 center,Vector3 size,
-            List<Vector3> path,Action<float,float,bool> simulate,Func<string> report,Action cleanup)
+            List<Vector3> path,Action<float,float,bool> simulate,Func<string> report,Action cleanup,bool wide=false)
         {
             if(HasLiveSession)throw new InvalidOperationException("A manual drive session is already open.");
             var window=GetWindow<PilotManualDriveWindow>("Pilot Manual Drive");
@@ -38,6 +38,7 @@ namespace DeliveryDriver.EditorTools
             {
                 window.source=source;window.body=body;window.wheels=wheels;window.boxCenter=center;window.boxSize=size;
                 window.route=path.ToArray();window.simulate=simulate;window.report=report;window.cleanup=cleanup;
+                window.wideDrive=wide;window.chaseView=wide;
                 window.running=false;window.keys.Clear();window.lastTime=EditorApplication.timeSinceStartup;
                 window.accumulator=0;window.lastReport=report();window.status="Ready. Click Resume and keep this window focused.";
                 window.minSize=new Vector2(330,260);
@@ -49,7 +50,7 @@ namespace DeliveryDriver.EditorTools
                 SceneView.duringSceneGui+=window.DrawScene;
                 window.Show();window.Focus();
                 var view=SceneView.lastActiveSceneView;
-                if(view!=null){view.pivot=body.position;view.size=18f;view.Repaint();}
+                if(view!=null){view.size=18f;window.FollowBody(view);}
             }
             catch
             {
@@ -62,7 +63,7 @@ namespace DeliveryDriver.EditorTools
 
         private void OnGUI()
         {
-            EditorGUILayout.LabelField("V7.8 — Manual pilot drive",EditorStyles.boldLabel);
+            EditorGUILayout.LabelField(wideDrive?"V9.1 — Wide district manual drive":"V7.8 — Manual pilot drive",EditorStyles.boldLabel);
             EditorGUILayout.HelpBox("Keep a Scene View visible next to this window. The yellow vehicle is the native physics rig's actual box and wheel pose; the city is the existing saved scene. W/up gas, A/D or left/right steering, S/down/Space brake. Forward only; no normal Play Mode.",MessageType.Info);
             EditorGUILayout.LabelField(status,EditorStyles.wordWrappedLabel);
             bool active=HasLiveSession&&live==this;
@@ -78,6 +79,7 @@ namespace DeliveryDriver.EditorTools
                 EditorGUILayout.EndHorizontal();
                 follow=EditorGUILayout.Toggle("Follow vehicle in Scene View",follow);
                 showRoute=EditorGUILayout.Toggle("Show verified route",showRoute);
+                if(wideDrive)chaseView=EditorGUILayout.Toggle("Low chase view",chaseView);
             }
             EditorGUILayout.Space();
             EditorGUILayout.LabelField("Live measurements",EditorStyles.boldLabel);
@@ -128,15 +130,29 @@ namespace DeliveryDriver.EditorTools
                 {
                     nextRepaint=now+.05;lastReport=report();Repaint();
                     var view=SceneView.lastActiveSceneView;
-                    if(view!=null&&follow){view.pivot=body.position;view.Repaint();}
+                    if(view!=null&&follow)FollowBody(view);
                     else SceneView.RepaintAll();
                 }
             }
             catch(Exception ex)
             {
-                Debug.LogError("[ProceduralWorld] V7.8 MANUAL DRIVE STOPPED: "+ex.Message);
+                Debug.LogError((wideDrive?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE STOPPED: ":"[ProceduralWorld] V7.8 MANUAL DRIVE STOPPED: ")+ex.Message);
                 EndSession("Stopped by physics guard: "+ex.Message);
             }
+        }
+        private void FollowBody(SceneView view)
+        {
+            if(wideDrive&&chaseView)
+            {
+                var forward=body.rotation*Vector3.forward;forward.y=0f;
+                if(forward.sqrMagnitude>.01f)
+                {
+                    forward.Normalize();view.orthographic=false;view.drawGizmos=false;
+                    view.LookAtDirect(body.position+forward*3f+Vector3.up*1.2f,Quaternion.LookRotation(forward+Vector3.down*.18f),6f);
+                }
+            }
+            else{view.pivot=body.position;if(wideDrive)view.size=18f;}
+            view.Repaint();
         }
         private void DrawScene(SceneView view)
         {

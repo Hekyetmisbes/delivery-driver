@@ -266,6 +266,87 @@ namespace DeliveryDriver.EditorTools
             Selection.activeObject=AssetDatabase.LoadAssetAtPath<TextAsset>(output);
         }
 
+
+        // V9.1 consumes the saved V9.0 proof; no re-audit or source mutation.
+        // A matching scene hash is mandatory, and relevant input files are
+        // protected for the whole isolated session.
+        internal static Action RequireWideDriveEvidence(Scene scene)
+        {
+            if(!scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_Wide_",StringComparison.Ordinal)||
+                !scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal)||scene.isDirty)
+                throw new InvalidOperationException("Expected saved wide MixedUsePilot.");
+            string dir=Path.GetDirectoryName(scene.path).Replace('\\','/'),hash=InfillHash(scene.path);
+            string chosen=AssetDatabase.GetAssetPath(Selection.activeObject);
+            if(string.IsNullOrEmpty(chosen)||!chosen.StartsWith(dir+"/DistrictAudit_",StringComparison.Ordinal)||!chosen.EndsWith(".json",StringComparison.Ordinal))
+            {
+                // Automatically reuse a matching audit when one exists.
+                chosen=Directory.GetFiles(dir,"DistrictAudit_*.json").OrderByDescending(x=>x,StringComparer.Ordinal)
+                    .Select(x=>x.Replace('\\','/')).FirstOrDefault(x=>
+                    {
+                        try{var r=JsonUtility.FromJson<DistrictAuditReport>(File.ReadAllText(x));return r!=null&&r.sourceScene==scene.path&&r.sourceSha256==hash;}
+                        catch(Exception){return false;}
+                    });
+                if(string.IsNullOrEmpty(chosen))throw new InvalidOperationException("Run V9.0 Audit Final Mixed Use District first.");
+            }
+            var audit=JsonUtility.FromJson<DistrictAuditReport>(File.ReadAllText(chosen));
+            if(audit==null||audit.sourceScene!=scene.path||audit.sourceSha256!=hash||audit.roadComponents!=1||
+                audit.cycleRank<1||audit.roadGraphNodes<3||audit.roads<3||audit.buildings<1||audit.props<0||
+                !LandscapeFinite(audit.roadLength)||audit.roadLength<=0||audit.shopApproachProbes<1||
+                string.IsNullOrEmpty(audit.checkpoint)||!File.Exists(audit.checkpoint))
+                throw new InvalidOperationException("Matching V9.0 connected district audit and checkpoint required.");
+            var shops=ReadDistrictMixed(scene,dir,out string mixedPlan,out string mixedReport);
+            var land=ReadMixedLandscape(shops.sourceScene,dir,out string landscapePlan,out string landscapeReport);
+            var links=ReadLandscapeLinks(land.sourceScene,dir,out string linkPlan,out string linkReport);
+            var last=ReadUrbanLinkSource(links.sourceScene,dir,out var middle,out var first);
+            var reports=new[]{first,middle,last};
+            if(audit.fingerprint!=shops.fingerprint||shops.fingerprint!=land.fingerprint||land.fingerprint!=links.fingerprint||
+                links.fingerprint!=last.fingerprint||audit.buildings!=shops.totalBuildings||audit.props!=shops.retainedProps||
+                audit.roads!=shops.roads||audit.courts!=shops.courts||audit.links!=shops.links||
+                audit.accessMeshes!=first.originalBuildings+first.existingInfill+shops.retainedCourtAccessMeshes+shops.accessMeshes||
+                audit.shopApproachProbes!=shops.approachProbes||
+                land.linkReport!=linkReport||land.linkReportSha256!=InfillHash(linkReport)||
+                land.buildings!=shops.retainedBuildings||land.existingProps+land.props.Count!=shops.retainedProps||
+                land.existingCourts!=shops.courts||land.existingLinks!=shops.links)
+                throw new InvalidOperationException("District audit and prior physical evidence differ.");
+            var checkpoint=JsonUtility.FromJson<ProceduralWorldPlanner.PreviewSnapshot>(File.ReadAllText(audit.checkpoint));
+            if(checkpoint==null||checkpoint.format!=1||checkpoint.fingerprint!=audit.fingerprint||
+                checkpoint.scenePath!="Assets/Scenes/GameScene.unity")
+                throw new InvalidOperationException("District checkpoint identity differs.");
+            var root=scene.GetRootGameObjects().Single(o=>o.name=="PW Physical Pilot - Neighborhood and Buildings");
+            var roads=root.GetComponentsInChildren<SplineRoad>(false);
+            if(roads.Length!=audit.roads||roads.Any(r=>!r.IsUsable||r.startIntersection==null||r.endIntersection==null))
+                throw new InvalidOperationException("Audited road graph differs.");
+            var nodes=roads.SelectMany(r=>new[]{r.startIntersection,r.endIntersection}).GroupBy(n=>n).ToArray();
+            if(nodes.Length!=audit.roadGraphNodes||nodes.Count(g=>g.Count()==1)!=audit.roadDeadEnds||
+                Mathf.Abs(roads.Sum(r=>r.GetTotalLength())-audit.roadLength)>.05f||
+                root.GetComponentsInChildren<Collider>(false).Count(c=>c.enabled)!=audit.enabledColliderCount||
+                root.GetComponentsInChildren<Renderer>(false).Count(r=>r.enabled)!=audit.rendererCount)
+                throw new InvalidOperationException("Audited physical inventory differs.");
+            string infillPath=dir+"/InfillReport_"+Path.GetFileNameWithoutExtension(first.sourceScene).Substring("DensePilot_".Length)+".json";
+            var files=reports.SelectMany((r,i)=>new[]{r.sourceScene,r.blockPlan,dir+"/"+new[]{"CourtReport_","NeighborhoodReport_","UrbanReport_"}[i]+
+                Path.GetFileNameWithoutExtension(r.scene).Substring(new[]{"CourtPilot_","NeighborhoodPilot_","UrbanPilot_"}[i].Length)+".json"})
+                .Concat(new[]{scene.path,chosen,audit.checkpoint,shops.sourceScene,land.sourceScene,links.sourceScene,mixedPlan,mixedReport,
+                    landscapePlan,landscapeReport,linkPlan,linkReport,infillPath,dir+"/PilotReport.txt"})
+                .Distinct().ToDictionary(x=>x,x=>InfillHash(x));
+            // Watch shared geometry too; no asset is cloned or saved by the gate.
+            var assets=root.GetComponentsInChildren<MeshFilter>(false).Select(x=>(UnityEngine.Object)x.sharedMesh)
+                .Concat(root.GetComponentsInChildren<MeshCollider>(false).Select(x=>(UnityEngine.Object)x.sharedMesh))
+                .Concat(root.GetComponentsInChildren<TerrainCollider>(false).Select(x=>(UnityEngine.Object)x.terrainData))
+                .Where(x=>x!=null).Distinct().ToArray();
+            if(assets.Any(x=>!AssetDatabase.Contains(x)||EditorUtility.IsDirty(x)))
+                throw new InvalidOperationException("Audited shared geometry must be persisted and clean.");
+            void Verify()
+            {
+                if(!scene.IsValid()||!scene.isLoaded||scene.isDirty||SceneManager.sceneCount!=1||SceneManager.GetActiveScene()!=scene||
+                    files.Any(x=>InfillHash(x.Key)!=x.Value)||assets.Any(x=>x==null||EditorUtility.IsDirty(x)))
+                    throw new InvalidOperationException("Wide drive source, evidence or shared geometry changed.");
+            }
+            Verify();
+            Debug.Log("[ProceduralWorld] V9.1 WIDE DRIVE EVIDENCE READY: "+chosen+"; matching audited source, "+audit.roads+
+                " roads, "+audit.buildings+" buildings, "+audit.enabledColliderCount+" enabled colliders. Full Generate locked.");
+            return Verify;
+        }
+
         [MenuItem("Tools/Delivery Driver/City/Next District Review View",false,18)]
         private static void NextDistrictReviewView()
         {

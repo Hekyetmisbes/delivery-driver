@@ -215,9 +215,11 @@ namespace DeliveryDriver.EditorTools
                 throw new InvalidOperationException("Missing vehicle setting "+key);
             return p.floatValue;
         }
-        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false)
+        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null)
         {
             if(loopTest&&manualTest)throw new InvalidOperationException("Choose either automated loop or manual drive.");
+            if(wide&&verifyEvidence==null)throw new InvalidOperationException("Wide district evidence required.");
+            verifyEvidence?.Invoke();
             if(!TryPilotStraight(path,out Vector3 start,out Vector3 forward))
                 throw new InvalidOperationException("V7.6 physics test requires 45m verified straight route; no simulation performed.");
             if(source.isDirty||SceneManager.sceneCount!=1||SceneManager.GetActiveScene()!=source)
@@ -474,14 +476,15 @@ namespace DeliveryDriver.EditorTools
                         if(local.IsValid()&&!EditorSceneManager.ClosePreviewScene(local))
                             throw new InvalidOperationException("Could not close manual physics preview scene. Restart the editor without saving temporary changes.");
                         local=default;
-                        Debug.Log("[ProceduralWorld] V7.8 MANUAL DRIVE SESSION ENDED: "+source.path+"; "+stats.Summary()+
+                        verifyEvidence?.Invoke();
+                        Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE SESSION ENDED: ":"[ProceduralWorld] V7.8 MANUAL DRIVE SESSION ENDED: ")+source.path+"; "+stats.Summary()+
                             ", peak steering "+stats.maxSteer.ToString("F1")+" deg; temporary preview closed. "+
                             "Source still clean: "+(source.IsValid()&&source.isLoaded&&!source.isDirty)+
                             ". No automated manual-driving PASS, no scene save by tool.");
                     }
-                    PilotManualDriveWindow.OpenSession(source,rb,wheels,car.center,car.size,path,ManualStep,ManualReport,CloseManual);
+                    PilotManualDriveWindow.OpenSession(source,rb,wheels,car.center,car.size,path,ManualStep,ManualReport,CloseManual,wide);
                     sessionTransferred=true;
-                    Debug.Log("[ProceduralWorld] V7.8 MANUAL DRIVE READY: "+source.path+
+                    Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE READY: ":"[ProceduralWorld] V7.8 MANUAL DRIVE READY: ")+source.path+
                         "; settled native 1500kg rig, clearance "+stats.settledClearance.ToString("F3")+
                         " m; temporary local physics; manual W/A/D, S/Space brake. No Play Mode, no CarController or save initialization.");
                     return;
@@ -490,7 +493,9 @@ namespace DeliveryDriver.EditorTools
                 {
                     originStation=tracker.Progress;stats.routeProgress=0f;
                     stats.phase="closed loop";
-                    for(int i=0;i<24000&&stats.routeProgress<stats.routeLength;i++)
+                    // Wide lap only: larger bounded time budget, same physical and speed guards.
+                    int maxSteps=wide?Mathf.Clamp(Mathf.CeilToInt(stats.routeLength/(1.15f*Step))+1500,24000,60000):24000;
+                    for(int i=0;i<maxSteps&&stats.routeProgress<stats.routeLength;i++)
                     {
                         float station=tracker.Progress;
                         bool curve=tracker.CurveAhead(station);
@@ -550,7 +555,7 @@ namespace DeliveryDriver.EditorTools
                 if(stats.stableSteps<25||stats.stopDistance<-.1f||stats.stopDistance>10f)
                     throw new InvalidOperationException("Minivan failed bounded braking and stop.");
                 if(source.isDirty||source.GetPhysicsScene().Equals(physics))throw new InvalidOperationException("Source isolation changed during test.");
-                result="[ProceduralWorld] "+(loopTest?"V7.7 MINIVAN ISOLATED CLOSED LOOP PHYSICS PASS: ":"V7.6 MINIVAN ISOLATED STRAIGHT PHYSICS PASS: ")+source.path+
+                result="[ProceduralWorld] "+(wide?"V9.1 WIDE MINIVAN ISOLATED CLOSED LOOP PHYSICS PASS: ":loopTest?"V7.7 MINIVAN ISOLATED CLOSED LOOP PHYSICS PASS: ":"V7.6 MINIVAN ISOLATED STRAIGHT PHYSICS PASS: ")+source.path+
                     "; native wheel rig "+TestMass.ToString("F0")+" kg, original spring/damper/friction, copied static colliders "+copies.Count+
                     "; "+stats.Summary()+", forward speed peak "+(stats.maxForwardSpeed*3.6f).ToString("F2")+
                     " km/h, settled clearance "+stats.settledClearance.ToString("F3")+" m, braking distance "+
@@ -559,7 +564,7 @@ namespace DeliveryDriver.EditorTools
                     "Actual simulated acceleration and stop only. No CarController update, cargo, full loop, user driving or traffic certification.");
             }
             catch(OperationCanceledException){throw;}
-            catch(Exception ex){throw new InvalidOperationException((manualTest?"V7.8 MANUAL DRIVE SETUP BLOCKED: ":
+            catch(Exception ex){throw new InvalidOperationException((wide?(manualTest?"V9.1 WIDE MANUAL DRIVE SETUP BLOCKED: ":"V9.1 WIDE MINIVAN PHYSICS BLOCKED: "):manualTest?"V7.8 MANUAL DRIVE SETUP BLOCKED: ":
                 loopTest?"V7.7 MINIVAN ISOLATED CLOSED LOOP PHYSICS BLOCKED: ":
                 "V7.6 MINIVAN ISOLATED PHYSICS BLOCKED: ")+stats.Summary()+"; "+ex.Message,ex);}
             finally
@@ -577,8 +582,9 @@ namespace DeliveryDriver.EditorTools
                 }
                 if(!closed||source.isDirty||SceneManager.GetActiveScene()!=source||SceneManager.sceneCount!=1)
                     throw new InvalidOperationException("Physics test cleanup did not restore the original clean source scene. Do not save unexpected changes.");
+                if(!sessionTransferred)verifyEvidence?.Invoke();
             }
-            if(result!=null)Debug.Log(result+" Temporary scenes closed; source unchanged, no Play Mode or save changes.");
+            if(result!=null)Debug.Log(result+" Temporary scenes closed; source unchanged, no Play Mode or save changes."+(wide?" Full Generate locked.":""));
         }
     }
 }
