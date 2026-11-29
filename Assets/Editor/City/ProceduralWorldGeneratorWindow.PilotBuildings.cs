@@ -137,6 +137,11 @@ namespace DeliveryDriver.EditorTools
         private bool TryPlanPilotApproach(Vector2 start,Vector2 end,Vector2 right,float facadeY,float roadY,
             Collider sidewalk,TerrainCollider terrain,Rect region,out PilotApproach approach,out string reason)
         {
+            return TryPlanPilotApproachWithGrade(start,end,right,facadeY,roadY,sidewalk,terrain,region,settings.parcelAccessGrade,out approach,out reason);
+        }
+        private static bool TryPlanPilotApproachWithGrade(Vector2 start,Vector2 end,Vector2 right,float facadeY,float roadY,
+            Collider sidewalk,TerrainCollider terrain,Rect region,float gradeLimit,out PilotApproach approach,out string reason)
+        {
             approach=null;reason="Approach mesh could not be planned";
             const float half=.6f;
             float length=Vector2.Distance(start,end);
@@ -170,7 +175,7 @@ namespace DeliveryDriver.EditorTools
                 int a=i*3+c,b=a+1,d=a+3,e=d+1;
                 Tri(a,b,d);Tri(b,e,d);
             }
-            if(grade>settings.parcelAccessGrade+.001f){reason="Constructed approach grade exceeds limit: "+(grade*100f).ToString("F1")+"%";return false;}
+            if(grade>gradeLimit+.001f){reason="Constructed approach grade exceeds limit: "+(grade*100f).ToString("F1")+"%";return false;}
             for(int i=0;i<tris.Count;i+=3)
             {
                 Vector3 a=top[tris[i]],b=top[tris[i+1]],c=top[tris[i+2]];
@@ -182,7 +187,7 @@ namespace DeliveryDriver.EditorTools
                 bounds=PilotBox(top.Select(PilotXZ)),sidewalk=sidewalk};
             reason=null;return true;
         }
-        private void BuildPilotApproach(Scene test,Transform root,Material material,PilotApproach approach,int lot)
+        private static void BuildPilotApproach(Scene test,Transform root,Material material,PilotApproach approach,int lot)
         {
             var obj=NewRoot(test,"Pedestrian approach "+lot.ToString("D3"),root);
             var vertices=approach.top.Concat(approach.bottom).Select(obj.transform.InverseTransformPoint).ToArray();
