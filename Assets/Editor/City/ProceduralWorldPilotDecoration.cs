@@ -16,7 +16,7 @@ namespace DeliveryDriver.EditorTools
 {
     // Decorate a separate saved pilot scene copy. Never edit the plan,
     // source scene, road meshes, terrain data or third-party prefab assets.
-    internal static class ProceduralWorldPilotDecoration
+    internal static partial class ProceduralWorldPilotDecoration
     {
         private const string Menu="Tools/Delivery Driver/City/Decorate Saved Wide Pilot";
         private const string Catalogue="Assets/ThirdParty/LowPolyCity/Prefab/";
