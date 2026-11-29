@@ -333,6 +333,9 @@ namespace DeliveryDriver.EditorTools
                 }
                 SimpleRoadPlacementTool.BakePlannedRoads(paths,junctionParents,detected.sea,
                     settings.width,settings.sidewalk,settings.seaY,asphalt,sidewalk,markings);
+                // New wide pilots only: remove same-level foreign asphalt/curb
+                // intersections at shared degree-two nodes before persistence.
+                if(wide)ApplyNewWideCurbRepair(paths.Keys.ToArray());
                 foreach(var filter in root.GetComponentsInChildren<MeshFilter>(true))
                     if(filter.sharedMesh!=null&&!AssetDatabase.Contains(filter.sharedMesh))looseMeshes.Add(filter.sharedMesh);
 
