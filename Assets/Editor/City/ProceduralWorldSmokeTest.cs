@@ -211,6 +211,13 @@ namespace DeliveryDriver.EditorTools
                     new Vector3(5,0,5),new Vector3(0,0,5)},4f);}
                 catch(InvalidOperationException){tightLoopRejected=true;}
                 Require(tightLoopRejected,"Overlapping vehicle turn fillets accepted.");
+                var parkDistrict=new Rect(-725f,-2850f,498f,498f);
+                Require(!ProceduralWorldPilotDecoration.TryClipPark(new Rect(-229.41f,-2935.50f,159.33f,161.79f),parkDistrict,out _)&&
+                    ProceduralWorldPilotDecoration.TryClipPark(new Rect(-717.76f,-2935.21f,233.22f,161.20f),parkDistrict,out Rect parkPortion)&&
+                    Mathf.Abs(parkPortion.width-233.22f)<.01f&&Mathf.Abs(parkPortion.height-75.99f)<.01f&&
+                    !ProceduralWorldPilotDecoration.TryClipPark(new Rect(10f,10f,20f,20f),parkDistrict,out _)&&
+                    ProceduralWorldPilotDecoration.TryClipPark(new Rect(-700f,-2800f,20f,20f),parkDistrict,out Rect wholePark)&&
+                    wholePark==new Rect(-700f,-2800f,20f,20f),"Park clipping must preserve only useful contained reservation portions.");
                 var trackerFixture=ProceduralWorldPilotDriveCheck.RoundedLoop(new List<Vector3>{Vector3.zero,new Vector3(20,0,0),
                     new Vector3(20,0,20),new Vector3(0,0,20)},4f);
                 var tracker=new ProceduralWorldPilotDriveCheck.PilotLoopTracker(trackerFixture);

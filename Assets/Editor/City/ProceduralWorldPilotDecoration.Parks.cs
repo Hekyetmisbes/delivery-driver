@@ -17,14 +17,16 @@ namespace DeliveryDriver.EditorTools
         [Serializable] private sealed class ParkRecord
         {
             public string kind,district,reason;
-            public Rect bounds;
-            public bool built;
+            public Rect reservationBounds,bounds;
+            public bool built,clipped;
+            public float reservationArea,builtArea,builtFraction,physicalInset;
             public int groundProbes,trees,benches;
         }
         [Serializable] private sealed class ParkReport
         {
             public string sourceScene,scene,fingerprint;
-            public int intersecting,contained,built,trees,benches;
+            public int intersecting,contained,clippedEligible,built,clippedBuilt,trees,benches;
+            public float builtArea;
             public List<ParkRecord> records=new List<ParkRecord>();
         }
         [MenuItem(ParkMenu,false,7)]
@@ -39,6 +41,15 @@ namespace DeliveryDriver.EditorTools
         private static bool CanRunParks()=>CanRun();
         private static bool FiniteRect(Rect r)=>r.width>0f&&r.height>0f&&
             new[]{r.xMin,r.xMax,r.yMin,r.yMax}.All(v=>!float.IsNaN(v)&&!float.IsInfinity(v));
+
+        // Intersect only with the already inset verified district. Never
+        // expand a reservation, invent a new one, or modify the source plan.
+        internal static bool TryClipPark(Rect reservation,Rect region,out Rect result)
+        {
+            result=Rect.MinMaxRect(Mathf.Max(reservation.xMin,region.xMin),Mathf.Max(reservation.yMin,region.yMin),
+                Mathf.Min(reservation.xMax,region.xMax),Mathf.Min(reservation.yMax,region.yMax));
+            return FiniteRect(reservation)&&FiniteRect(region)&&FiniteRect(result)&&result.width>=12f&&result.height>=12f;
+        }
 
         private static void BuildParks()
         {
@@ -85,25 +96,34 @@ namespace DeliveryDriver.EditorTools
             var report=new ParkReport{sourceScene=source.path,fingerprint=fingerprint,intersecting=parks.Count};
             foreach(var park in parks)
             {
-                var rec=new ParkRecord{kind=park.kind.ToString(),district=park.district,bounds=park.bounds};
+                var rec=new ParkRecord{kind=park.kind.ToString(),district=park.district,reservationBounds=park.bounds,
+                    bounds=park.bounds,reservationArea=park.bounds.width*park.bounds.height,clipped=!Inside(region,park.bounds)};
                 report.records.Add(rec);
-                if(!Inside(region,park.bounds))rec.reason="Reservation crosses district boundary";
+                bool fit=TryClipPark(park.bounds,region,out Rect portion);
+                rec.bounds=portion;
+                if(!fit)rec.reason="District intersection smaller than 12m in at least one dimension";
                 else if(!park.accessible)rec.reason="Plan access screen did not pass";
                 else if(park.kind!=ProceduralWorldPlanner.AreaKind.Park&&park.kind!=ProceduralWorldPlanner.AreaKind.Plaza)rec.reason="Not a park or plaza";
                 else if(plan.protectedAreas.Any(r=>Touch(r,park.bounds))||plan.lots.Any(l=>Touch(l.bounds,park.bounds)))rec.reason="Protected area or lot overlap";
-                else if(park.bounds.width<12f||park.bounds.height<12f)rec.reason="Insufficient interior width";
-                else{rec.reason=null;report.contained++;}
+                else
+                {
+                    if(rec.clipped)report.clippedEligible++;else report.contained++;
+                }
             }
-            if(report.contained==0)
+            if(report.contained+report.clippedEligible==0)
             {
-                Debug.LogWarning("[ProceduralWorld] V8.1 PLANNED PARKS NONE: "+source.path+"; intersecting "+report.intersecting+
-                    ", eligible contained 0; "+string.Join(" | ",report.records.Select(r=>r.kind+" "+r.bounds+": "+r.reason))+
-                    ". No scene or plan changes. A different district or explicitly planned pocket parks are needed.");
+                Debug.LogWarning("[ProceduralWorld] V8.1a PLANNED PARKS NONE: "+source.path+"; intersecting "+report.intersecting+
+                    ", eligible contained/clipped 0/0; "+string.Join(" | ",report.records.Select(r=>r.kind+" original "+r.reservationBounds+
+                    ", district portion "+r.bounds+": "+r.reason))+
+                    ". No scene or plan changes.");
                 return;
             }
             if(!EditorUtility.DisplayDialog("Build planned park interiors?",
-                report.contained+" matching contained reservations. Create a separate scene copy with flat green/plaza surfaces and internal paths. "+
-                "No external sidewalk connection claimed; existing roads, buildings, decoration and source assets remain unchanged.","Build separate park copy","Cancel"))return;
+                report.contained+" contained and "+report.clippedEligible+" clipped eligible reservations. "+
+                "Only portions inside the verified district will be built. A clipped portion is not a complete park. "+
+                "Try a bounded interior inset (0, 2, 4, 6m for clipped portions only) if actual footprints conflict. "+
+                "Create a separate scene copy with internal surfaces and paths. No external access or boundary connection claimed; "+
+                "existing roads, buildings, decoration and source assets remain unchanged.","Build separate park copy","Cancel"))return;
             string hash=HashFile(source.path);
             string suffix=DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,8);
             string dest=dir+"/ParkPilot_"+suffix+".unity",json=dir+"/ParkReport_"+suffix+".json",assets=dir+"/ParkAssets_"+suffix;
@@ -184,10 +204,18 @@ namespace DeliveryDriver.EditorTools
                     var rec=report.records[i];if(rec.reason!=null)continue;
                     if(EditorUtility.DisplayCancelableProgressBar("V8.1 planned parks","Reservation "+(i+1)+"/"+report.records.Count,i/(float)report.records.Count))
                         throw new OperationCanceledException();
-                    Rect r=rec.bounds;
-                    if(occupied.Any(b=>Touch(b,r))||paved.Any(tr=>Touch(tr.box,r)&&
-                        ProceduralWorldGeneratorWindow.PilotTriangleOverlapsRect(tr.a,tr.b,tr.c,r)))
-                    {rec.reason="Actual road/access/building/decoration footprint overlap";continue;}
+                    Rect r=rec.bounds;bool clear=false;
+                    foreach(float inset in rec.clipped?new[]{0f,2f,4f,6f}:new[]{0f})
+                    {
+                        Rect trial=new Rect(rec.bounds.xMin+inset,rec.bounds.yMin+inset,
+                            rec.bounds.width-2f*inset,rec.bounds.height-2f*inset);
+                        if(trial.width<12f||trial.height<12f||!Inside(region,trial)||!Inside(rec.reservationBounds,trial))continue;
+                        if(occupied.Any(b=>Touch(b,trial))||paved.Any(tr=>Touch(tr.box,trial)&&
+                            ProceduralWorldGeneratorWindow.PilotTriangleOverlapsRect(tr.a,tr.b,tr.c,trial)))continue;
+                        r=trial;rec.physicalInset=inset;clear=true;break;
+                    }
+                    if(!clear){rec.reason="Actual road/access/building/decoration footprint overlap after bounded inset search";continue;}
+                    rec.bounds=r;
                     float lo=float.PositiveInfinity,hi=float.NegativeInfinity;bool ok=true;
                     int nx=Mathf.CeilToInt(r.width),nz=Mathf.CeilToInt(r.height);
                     if((long)(nx+1)*(nz+1)>250000){rec.reason="Native park sampling budget";continue;}
@@ -199,7 +227,7 @@ namespace DeliveryDriver.EditorTools
                         lo=Mathf.Min(lo,y);hi=Mathf.Max(hi,y);
                     }
                     if(!ok||hi-lo>.02f){rec.reason="Terrain not flat enough for zero-grading park surface";continue;}
-                    var group=new GameObject(rec.kind+" "+i);group.transform.SetParent(parent.transform,false);
+                    var group=new GameObject(rec.kind+" "+i+(rec.clipped?" - partial district reservation":""));group.transform.SetParent(parent.transform,false);
                     Surface(group.transform,"Ground",r,hi+.02f,rec.kind=="Park"?green:stone,i,true);
                     // Non-overlapping cross-shaped visual interior paths.
                     // No external street/curb connection or entrance claim.
@@ -238,9 +266,12 @@ namespace DeliveryDriver.EditorTools
                             break;
                         }
                     }
-                    rec.built=true;rec.reason="Interior surfaces only; external access not built";report.built++;occupied.Add(r);
+                    rec.built=true;rec.builtArea=r.width*r.height;rec.builtFraction=rec.builtArea/rec.reservationArea;
+                    rec.reason=rec.clipped?"Partial reservation only; continuation and external access not built":"Interior surfaces only; external access not built";
+                    report.built++;if(rec.clipped)report.clippedBuilt++;report.builtArea+=rec.builtArea;occupied.Add(r);
                 }
-                if(report.built==0)throw new InvalidOperationException("V8.1 PLANNED PARKS BLOCKED: "+string.Join(" | ",report.records.Select(r=>r.reason)));
+                if(report.built==0)throw new InvalidOperationException("V8.1a PLANNED PARKS BLOCKED: "+string.Join(" | ",report.records.Select(r=>r.kind+
+                    " original "+r.reservationBounds+", district portion "+r.bounds+": "+r.reason)));
                 if(source.isDirty||HashFile(source.path)!=hash||watched.Any(a=>a.Key==null||EditorUtility.IsDirty(a.Key)!=a.Value))
                     throw new InvalidOperationException("Existing source or geometry changed.");
                 File.WriteAllText(json,JsonUtility.ToJson(report,true));AssetDatabase.ImportAsset(json);
@@ -261,9 +292,13 @@ namespace DeliveryDriver.EditorTools
                 if(!clean||!source.IsValid()||source.isDirty||SceneManager.GetActiveScene()!=source||SceneManager.sceneCount!=1||HashFile(source.path)!=hash)
                     throw new InvalidOperationException("Park copy cleanup/source verification failed.");
             }
-            Debug.Log("[ProceduralWorld] V8.1 PLANNED PARK INTERIORS PASS: "+dest+"; intersecting "+report.intersecting+
-                ", eligible "+report.contained+", built "+report.built+", trees "+report.trees+", benches "+report.benches+"; "+json+
-                "; existing roads/buildings/props retained. Internal surfaces only; no external pedestrian access or driving certification. Full Generate locked.");
+            Debug.Log("[ProceduralWorld] V8.1a PLANNED PARK INTERIORS PASS: "+dest+"; intersecting "+report.intersecting+
+                ", eligible contained/clipped "+report.contained+"/"+report.clippedEligible+", built "+report.built+
+                ", partial parks "+report.clippedBuilt+", built area "+report.builtArea.ToString("F1")+" m2, trees "+report.trees+", benches "+report.benches+
+                "; "+string.Join(" | ",report.records.Select(r=>r.kind+" original "+r.reservationBounds+", portion "+r.bounds+
+                    ", built "+r.built+", area "+r.builtArea.ToString("F1")+" m2, reservation fraction "+(r.builtFraction*100f).ToString("F1")+
+                    "%, physical inset "+r.physicalInset.ToString("F1")+" m: "+r.reason))+"; "+json+
+                "; existing roads/buildings/props retained. Partial parks are not complete reservations; no external pedestrian access, boundary connection or driving certification. Full Generate locked.");
             Selection.activeObject=AssetDatabase.LoadAssetAtPath<SceneAsset>(dest);
             if(Selection.activeObject!=null)EditorGUIUtility.PingObject(Selection.activeObject);
         }
