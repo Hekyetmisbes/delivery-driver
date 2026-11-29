@@ -78,13 +78,16 @@ namespace DeliveryDriver.EditorTools
             return result;
         }
 
-        private static UrbanLinkReport ReadLandscapeLinks(Scene source,string dir,out string planPath,out string reportPath)
+        private static UrbanLinkReport ReadLandscapeLinks(Scene source,string dir,out string planPath,out string reportPath)=>
+            ReadLandscapeLinks(source.path,dir,out planPath,out reportPath);
+
+        private static UrbanLinkReport ReadLandscapeLinks(string scenePath,string dir,out string planPath,out string reportPath)
         {
-            string suffix=source.name.Substring("ConnectedUrbanPilot_".Length);
+            string suffix=Path.GetFileNameWithoutExtension(scenePath).Substring("ConnectedUrbanPilot_".Length);
             planPath=dir+"/LinkPlan_"+suffix+".json";reportPath=dir+"/LinkReport_"+suffix+".json";
             var plan=JsonUtility.FromJson<UrbanLinkReport>(File.ReadAllText(planPath));
             var r=JsonUtility.FromJson<UrbanLinkReport>(File.ReadAllText(reportPath));
-            if(plan==null||r==null||r.scene!=source.path||!string.IsNullOrEmpty(plan.scene)||
+            if(plan==null||r==null||r.scene!=scenePath||!string.IsNullOrEmpty(plan.scene)||
                 string.IsNullOrEmpty(r.sourceScene)||!r.sourceScene.StartsWith(dir+"/UrbanPilot_",StringComparison.Ordinal)||
                 !File.Exists(r.sourceScene)||InfillHash(r.sourceScene)!=r.sourceSha256||
                 plan.sourceScene!=r.sourceScene||plan.sourceSha256!=r.sourceSha256||plan.fingerprint!=r.fingerprint||
@@ -256,16 +259,23 @@ namespace DeliveryDriver.EditorTools
             return probes;
         }
 
-        private static void BuildCourtLandscape()
+        private static void BuildCourtLandscape(bool mixed=false)
         {
             var source=SceneManager.GetActiveScene();
             if(EditorApplication.isPlayingOrWillChangePlaymode||EditorApplication.isCompiling||PilotManualDriveWindow.HasLiveSession||
                 PrefabStageUtility.GetCurrentPrefabStage()!=null||SceneManager.sceneCount!=1||source.isDirty||
-                !source.name.StartsWith("ConnectedUrbanPilot_",StringComparison.Ordinal)||
+                !source.name.StartsWith(mixed?"LandscapeUrbanPilot_":"ConnectedUrbanPilot_",StringComparison.Ordinal)||
                 !source.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_Wide_",StringComparison.Ordinal))
-                throw new InvalidOperationException("Open only the clean saved V8.7 ConnectedUrbanPilot in Edit Mode.");
+                throw new InvalidOperationException(mixed?"Open only the clean saved V8.8 LandscapeUrbanPilot in Edit Mode.":"Open only the clean saved V8.7 ConnectedUrbanPilot in Edit Mode.");
             string dir=Path.GetDirectoryName(source.path).Replace('\\','/'),hash=InfillHash(source.path);
-            var linkReport=ReadLandscapeLinks(source,dir,out string linkPlanPath,out string linkReportPath);
+            string landscapePlan=null,landscapeReport=null;
+            var previous=mixed?ReadMixedLandscape(source,dir,out landscapePlan,out landscapeReport):null;
+            var linkReport=ReadLandscapeLinks(previous?.sourceScene??source.path,dir,out string linkPlanPath,out string linkReportPath);
+            if(mixed&&(previous.linkReport!=linkReportPath||previous.linkReportSha256!=InfillHash(linkReportPath)||
+                previous.fingerprint!=linkReport.fingerprint||previous.buildings!=linkReport.buildings||previous.roads!=linkReport.roads||
+                previous.existingCourts!=linkReport.existingCourts||previous.existingLinks!=linkReport.selected||
+                previous.existingAccessMeshes!=linkReport.existingAccessMeshes+linkReport.selected||
+                previous.existingProps!=linkReport.roadsideProps+linkReport.parkProps))throw new InvalidOperationException("Landscape/link evidence differs.");
             var last=ReadUrbanLinkSource(linkReport.sourceScene,dir,out var middle,out var first);
             var reports=new[]{first,middle,last};
             if(linkReport.fingerprint!=last.fingerprint||linkReport.buildings!=last.totalBuildings||
@@ -298,6 +308,7 @@ namespace DeliveryDriver.EditorTools
             var evidenceFiles=reports.SelectMany((r,i)=>new[]{r.sourceScene,r.blockPlan,dir+"/"+new[]{"CourtReport_","NeighborhoodReport_","UrbanReport_"}[i]+
                 Path.GetFileNameWithoutExtension(r.scene).Substring(new[]{"CourtPilot_","NeighborhoodPilot_","UrbanPilot_"}[i].Length)+".json"})
                 .Concat(new[]{source.path,linkReport.sourceScene,checkpointPath,infillPath,evidencePath,linkPlanPath,linkReportPath})
+                .Concat(mixed?new[]{previous.sourceScene,landscapePlan,landscapeReport}:Array.Empty<string>())
                 .Distinct().ToDictionary(x=>x,x=>InfillHash(x));
             void CheckEvidence()
             {
@@ -306,6 +317,11 @@ namespace DeliveryDriver.EditorTools
             Physics.SyncTransforms();
             var context=PrepareUrbanLinks(source,reports,infill,region,checkpoint);
             var linkShapes=VerifyLandscapeLinks(context,linkReport);
+            if(mixed)
+            {
+                BuildMixedUse(source,dir,context,linkShapes,previous,linkReport,reports,infill,checkpoint,checkpointPath,evidenceFiles);
+                return;
+            }
             var models=CourtLandscapeModels();
             var report=new CourtLandscapeReport{sourceScene=source.path,sourceSha256=hash,fingerprint=last.fingerprint,checkpoint=checkpointPath,
                 linkReport=linkReportPath,linkReportSha256=InfillHash(linkReportPath),buildings=last.totalBuildings,roads=last.roads,
