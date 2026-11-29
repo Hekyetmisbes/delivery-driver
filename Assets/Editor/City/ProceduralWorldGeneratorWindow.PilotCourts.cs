@@ -17,7 +17,7 @@ namespace DeliveryDriver.EditorTools
         [Serializable] private sealed class PhysicalCourtReport
         {
             public string sourceScene,scene,sourceSha256,fingerprint,blockPlan,blockPlanSha256,checkpoint,limitation;
-            public int originalBuildings,existingInfill,originalRoadsideProps,originalParkProps,roads,courts,houses,accessMeshes,probes,distinctPrefabAssets,distinctModelFamilies;
+            public int originalBuildings,existingInfill,originalRoadsideProps,originalParkProps,roads,courts,houses,accessMeshes,probes,distinctPrefabAssets,distinctModelFamilies,priorCourts,priorHouses,priorAccessMeshes,totalBuildings;
             public float maxGrade,maxSeam,maxFoundationRelief;
             public List<CourtHouse> builtHouses=new List<CourtHouse>();
             public List<int> builtBlocks=new List<int>();
@@ -53,13 +53,13 @@ namespace DeliveryDriver.EditorTools
             finally{EditorUtility.ClearProgressBar();}
         }
 
-        private static PilotApproach PlanPhysicalCourtAxis(CourtProposal p,Collider sidewalk,TerrainCollider terrain,Rect region)
+        private static PilotApproach PlanPhysicalCourtAxis(CourtProposal p,Collider sidewalk,TerrainCollider terrain,Rect region,bool expand=false)
         {
             Vector2 start=PilotXZ(p.sidewalkEntry),end=PilotXZ(p.axisEnd),direction=(end-start).normalized;
             Vector2 across=new Vector2(-direction.y,direction.x);
             float run=Vector2.Distance(start,end);
             if(p.width!=3f||p.entryTransitionLength!=3f||Mathf.Abs(run-p.length-.35f)>.01f||
-                p.length<30f||p.length>60f)throw new InvalidOperationException("Unexpected accepted court dimensions.");
+                p.length<(expand?25f:30f)||p.length>60f)throw new InvalidOperationException("Unexpected accepted court dimensions.");
             // Explicit 3m transition, not a shallow ramp spread over 60m.
             int steps=Mathf.CeilToInt(run/.5f);
             var top=new Vector3[(steps+1)*3];var bottom=new Vector3[top.Length];
@@ -130,9 +130,12 @@ namespace DeliveryDriver.EditorTools
             return probes;
         }
 
-        private static void BuildAcceptedCourts(Scene source,string dir,Rect region,UrbanBlockReport plan,string planPath,InfillReport infill,string evidence)
+        private static void BuildAcceptedCourts(Scene source,string dir,Rect region,UrbanBlockReport plan,string planPath,InfillReport infill,string evidence,PhysicalCourtReport prior=null)
         {
+            bool expand=prior!=null;
             string hash=plan.sourceSha256,planHash=InfillHash(planPath),checkpointHash=InfillHash(plan.checkpoint);
+            string priorReportPath=expand?dir+"/CourtReport_"+source.name.Substring("CourtPilot_".Length)+".json":null;
+            string priorReportHash=expand?InfillHash(priorReportPath):null;
             if(!EditorUtility.DisplayDialog("Build accepted residential courts?",
                 "Create a separate physical scene with "+plan.proposedCourts+" court(s) and "+plan.proposedHouses+
                 " houses. Existing roads, buildings, park, terrain and source scene stay unchanged. Any failed physical check rolls back the new outputs.",
@@ -140,9 +143,10 @@ namespace DeliveryDriver.EditorTools
             if(source.isDirty||SceneManager.GetActiveScene()!=source||SceneManager.sceneCount!=1||InfillHash(source.path)!=hash)
                 throw new InvalidOperationException("Source changed during confirmation.");
             string suffix=DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,8);
-            string dest=dir+"/CourtPilot_"+suffix+".unity",folder=dir+"/CourtAssets_"+suffix,json=dir+"/CourtReport_"+suffix+".json";
+            string dest=dir+(expand?"/NeighborhoodPilot_":"/CourtPilot_")+suffix+".unity",folder=dir+(expand?"/NeighborhoodAssets_":"/CourtAssets_")+suffix,json=dir+(expand?"/NeighborhoodReport_":"/CourtReport_")+suffix+".json";
             var report=new PhysicalCourtReport{sourceScene=source.path,scene=dest,sourceSha256=hash,fingerprint=plan.fingerprint,
                 blockPlan=planPath,blockPlanSha256=planHash,checkpoint=plan.checkpoint,
+                priorCourts=prior?.courts??0,priorHouses=prior?.houses??0,priorAccessMeshes=prior?.accessMeshes??0,
                 originalBuildings=infill.originalBuildings,existingInfill=infill.placed,originalRoadsideProps=infill.originalProps,
                 originalParkProps=infill.originalParkProps,limitation="Local connected pedestrian meshes and nominal facade colliders only; no real door, navigation, traffic, delivery or driving certification."};
             Scene copy=default;bool owned=false,folderOwned=false,saved=false,jsonOwned=false;
@@ -179,10 +183,11 @@ namespace DeliveryDriver.EditorTools
                 if(watched.Any(a=>!AssetDatabase.Contains(a)||EditorUtility.IsDirty(a)))throw new InvalidOperationException("Existing geometry/material assets must be persisted and clean.");
                 if(string.IsNullOrEmpty(AssetDatabase.CreateFolder(dir,Path.GetFileName(folder))))throw new InvalidOperationException("Could not create court asset folder.");
                 folderOwned=true;
-                var houses=NewRoot(copy,"V8.4 Residential court houses",root.transform).transform;
-                var paths=NewRoot(copy,"V8.4 Physical court axes and branches",root.transform).transform;
+                var priorRoots=expand?VerifyPriorCourtRoots(root.transform,prior,infill,roads.Length):Array.Empty<Transform>();
+                var houses=NewRoot(copy,expand?"V8.5 Neighborhood residential houses":"V8.4 Residential court houses",root.transform).transform;
+                var paths=NewRoot(copy,expand?"V8.5 Neighborhood pedestrian axes and branches":"V8.4 Physical court axes and branches",root.transform).transform;
                 Physics.SyncTransforms();
-                var existing=new[]{old,extra,oldAccess,extraAccess,props,parks}.SelectMany(t=>t.GetComponentsInChildren<Collider>(false))
+                var existing=new[]{old,extra,oldAccess,extraAccess,props,parks}.Concat(priorRoots).SelectMany(t=>t.GetComponentsInChildren<Collider>(false))
                     .Where(c=>c.enabled).Select(c=>InfillPad(InfillBounds(c.bounds),.5f)).ToList();
                 var placed=new List<Rect>();
                 foreach(var block in plan.blocks.Where(b=>b.proposal!=null&&b.proposal.houses.Count>0))
@@ -192,7 +197,7 @@ namespace DeliveryDriver.EditorTools
                     var p=block.proposal;
                     if(p.houses.Count<2)throw new InvalidOperationException("Court requires at least two houses.");
                     var sidewalk=roads.Single(r=>r.name==p.entranceRoad).transform.Find("Sidewalks")?.GetComponent<MeshCollider>();
-                    var axis=PlanPhysicalCourtAxis(p,sidewalk,terrain,region);
+                    var axis=PlanPhysicalCourtAxis(p,sidewalk,terrain,region,expand);
                     // Long rotated axis already passed oriented SAT in the
                     // fresh screen. Only the planned sidewalk overlap is intentional.
                     BuildPilotApproach(copy,paths,material,axis,axes.Count+branches.Count);
@@ -250,7 +255,9 @@ namespace DeliveryDriver.EditorTools
                         Vector2 branchStart=(h.approach[0]+h.approach[1])*.5f;
                         Vector2 branchEnd=(h.approach[2]+h.approach[3])*.5f;
                         Vector2 facade=center+forward*h.depth*.5f;
-                        if(Vector2.Distance(branchEnd,facade)>.005f||Mathf.Abs(Vector2.Distance(branchStart,branchEnd)-3f)>.005f)
+                        float branchLength=Vector2.Distance(branchStart,branchEnd);
+                        if(Vector2.Distance(branchEnd,facade)>.005f||!(Mathf.Abs(branchLength-3f)<.005f||
+                            (expand&&(Mathf.Abs(branchLength-5f)<.005f||Mathf.Abs(branchLength-7f)<.005f))))
                             throw new InvalidOperationException("Accepted branch does not reach actual nominal facade.");
                         Vector2 start=branchStart+forward*.05f;
                         if(!TryPlanPilotApproachWithGrade(start,facade,right,baseY,p.axisEnd.y,axis.collider,terrain,region,.15f,out var branch,out string reason))
@@ -279,9 +286,12 @@ namespace DeliveryDriver.EditorTools
                     report.probes+=ValidatePilotApproach(b,terrain,out float seam);
                     report.maxSeam=Mathf.Max(report.maxSeam,seam);report.maxGrade=Mathf.Max(report.maxGrade,b.grade);
                 }
+                report.totalBuildings=report.originalBuildings+report.existingInfill+report.priorHouses+report.houses;
+                if(expand)VerifyPriorCourtRoots(root.transform,prior,infill,roads.Length);
                 report.distinctPrefabAssets=report.builtHouses.Select(h=>h.prefab).Distinct().Count();
                 report.distinctModelFamilies=report.builtHouses.Select(h=>CourtModelFamily(h.prefab)).Distinct(StringComparer.OrdinalIgnoreCase).Count();
                 if(source.isDirty||InfillHash(source.path)!=hash||InfillHash(planPath)!=planHash||InfillHash(plan.checkpoint)!=checkpointHash||
+                    (expand&&InfillHash(priorReportPath)!=priorReportHash)||
                     watched.Any(a=>a==null||EditorUtility.IsDirty(a))||old.childCount!=report.originalBuildings||extra.childCount!=report.existingInfill||
                     oldAccess.childCount!=old.childCount||extraAccess.childCount!=extra.childCount||props.childCount!=report.originalRoadsideProps||
                     parks.GetComponentsInChildren<BoxCollider>(false).Count(c=>c.enabled)!=report.originalParkProps)
@@ -305,11 +315,12 @@ namespace DeliveryDriver.EditorTools
                     if(jsonOwned&&File.Exists(json)&&!AssetDatabase.DeleteAsset(json))clean=false;
                 }
                 if(!clean||!source.IsValid()||source.isDirty||SceneManager.GetActiveScene()!=source||SceneManager.sceneCount!=1||
-                    InfillHash(source.path)!=hash||InfillHash(planPath)!=planHash||InfillHash(plan.checkpoint)!=checkpointHash)
+                    InfillHash(source.path)!=hash||InfillHash(planPath)!=planHash||InfillHash(plan.checkpoint)!=checkpointHash||
+                    (expand&&InfillHash(priorReportPath)!=priorReportHash))
                     throw new InvalidOperationException("Court cleanup/source verification failed.");
             }
-            Debug.Log("[ProceduralWorld] V8.4 PHYSICAL RESIDENTIAL COURTS PASS: "+dest+"; courts "+report.courts+
-                ", houses "+report.houses+", total buildings "+(report.originalBuildings+report.existingInfill+report.houses)+
+            Debug.Log((expand?"[ProceduralWorld] V8.5 PHYSICAL RESIDENTIAL NEIGHBORHOOD PASS: ":"[ProceduralWorld] V8.4 PHYSICAL RESIDENTIAL COURTS PASS: ")+dest+"; courts "+report.courts+
+                ", houses "+report.houses+", total buildings "+report.totalBuildings+(expand?", retained courts/houses "+report.priorCourts+"/"+report.priorHouses:"")+
                 ", prefab assets/families "+report.distinctPrefabAssets+"/"+report.distinctModelFamilies+
                 ", access meshes "+report.accessMeshes+", probes "+report.probes+", max grade "+(report.maxGrade*100f).ToString("F2")+
                 "%, max seam "+report.maxSeam.ToString("F4")+" m, max foundation relief "+report.maxFoundationRelief.ToString("F3")+
