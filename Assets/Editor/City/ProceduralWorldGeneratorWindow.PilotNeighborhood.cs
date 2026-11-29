@@ -19,11 +19,12 @@ namespace DeliveryDriver.EditorTools
             finally{EditorUtility.ClearProgressBar();}
         }
 
-        private static PhysicalCourtReport ReadPriorCourtReport(Scene source,string dir)
+        private static PhysicalCourtReport ReadPriorCourtReport(Scene source,string dir)=>ReadPriorCourtReport(source.path,dir);
+        private static PhysicalCourtReport ReadPriorCourtReport(string scenePath,string dir)
         {
-            var path=dir+"/CourtReport_"+source.name.Substring("CourtPilot_".Length)+".json";
+            var path=dir+"/CourtReport_"+Path.GetFileNameWithoutExtension(scenePath).Substring("CourtPilot_".Length)+".json";
             var prior=JsonUtility.FromJson<PhysicalCourtReport>(File.ReadAllText(path));
-            if(prior==null||prior.scene!=source.path||string.IsNullOrEmpty(prior.sourceScene)||
+            if(prior==null||prior.scene!=scenePath||string.IsNullOrEmpty(prior.sourceScene)||
                 !prior.sourceScene.StartsWith(dir+"/DensePilot_",StringComparison.Ordinal)||
                 !File.Exists(prior.sourceScene)||InfillHash(prior.sourceScene)!=prior.sourceSha256||
                 string.IsNullOrEmpty(prior.blockPlan)||!prior.blockPlan.StartsWith(dir+"/BlockPlan_",StringComparison.Ordinal)||
@@ -45,10 +46,10 @@ namespace DeliveryDriver.EditorTools
             return prior;
         }
 
-        private static Transform[] VerifyPriorCourtRoots(Transform root,PhysicalCourtReport prior,InfillReport infill,int roads)
+        private static Transform[] VerifyPriorCourtRoots(Transform root,PhysicalCourtReport prior,InfillReport infill,int roads,bool neighborhood=false)
         {
-            var houses=root.Find("V8.4 Residential court houses");
-            var access=root.Find("V8.4 Physical court axes and branches");
+            var houses=root.Find(neighborhood?"V8.5 Neighborhood residential houses":"V8.4 Residential court houses");
+            var access=root.Find(neighborhood?"V8.5 Neighborhood pedestrian axes and branches":"V8.4 Physical court axes and branches");
             if(prior.fingerprint!=infill.fingerprint||prior.originalBuildings!=infill.originalBuildings||
                 prior.existingInfill!=infill.placed||prior.originalRoadsideProps!=infill.originalProps||
                 prior.originalParkProps!=infill.originalParkProps||prior.roads!=roads||
