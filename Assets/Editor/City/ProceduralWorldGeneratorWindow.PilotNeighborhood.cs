@@ -46,10 +46,10 @@ namespace DeliveryDriver.EditorTools
             return prior;
         }
 
-        private static Transform[] VerifyPriorCourtRoots(Transform root,PhysicalCourtReport prior,InfillReport infill,int roads,bool neighborhood=false)
+        private static Transform[] VerifyPriorCourtRoots(Transform root,PhysicalCourtReport prior,InfillReport infill,int roads,bool neighborhood=false,bool urban=false)
         {
-            var houses=root.Find(neighborhood?"V8.5 Neighborhood residential houses":"V8.4 Residential court houses");
-            var access=root.Find(neighborhood?"V8.5 Neighborhood pedestrian axes and branches":"V8.4 Physical court axes and branches");
+            var houses=root.Find(urban?"V8.6 Oriented urban houses":neighborhood?"V8.5 Neighborhood residential houses":"V8.4 Residential court houses");
+            var access=root.Find(urban?"V8.6 Oriented urban pedestrian axes and branches":neighborhood?"V8.5 Neighborhood pedestrian axes and branches":"V8.4 Physical court axes and branches");
             if(prior.fingerprint!=infill.fingerprint||prior.originalBuildings!=infill.originalBuildings||
                 prior.existingInfill!=infill.placed||prior.originalRoadsideProps!=infill.originalProps||
                 prior.originalParkProps!=infill.originalParkProps||prior.roads!=roads||

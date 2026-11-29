@@ -98,11 +98,13 @@ namespace DeliveryDriver.EditorTools
                 axis.Hits(obstacle)&&!house.Hits(obstacle);
         }
 
-        private static PhysicalCourtReport ReadPriorNeighborhoodReport(Scene source,string dir,out PhysicalCourtReport earlier)
+        private static PhysicalCourtReport ReadPriorNeighborhoodReport(Scene source,string dir,out PhysicalCourtReport earlier)=>
+            ReadPriorNeighborhoodReport(source.path,dir,out earlier);
+        private static PhysicalCourtReport ReadPriorNeighborhoodReport(string scenePath,string dir,out PhysicalCourtReport earlier)
         {
-            string path=dir+"/NeighborhoodReport_"+source.name.Substring("NeighborhoodPilot_".Length)+".json";
+            string path=dir+"/NeighborhoodReport_"+Path.GetFileNameWithoutExtension(scenePath).Substring("NeighborhoodPilot_".Length)+".json";
             var prior=JsonUtility.FromJson<PhysicalCourtReport>(File.ReadAllText(path));
-            if(prior==null||prior.scene!=source.path||string.IsNullOrEmpty(prior.sourceScene)||
+            if(prior==null||prior.scene!=scenePath||string.IsNullOrEmpty(prior.sourceScene)||
                 !prior.sourceScene.StartsWith(dir+"/CourtPilot_",StringComparison.Ordinal)||
                 !File.Exists(prior.sourceScene)||InfillHash(prior.sourceScene)!=prior.sourceSha256||
                 string.IsNullOrEmpty(prior.blockPlan)||!prior.blockPlan.StartsWith(dir+"/NeighborhoodPlan_",StringComparison.Ordinal)||
