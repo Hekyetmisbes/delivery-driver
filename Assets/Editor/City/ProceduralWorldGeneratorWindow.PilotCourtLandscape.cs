@@ -259,17 +259,23 @@ namespace DeliveryDriver.EditorTools
             return probes;
         }
 
-        private static void BuildCourtLandscape(bool mixed=false)
+        private static void BuildCourtLandscape(bool mixed=false,bool audit=false)
         {
             var source=SceneManager.GetActiveScene();
             if(EditorApplication.isPlayingOrWillChangePlaymode||EditorApplication.isCompiling||PilotManualDriveWindow.HasLiveSession||
                 PrefabStageUtility.GetCurrentPrefabStage()!=null||SceneManager.sceneCount!=1||source.isDirty||
-                !source.name.StartsWith(mixed?"LandscapeUrbanPilot_":"ConnectedUrbanPilot_",StringComparison.Ordinal)||
+                !source.name.StartsWith(audit?"MixedUsePilot_":mixed?"LandscapeUrbanPilot_":"ConnectedUrbanPilot_",StringComparison.Ordinal)||
                 !source.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_Wide_",StringComparison.Ordinal))
-                throw new InvalidOperationException(mixed?"Open only the clean saved V8.8 LandscapeUrbanPilot in Edit Mode.":"Open only the clean saved V8.7 ConnectedUrbanPilot in Edit Mode.");
+                throw new InvalidOperationException(audit?"Open only the clean saved V8.9 MixedUsePilot in Edit Mode.":mixed?"Open only the clean saved V8.8 LandscapeUrbanPilot in Edit Mode.":"Open only the clean saved V8.7 ConnectedUrbanPilot in Edit Mode.");
             string dir=Path.GetDirectoryName(source.path).Replace('\\','/'),hash=InfillHash(source.path);
             string landscapePlan=null,landscapeReport=null;
-            var previous=mixed?ReadMixedLandscape(source,dir,out landscapePlan,out landscapeReport):null;
+            string mixedPlan=null,mixedReport=null;
+            var shops=audit?ReadDistrictMixed(source,dir,out mixedPlan,out mixedReport):null;
+            var previous=mixed?ReadMixedLandscape(shops?.sourceScene??source.path,dir,out landscapePlan,out landscapeReport):null;
+            if(audit&&(shops.fingerprint!=previous.fingerprint||shops.retainedBuildings!=previous.buildings||
+                shops.retainedProps!=previous.existingProps+previous.props.Count||shops.roads!=previous.roads||shops.courts!=previous.existingCourts||
+                shops.links!=previous.existingLinks||shops.retainedCourtAccessMeshes!=previous.existingAccessMeshes))
+                throw new InvalidOperationException("Mixed-use/landscape evidence differs.");
             var linkReport=ReadLandscapeLinks(previous?.sourceScene??source.path,dir,out string linkPlanPath,out string linkReportPath);
             if(mixed&&(previous.linkReport!=linkReportPath||previous.linkReportSha256!=InfillHash(linkReportPath)||
                 previous.fingerprint!=linkReport.fingerprint||previous.buildings!=linkReport.buildings||previous.roads!=linkReport.roads||
@@ -309,6 +315,7 @@ namespace DeliveryDriver.EditorTools
                 Path.GetFileNameWithoutExtension(r.scene).Substring(new[]{"CourtPilot_","NeighborhoodPilot_","UrbanPilot_"}[i].Length)+".json"})
                 .Concat(new[]{source.path,linkReport.sourceScene,checkpointPath,infillPath,evidencePath,linkPlanPath,linkReportPath})
                 .Concat(mixed?new[]{previous.sourceScene,landscapePlan,landscapeReport}:Array.Empty<string>())
+                .Concat(audit?new[]{shops.sourceScene,mixedPlan,mixedReport}:Array.Empty<string>())
                 .Distinct().ToDictionary(x=>x,x=>InfillHash(x));
             void CheckEvidence()
             {
@@ -317,6 +324,11 @@ namespace DeliveryDriver.EditorTools
             Physics.SyncTransforms();
             var context=PrepareUrbanLinks(source,reports,infill,region,checkpoint);
             var linkShapes=VerifyLandscapeLinks(context,linkReport);
+            if(audit)
+            {
+                AuditFinalDistrict(source,dir,context,linkShapes,previous,shops,reports,checkpoint,checkpointPath,evidenceFiles);
+                return;
+            }
             if(mixed)
             {
                 BuildMixedUse(source,dir,context,linkShapes,previous,linkReport,reports,infill,checkpoint,checkpointPath,evidenceFiles);

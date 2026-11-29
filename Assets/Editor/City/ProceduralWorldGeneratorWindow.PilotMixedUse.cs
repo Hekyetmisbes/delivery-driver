@@ -48,13 +48,16 @@ namespace DeliveryDriver.EditorTools
             finally{EditorUtility.ClearProgressBar();}
         }
 
-        private static CourtLandscapeReport ReadMixedLandscape(Scene source,string dir,out string planPath,out string reportPath)
+        private static CourtLandscapeReport ReadMixedLandscape(Scene source,string dir,out string planPath,out string reportPath)=>
+            ReadMixedLandscape(source.path,dir,out planPath,out reportPath);
+
+        private static CourtLandscapeReport ReadMixedLandscape(string scenePath,string dir,out string planPath,out string reportPath)
         {
-            string suffix=source.name.Substring("LandscapeUrbanPilot_".Length);
+            string suffix=Path.GetFileNameWithoutExtension(scenePath).Substring("LandscapeUrbanPilot_".Length);
             planPath=dir+"/LandscapePlan_"+suffix+".json";reportPath=dir+"/LandscapeReport_"+suffix+".json";
             var p=JsonUtility.FromJson<CourtLandscapeReport>(File.ReadAllText(planPath));
             var r=JsonUtility.FromJson<CourtLandscapeReport>(File.ReadAllText(reportPath));
-            if(p==null||r==null||r.scene!=source.path||!string.IsNullOrEmpty(p.scene)||
+            if(p==null||r==null||r.scene!=scenePath||!string.IsNullOrEmpty(p.scene)||
                 string.IsNullOrEmpty(r.sourceScene)||!r.sourceScene.StartsWith(dir+"/ConnectedUrbanPilot_",StringComparison.Ordinal)||
                 !File.Exists(r.sourceScene)||InfillHash(r.sourceScene)!=r.sourceSha256||
                 p.sourceScene!=r.sourceScene||p.sourceSha256!=r.sourceSha256||p.fingerprint!=r.fingerprint||
