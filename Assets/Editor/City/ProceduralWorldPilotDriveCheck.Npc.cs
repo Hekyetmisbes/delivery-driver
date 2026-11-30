@@ -378,6 +378,129 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundBudgetMenu,true)]
         private static bool CanRunWideNpcTurnaroundBudget()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundSurfaceMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Surface Source Pilot";
+        [MenuItem(NpcTurnaroundSurfaceMenu,false,41)]
+        private static void RunWideNpcTurnaroundSurface()
+        {
+            Scene preview=default,staging=default;
+            var source=SceneManager.GetActiveScene();
+            Action verify=null;
+            string result=null;
+            try
+            {
+                if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
+                    !source.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
+                    throw new InvalidOperationException("Open only the clean repaired wide pilot.");
+                verify=ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(source);
+                if(verify==null)throw new InvalidOperationException("Missing audited source evidence.");
+                verify();
+                var root=source.GetRootGameObjects().Single(o=>o.name=="PW Physical Pilot - Neighborhood and Buildings");
+                var visuals=root.transform.Find("Roads and junction visuals");
+                if(visuals==null)throw new InvalidOperationException("Missing road visuals.");
+                int layer=LayerMask.NameToLayer("Road");
+                var expected=visuals.GetComponentsInChildren<MeshCollider>(false).Where(c=>c.enabled&&!c.isTrigger&&
+                    c.name=="Asphalt"&&c.gameObject.layer==layer&&c.sharedMesh!=null&&!c.convex).ToArray();
+                var capture=NpcTurnaroundSurfaceSource.Capture(visuals);
+                if(!capture.IsCurrent()||expected.Length<root.GetComponentsInChildren<SplineRoad>(false).Length||
+                    !new HashSet<MeshCollider>(expected).SetEquals(capture.GetCurrentSurfaces()))
+                    throw new InvalidOperationException("Runtime-capable surface capture differs from audited editor selector.");
+                Debug.Log("[ProceduralWorld] V9.2e4e ASPHALT SOURCE PARITY PASS: "+capture.Count+" active asphalt colliders; explicit audited visual root.");
+                preview=EditorSceneManager.NewPreviewScene();
+                if(!preview.IsValid()||!preview.isLoaded||!preview.GetPhysicsScene().IsValid()||
+                    preview.GetPhysicsScene().Equals(source.GetPhysicsScene()))
+                    throw new InvalidOperationException("No isolated preview physics.");
+                staging=EditorSceneManager.NewScene(NewSceneSetup.EmptyScene,NewSceneMode.Additive);
+                if(!staging.IsValid()||staging==source||staging==preview||
+                    (SceneManager.GetActiveScene()!=staging&&!SceneManager.SetActiveScene(staging)))
+                    throw new InvalidOperationException("Cannot activate owned staging scene.");
+                var fixture=LocalObject(staging,preview,"Roads and junction visuals");
+                MeshCollider AddSurface(MeshCollider original,string label,int targetLayer)
+                {
+                    var c=(MeshCollider)CloneStaticCollider(original,staging,preview);
+                    c.transform.SetParent(fixture.transform,true);
+                    c.name=label;c.gameObject.layer=targetLayer;
+                    return c;
+                }
+                var first=AddSurface(expected[0],"Asphalt",layer);
+                var second=AddSurface(expected[1],"Asphalt",layer);
+                var decoy=AddSurface(expected[0],"Curb",layer);
+                var outside=(MeshCollider)CloneStaticCollider(expected[0],staging,preview);
+                outside.name="Asphalt";outside.gameObject.layer=layer;
+                var snapshot=NpcTurnaroundSurfaceSource.Capture(fixture.transform);
+                if(snapshot.Count!=2||!new HashSet<MeshCollider>(new[]{first,second}).SetEquals(snapshot.GetCurrentSurfaces()))
+                    throw new InvalidOperationException("Scoped surface capture included unrelated geometry.");
+                void RequireStale(string reason)
+                {
+                    if(snapshot.IsCurrent())throw new InvalidOperationException("Capture remained valid after "+reason);
+                    bool rejected=false;
+                    try{snapshot.GetCurrentSurfaces();}catch(InvalidOperationException){rejected=true;}
+                    if(!rejected)throw new InvalidOperationException("Stale capture exposed surfaces after "+reason);
+                }
+                second.enabled=false;
+                RequireStale("disable");
+                var reduced=NpcTurnaroundSurfaceSource.Capture(fixture.transform);
+                if(reduced.Count!=1||reduced.GetCurrentSurfaces()[0]!=first)
+                    throw new InvalidOperationException("Recapture did not reflect disabled surface.");
+                second.enabled=true;
+                if(!snapshot.IsCurrent()||reduced.IsCurrent())throw new InvalidOperationException("Enable membership check failed.");
+                var third=AddSurface(expected[0],"Asphalt",layer);
+                RequireStale("addition");
+                if(NpcTurnaroundSurfaceSource.Capture(fixture.transform).Count!=3)
+                    throw new InvalidOperationException("Added surface missing from fresh capture.");
+                UnityEngine.Object.DestroyImmediate(third.gameObject);
+                if(!snapshot.IsCurrent())throw new InvalidOperationException("Restored surface membership differs.");
+                var position=second.transform.position;
+                second.transform.position=position+Vector3.right;
+                RequireStale("transform change");
+                var moved=NpcTurnaroundSurfaceSource.Capture(fixture.transform);
+                second.transform.position=position;
+                if(!snapshot.IsCurrent()||moved.IsCurrent())throw new InvalidOperationException("Transform restoration check failed.");
+                var originalMesh=second.sharedMesh;
+                second.sharedMesh=expected[0].sharedMesh;
+                if(second.sharedMesh!=originalMesh)RequireStale("mesh replacement");
+                else
+                {
+                    second.sharedMesh=null;
+                    RequireStale("missing mesh");
+                }
+                second.sharedMesh=originalMesh;
+                if(!snapshot.IsCurrent())throw new InvalidOperationException("Mesh restoration failed.");
+                if(decoy==null||outside==null||!capture.IsCurrent()||source.isDirty)
+                    throw new InvalidOperationException("Source or exclusion fixture changed unexpectedly.");
+                result="[ProceduralWorld] V9.2e4e NPC TURNAROUND SURFACE SOURCE PILOT PASS: "+capture.Count+
+                    " audited asphalt colliders; scoped 2/2 fixture, curb and outside root excluded; disable, enable, addition, removal, transform and mesh invalidation/recapture passed; "+
+                    "read-only source capture, no runtime activation or moving traffic certification.";
+            }
+            catch(Exception ex)
+            {
+                Debug.LogError("[ProceduralWorld] V9.2e4e TURNAROUND SURFACE SOURCE STOPPED: "+ex.Message);
+                Debug.LogException(ex);
+                result=null;
+            }
+            finally
+            {
+                bool closed=true;
+                if(preview.IsValid()&&!EditorSceneManager.ClosePreviewScene(preview))closed=false;
+                if(staging.IsValid()&&staging.isLoaded)
+                {
+                    if(SceneManager.GetActiveScene()!=source)SceneManager.SetActiveScene(source);
+                    if(!EditorSceneManager.CloseScene(staging,true))closed=false;
+                }
+                if(!closed||source.isDirty||SceneManager.sceneCount!=1||SceneManager.GetActiveScene()!=source)
+                {
+                    Debug.LogError("[ProceduralWorld] V9.2e4e TURNAROUND SURFACE SOURCE STOPPED: cleanup failed; do not save unexpected changes.");
+                    result=null;
+                }
+                if(result!=null)
+                {
+                    try{verify();}catch(Exception ex){Debug.LogException(ex);result=null;}
+                }
+            }
+            if(result!=null)Debug.Log(result+" Temporary scenes closed; source unchanged. Full Generate locked.");
+        }
+        [MenuItem(NpcTurnaroundSurfaceMenu,true)]
+        private static bool CanRunWideNpcTurnaroundSurface()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
             bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false,bool terminalRecovery=false,
             bool turnaroundClearance=false,bool turnaroundBudget=false)
