@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
+using UnityEngine.SceneManagement;
 using UnityEngine;
 using TrafficSystem.Spline;
 
@@ -144,6 +147,119 @@ namespace TrafficSystem
                 OverlapRejected=overlapRejected,Passed=passed,Length=best,GoalError=bestGoal,
                 HeadingError=bestHeading,Steer=bestSteer,Side=bestSide,Angles=bestAngles,Description=bestDescription
             };
+        }
+    }
+
+    /// <summary>
+    /// Scene-bound sampled clearance for the existing turnaround search.
+    /// Explicit asphalt whitelist; callers must supply the audited active road
+    /// surfaces. No global discovery, collider/pose writes or drive commands.
+    /// Recreate after streaming or vehicle configuration changes.
+    /// </summary>
+    public sealed class NpcTurnaroundClearance
+    {
+        private const float Margin=.20f;
+        private readonly PhysicsScene physics;
+        private readonly Rigidbody rb;
+        private readonly BoxCollider body;
+        private readonly MeshCollider[] asphalt;
+        private readonly Collider[] hits=new Collider[128];
+        private readonly Vector3 heading,right;
+        private readonly float rootHeight,minX,maxX,minZ,maxZ;
+        public float RearX { get; }
+        public float RearZ { get; }
+        public float Wheelbase { get; }
+        public float FootprintWidth => maxX-minX;
+        public float FootprintLength => maxZ-minZ;
+
+        private static bool Finite(float v)=>!float.IsNaN(v)&&!float.IsInfinity(v);
+        private static bool Finite(Vector3 v)=>Finite(v.x)&&Finite(v.y)&&Finite(v.z);
+        private bool InScene(Collider c)=>c!=null&&c.enabled&&c.gameObject.activeInHierarchy&&
+            c.gameObject.scene.GetPhysicsScene().Equals(physics);
+
+        public NpcTurnaroundClearance(PhysicsScene physics,Rigidbody rb,BoxCollider body,
+            WheelCollider[] wheels,IEnumerable<MeshCollider> asphalt,Vector3 start,Vector3 heading)
+        {
+            this.physics=physics;this.rb=rb;this.body=body;this.heading=heading;
+            right=Vector3.Cross(Vector3.up,heading);
+            if(!physics.IsValid()||rb==null||body==null||body.attachedRigidbody!=rb||
+                body.transform!=rb.transform||!InScene(body)||body.isTrigger||
+                !Finite(body.center)||!Finite(body.size)||body.size.x<=0f||body.size.y<=0f||body.size.z<=0f||
+                (body.transform.lossyScale-Vector3.one).sqrMagnitude>.000001f||
+                !Finite(start)||!Finite(heading)||Mathf.Abs(heading.y)>.001f||
+                Mathf.Abs(heading.sqrMagnitude-1f)>.01f||
+                wheels==null||wheels.Length!=4||wheels.Distinct().Count()!=4||
+                wheels.Any(w=>!InScene(w)||w.attachedRigidbody!=rb||!Finite(w.radius)||w.radius<=0f)||
+                asphalt==null)
+                throw new ArgumentException("Unsupported turnaround clearance configuration.");
+            this.asphalt=asphalt.Distinct().ToArray();
+            if(this.asphalt.Length==0||this.asphalt.Any(c=>!InScene(c)||c.isTrigger||
+                c.attachedRigidbody!=null||c.sharedMesh==null))
+                throw new ArgumentException("Expected active static asphalt colliders in the same physics scene.");
+            var wheelLocal=wheels.Select(w=>rb.transform.InverseTransformPoint(w.transform.TransformPoint(w.center))).ToArray();
+            if(wheelLocal.Any(v=>!Finite(v)))throw new ArgumentException("Invalid wheel centers.");
+            var ordered=wheelLocal.OrderBy(v=>v.z).ToArray();
+            RearZ=(ordered[0].z+ordered[1].z)*.5f;
+            float frontZ=(ordered[2].z+ordered[3].z)*.5f;
+            RearX=(ordered[0].x+ordered[1].x)*.5f;Wheelbase=frontZ-RearZ;
+            if(Wheelbase<=.5f||Mathf.Abs(RearX)>.15f)
+                throw new ArgumentException("Unsupported wheelbase or asymmetric rear axle.");
+            if(!TryAsphaltHeight(start,out float initialSurface))
+                throw new ArgumentException("No settled root asphalt.");
+            rootHeight=start.y-initialSurface;
+            minX=body.center.x-body.size.x*.5f;maxX=body.center.x+body.size.x*.5f;
+            minZ=body.center.z-body.size.z*.5f;maxZ=body.center.z+body.size.z*.5f;
+            for(int i=0;i<wheels.Length;i++)
+            {
+                float wr=wheels[i].radius*Mathf.Max(Mathf.Abs(wheels[i].transform.lossyScale.x),
+                    Mathf.Abs(wheels[i].transform.lossyScale.z));
+                if(!Finite(wr)||wr<=0f)throw new ArgumentException("Invalid wheel envelope.");
+                minX=Mathf.Min(minX,wheelLocal[i].x-wr);maxX=Mathf.Max(maxX,wheelLocal[i].x+wr);
+                minZ=Mathf.Min(minZ,wheelLocal[i].z-wr);maxZ=Mathf.Max(maxZ,wheelLocal[i].z+wr);
+            }
+        }
+
+        public bool TryAsphaltHeight(Vector3 point,out float height)
+        {
+            height=float.NegativeInfinity;
+            if(!physics.IsValid()||!Finite(point))return false;
+            var ray=new Ray(point+Vector3.up*5f,Vector3.down);
+            foreach(var c in asphalt)
+            {
+                // Reject stale whitelist instead of silently accepting a
+                // partial surface set after streaming/scene changes.
+                if(!InScene(c)||c.isTrigger||c.sharedMesh==null)return false;
+                if(c.Raycast(ray,out RaycastHit hit,10f))height=Mathf.Max(height,hit.point.y);
+            }
+            return Finite(height);
+        }
+
+        public Vector3 RootAt(Vector3 rear,float yaw)
+        {
+            Vector3 h=heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw);
+            return rear-h*RearZ-Vector3.Cross(Vector3.up,h)*RearX;
+        }
+
+        public int CheckPose(Vector3 rear,float yaw)
+        {
+            if(rb==null||!InScene(body)||!Finite(rear)||!Finite(yaw))return 1;
+            Vector3 root=RootAt(rear,yaw);
+            if(!TryAsphaltHeight(root,out float surface))return 1;
+            root.y=surface+rootHeight;
+            var rotation=Quaternion.LookRotation(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw),Vector3.up);
+            int nx=Mathf.CeilToInt((maxX-minX+2*Margin)/.4f);
+            int nz=Mathf.CeilToInt((maxZ-minZ+2*Margin)/.4f);
+            for(int x=0;x<=nx;x++)for(int z=0;z<=nz;z++)
+            {
+                var point=root+rotation*new Vector3(Mathf.Lerp(minX-Margin,maxX+Margin,x/(float)nx),0f,
+                    Mathf.Lerp(minZ-Margin,maxZ+Margin,z/(float)nz));
+                if(!TryAsphaltHeight(point,out float ground)||Mathf.Abs(ground-surface)>.10f)return 1;
+            }
+            Vector3 extents=body.size*.5f+new Vector3(Margin,0f,Margin);
+            int count=physics.OverlapBox(root+rotation*body.center,extents,hits,rotation,~0,QueryTriggerInteraction.Ignore);
+            if(count>=hits.Length)return 2;
+            for(int i=0;i<count;i++)if(hits[i]==null||hits[i].attachedRigidbody!=rb)return 2;
+            return 0;
         }
     }
 }
