@@ -71,6 +71,12 @@ namespace TrafficSystem
         private bool isWaitingAtIntersection = false;
         private bool isWaitingInTraffic = false;
         private RoadIntersection currentIntersectionReserved = null;
+        private RoadIntersection queuedIntersection;
+        private SplineRoad reservationExitRoad;
+        // Keep the reservation beyond the logical road handover. Short
+        // segments need a bounded release point to avoid locking both ends.
+        private const float IntersectionExitClearance = 8f;
+        private const float JunctionStopBuffer = 6f;
 
         public SplineRoad CurrentRoad => currentRoad;
         public float CurrentT => currentT;
@@ -224,6 +230,7 @@ namespace TrafficSystem
                 return;
             }
 
+            ClearIntersectionState();
             currentRoad = road;
             currentT = Mathf.Clamp01(t);
             isDrivingForwardOnRoad = isForwardDirection;
@@ -488,16 +495,74 @@ namespace TrafficSystem
             float totalLength = currentRoad.GetTotalLength();
             float distanceRemaining = isDrivingForwardOnRoad ? (totalLength - distanceOnRoad) : distanceOnRoad;
 
-            // 3. Find lookahead target (Pure Pursuit) and handle intersection navigation
+            // Release only after physical progress on the outgoing road,
+            // not when the navigation state changes to that road.
+            if (reservationExitRoad != null)
+            {
+                float traveled = isDrivingForwardOnRoad ? distanceOnRoad : totalLength - distanceOnRoad;
+                if (currentRoad != reservationExitRoad ||
+                    traveled >= Mathf.Min(IntersectionExitClearance, totalLength * 0.5f))
+                {
+                    if (currentIntersectionReserved != null)
+                        currentIntersectionReserved.ExitIntersection(this);
+                    currentIntersectionReserved = null;
+                    reservationExitRoad = null;
+                }
+            }
+
+            // 3. Obtain right of way BEFORE selecting an intersection target
+            // or handing over to another road.
             float lookAheadDist = distanceOnRoad + (isDrivingForwardOnRoad ? lookAheadDistance : -lookAheadDistance);
             Vector3 targetPosition;
             RoadIntersection approachingIntersection = null;
 
             bool isApproachingEnd = (lookAheadDist > totalLength || lookAheadDist < 0f || distanceRemaining < lookAheadDistance);
             if (isApproachingEnd)
-            {
                 approachingIntersection = isDrivingForwardOnRoad ? currentRoad.endIntersection : currentRoad.startIntersection;
 
+            if (queuedIntersection != null && queuedIntersection != approachingIntersection)
+            {
+                queuedIntersection.ExitIntersection(this);
+                queuedIntersection = null;
+            }
+            if (reservationExitRoad == null && currentIntersectionReserved != null &&
+                currentIntersectionReserved != approachingIntersection)
+            {
+                currentIntersectionReserved.ExitIntersection(this);
+                currentIntersectionReserved = null;
+            }
+
+            bool yieldForIntersection = false;
+            if (approachingIntersection != null)
+            {
+                // Never hold two adjacent junction reservations at once.
+                bool canEnter = reservationExitRoad == null && approachingIntersection.RequestEntry(this);
+                if (canEnter)
+                {
+                    currentIntersectionReserved = approachingIntersection;
+                    queuedIntersection = null;
+                }
+                else
+                {
+                    if (reservationExitRoad == null)
+                    {
+                        currentIntersectionReserved = null;
+                        queuedIntersection = approachingIntersection;
+                    }
+                    yieldForIntersection = true;
+                }
+            }
+            isWaitingAtIntersection = yieldForIntersection;
+
+            if (yieldForIntersection)
+            {
+                // Stay on the incoming lane until permission is granted.
+                // Do not use the outgoing curve or change currentRoad.
+                float laneTarget = Mathf.Clamp(lookAheadDist, 0f, totalLength);
+                targetPosition = currentRoad.GetLanePosition(currentRoad.DistanceToT(laneTarget), isDrivingForwardOnRoad);
+            }
+            else if (isApproachingEnd)
+            {
                 if (approachingIntersection != null)
                 {
                     SplineRoad nextRoad = GetNextRoadForIntersection(approachingIntersection);
@@ -519,11 +584,9 @@ namespace TrafficSystem
 
                         if (shouldTransition)
                         {
-                            if (currentIntersectionReserved != null)
-                            {
-                                currentIntersectionReserved.ExitIntersection(this);
-                                currentIntersectionReserved = null;
-                            }
+                            // The approach was granted above; keep ownership
+                            // until actual outgoing-road clearance is measured.
+                            reservationExitRoad = nextRoad;
                             isWaitingAtIntersection = false;
 
                             if (plannedRoute.Count > 0 && plannedRoute[0] == currentRoad)
@@ -590,32 +653,7 @@ namespace TrafficSystem
                 targetPosition = currentRoad.GetLanePosition(currentRoad.DistanceToT(lookAheadDist), isDrivingForwardOnRoad);
             }
 
-            // 4. Intersection Yielding & Right of Way
-            bool yieldForIntersection = false;
-            if (approachingIntersection != null && distanceRemaining < 12f)
-            {
-                if (currentIntersectionReserved != approachingIntersection)
-                {
-                    bool canEnter = approachingIntersection.RequestEntry(this);
-                    if (!canEnter)
-                    {
-                        yieldForIntersection = true;
-                        isWaitingAtIntersection = true;
-                    }
-                    else
-                    {
-                        currentIntersectionReserved = approachingIntersection;
-                        isWaitingAtIntersection = false;
-                    }
-                }
-            }
-            else if (distanceRemaining >= 12f && currentIntersectionReserved != null)
-            {
-                // Reset if car turned back or route changed
-                currentIntersectionReserved.ExitIntersection(this);
-                currentIntersectionReserved = null;
-                isWaitingAtIntersection = false;
-            }
+            // 4. Right of way has already been resolved before navigation.
 
             // 5. Dynamic Speed Adjustment
             float commandedSpeed = targetSpeed;
@@ -627,7 +665,7 @@ namespace TrafficSystem
             if (yieldForIntersection)
             {
                 // Decelerate smoothly to the stop line before intersection
-                float stopBuffer = Mathf.Max(0f, distanceRemaining - 2.5f);
+                float stopBuffer = Mathf.Max(0f, distanceRemaining - JunctionStopBuffer);
                 if (stopBuffer <= 0.8f)
                 {
                     commandedSpeed = 0f;
@@ -639,7 +677,7 @@ namespace TrafficSystem
             }
 
             // 6. Multi-Sensor Obstacle Avoidance & Adaptive Cruise Control (ACC)
-            bool emergencyStop = yieldForIntersection && (distanceRemaining <= 3f);
+            bool emergencyStop = yieldForIntersection && distanceRemaining <= JunctionStopBuffer + 0.8f;
             isWaitingInTraffic = false;
 
             if (CheckObstaclesAhead(targetPosition, out float closestDist, out Rigidbody leadVehicleRb))
@@ -687,7 +725,9 @@ namespace TrafficSystem
                 else if (closestDist < avoidanceRayDistance)
                 {
                     float t_approach = (closestDist - followDistance) / (avoidanceRayDistance - followDistance);
-                    commandedSpeed = Mathf.Lerp(curveSpeed, targetSpeed, t_approach);
+                    // Obstacle-based cruise logic must not increase a
+                    // stricter speed cap (in particular a junction yield).
+                    commandedSpeed = Mathf.Min(commandedSpeed, Mathf.Lerp(curveSpeed, targetSpeed, t_approach));
                 }
             }
 
@@ -757,6 +797,9 @@ namespace TrafficSystem
             // Smoothly ramp torque to prevent skidding
             currentMotorTorque = Mathf.MoveTowards(currentMotorTorque, targetMotor, (acceleration / torqueRampTime) * Time.fixedDeltaTime);
             currentBrakeTorque = Mathf.MoveTowards(currentBrakeTorque, targetBrake, (braking / 0.2f) * Time.fixedDeltaTime);
+
+            if (yieldForIntersection && emergencyStop)
+                currentMotorTorque = 0f;
 
             ApplyTorqueToWheels(currentMotorTorque, currentBrakeTorque);
             ApplyAntiRollBars();
@@ -851,14 +894,21 @@ namespace TrafficSystem
             }
         }
 
+        private void ClearIntersectionState()
+        {
+            if (queuedIntersection != null && queuedIntersection != currentIntersectionReserved)
+                queuedIntersection.ExitIntersection(this);
+            if (currentIntersectionReserved != null)
+                currentIntersectionReserved.ExitIntersection(this);
+            queuedIntersection = null;
+            currentIntersectionReserved = null;
+            reservationExitRoad = null;
+            isWaitingAtIntersection = false;
+        }
+
         private void OnDisable()
         {
-            if (currentIntersectionReserved != null)
-            {
-                currentIntersectionReserved.ExitIntersection(this);
-                currentIntersectionReserved = null;
-            }
-            isWaitingAtIntersection = false;
+            ClearIntersectionState();
             isWaitingInTraffic = false;
         }
 

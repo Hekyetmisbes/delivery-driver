@@ -14,10 +14,6 @@ namespace TrafficSystem.Spline
         [Tooltip("Is this a 3-way or 4-way intersection?")]
         public bool isStopSignControlled = true;
 
-        // Maximum time a single vehicle can block the intersection before being auto-evicted (deadlock prevention)
-        private const float MaxOccupancyDuration = 7.0f;
-        private float lastEntryTime;
-
         // Runtime data for traffic yield logic
         private readonly HashSet<NpcCarAgent> vehiclesInIntersection = new HashSet<NpcCarAgent>();
         private readonly Queue<NpcCarAgent> waitingVehicles = new Queue<NpcCarAgent>();
@@ -75,11 +71,10 @@ namespace TrafficSystem.Spline
             // 1. Purge stale/destroyed/inactive vehicles
             CleanStaleVehicles();
 
-            // 2. Deadlock timeout check: If a car has been inside for too long, evict it
-            if (vehiclesInIntersection.Count > 0 && Time.time - lastEntryTime > MaxOccupancyDuration)
-            {
-                vehiclesInIntersection.Clear();
-            }
+            // Do not grant a second vehicle entry merely because time
+            // elapsed. A live nearby owner may still occupy the junction.
+            // Stale/inactive/distant owners are removed above; explicit
+            // exit, reinitialization and disable release live ownership.
 
             // 3. If this vehicle is already inside/approved, allow it to continue
             if (vehiclesInIntersection.Contains(vehicle))
@@ -97,7 +92,6 @@ namespace TrafficSystem.Spline
                         waitingVehicles.Dequeue();
                     }
                     vehiclesInIntersection.Add(vehicle);
-                    lastEntryTime = Time.time;
                     return true;
                 }
             }
@@ -117,11 +111,6 @@ namespace TrafficSystem.Spline
 
             vehiclesInIntersection.Remove(vehicle);
             RemoveFromQueue(vehicle);
-
-            if (vehiclesInIntersection.Count == 0)
-            {
-                lastEntryTime = 0f;
-            }
         }
 
         private void CleanStaleVehicles()
