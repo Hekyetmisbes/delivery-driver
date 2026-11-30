@@ -57,8 +57,8 @@ namespace DeliveryDriver.EditorTools
             private NpcTurnaroundSurfaceSource source;
             private NpcTurnaroundPlanningScheduler scheduler;
             private readonly List<Vehicle> vehicles=new List<Vehicle>();
-            private int phase,readyFrame,lastObservedFrame=-1,maxUnits,observedFrames,overSoft;
-            private double wallStart,cumulativeMs,maxMs;
+            private int phase,readyFrame;
+            private double wallStart;
             private AsyncOperation unloading;
             private string outcome;
             private NpcTurnaroundPlanningScheduler.Ticket staleTicket,shutdownTicket;
@@ -211,15 +211,8 @@ namespace DeliveryDriver.EditorTools
                     }
                     if(phase==1)
                     {
-                        if(scheduler.LastProcessedFrame!=lastObservedFrame&&scheduler.LastProcessedFrame>=0)
-                        {
-                            lastObservedFrame=scheduler.LastProcessedFrame;observedFrames++;
-                            maxUnits=Mathf.Max(maxUnits,scheduler.LastFrameUnits);
-                            maxMs=Math.Max(maxMs,scheduler.LastFrameMilliseconds);
-                            cumulativeMs+=scheduler.LastFrameMilliseconds;
-                            if(scheduler.LastFrameMilliseconds>NpcTurnaroundPlanningScheduler.SoftMilliseconds)overSoft++;
-                            Require(scheduler.LastFrameUnits<=NpcTurnaroundPlanningScheduler.WorkBudget,"Shared per-frame unit budget exceeded.");
-                        }
+                        Require(scheduler.MaxFrameUnits<=NpcTurnaroundPlanningScheduler.WorkBudget,
+                            "Shared per-frame unit budget exceeded.");
                         foreach(var v in vehicles)
                         {
                             CheckHeld(v);
@@ -238,9 +231,9 @@ namespace DeliveryDriver.EditorTools
                         Debug.Log("[ProceduralWorld] V9.2e4g TWO REQUEST SCHEDULING PASS: "+
                             first.Slices+"/"+second.Slices+" slices, "+scheduler.ProcessedFrames+
                             " processed Unity frames, "+first.WorkUnits+"/"+second.WorkUnits+" work units; "+
-                            "identical reference plans, observed "+observedFrames+" frames, observed max "+maxUnits+
-                            "/32 units, cumulative observed "+cumulativeMs.ToString("F3")+" ms, max observed "+
-                            maxMs.ToString("F3")+" ms, "+overSoft+" observed frames above 2ms soft target.");
+                            "identical reference plans, max "+scheduler.MaxFrameUnits+
+                            "/32 units, cumulative scheduler Update "+scheduler.CumulativeFrameMilliseconds.ToString("F3")+" ms, max Update "+
+                            scheduler.MaxFrameMilliseconds.ToString("F3")+" ms, "+scheduler.OverSoftFrames+" frames above 2ms soft target.");
                         scheduler.Cancel(first);scheduler.Cancel(second);
                         var v0=vehicles[0];
                         staleTicket=scheduler.Enqueue(v0.Agent,source,v0.Box,v0.Wheels);
