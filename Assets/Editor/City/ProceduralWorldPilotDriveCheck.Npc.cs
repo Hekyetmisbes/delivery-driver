@@ -501,9 +501,21 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundSurfaceMenu,true)]
         private static bool CanRunWideNpcTurnaroundSurface()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundGuardedMenu="Tools/Delivery Driver/City/Run Wide District NPC Guarded Turnaround Planning Pilot";
+        [MenuItem(NpcTurnaroundGuardedMenu,false,42)]
+        private static void RunWideNpcGuardedTurnaround()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGuarded:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e4f GUARDED PLANNING CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e4f GUARDED PLANNING STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundGuardedMenu,true)]
+        private static bool CanRunWideNpcGuardedTurnaround()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
             bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false,bool terminalRecovery=false,
-            bool turnaroundClearance=false,bool turnaroundBudget=false)
+            bool turnaroundClearance=false,bool turnaroundBudget=false,bool turnaroundGuarded=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -915,6 +927,21 @@ namespace DeliveryDriver.EditorTools
                             minClearance.ToString("F6")+" m, maximum tilt "+tilt.ToString("F2")+
                             " deg; isolated manual recovery policy ticks, no Play Mode coroutine/pool certification.";
                     }
+                    if(turnaroundGuarded)
+                    {
+                        Debug.Log(result);
+                        // The driving fixture uses flat clone names for obstacle
+                        // classification. Only after the physical hold, group
+                        // asphalt copies under an explicit temporary surface root.
+                        var planningRoot=LocalObject(staging,local,"PW guarded planning asphalt");
+                        foreach(var surface in asphalt)
+                        {
+                            surface.transform.SetParent(planningRoot.transform,true);
+                            surface.name="Asphalt";
+                        }
+                        Physics.SyncTransforms();
+                        result=VerifyGuardedTurnaroundPlanning(source,agent,rb,body,wheels,a,forward,planningRoot.transform,asphalt);
+                    }
                     if(turnaroundGeometry)
                     {
                         Debug.Log(result);
@@ -965,6 +992,111 @@ namespace DeliveryDriver.EditorTools
                 verify();
             }
             if(result!=null)Debug.Log(result+" Temporary scenes closed; source unchanged. Full Generate locked.");
+        }
+
+        private static string VerifyGuardedTurnaroundPlanning(Scene source,NpcCarAgent agent,Rigidbody rb,BoxCollider body,
+            WheelCollider[] wheels,SplineRoad road,bool forward,Transform surfaceRoot,List<MeshCollider> asphalt)
+        {
+            const int unitBudget=32;const double timeBudget=2.0;
+            var start=rb.position;var rotation=rb.rotation;var linear=rb.linearVelocity;var angular=rb.angularVelocity;
+            var surfaces=NpcTurnaroundSurfaceSource.Capture(surfaceRoot);
+            if(!new HashSet<MeshCollider>(asphalt).SetEquals(surfaces.GetCurrentSurfaces())||
+                !agent.IsWaitingForTurnaround||agent.EditorPilotRouteCount!=2||agent.IsControlledExternally)
+                throw new InvalidOperationException("Missing held agent or exact copied asphalt source.");
+
+            NpcTurnaroundPlanningSession Begin()=>NpcTurnaroundPlanningSession.Begin(agent,surfaces,body,wheels);
+            void StartProbe(NpcTurnaroundPlanningSession session)
+            {
+                if(session.Advance(unitBudget,timeBudget)<=0||session.IsInvalidated||session.TryGetResult(out _))
+                    throw new InvalidOperationException("Expected in-progress guarded search without a partial result.");
+            }
+            void RequireInvalid(NpcTurnaroundPlanningSession session,string reason)
+            {
+                long before=session.WorkUnits;
+                if(session.Advance(unitBudget,timeBudget)!=0||!session.IsInvalidated||
+                    session.TryGetResult(out _)||session.WorkUnits!=before)
+                    throw new InvalidOperationException("Stale planning continued or exposed a result after "+reason+".");
+            }
+
+            using(var pending=Begin())
+            {
+                StartProbe(pending);
+                var changed=asphalt[0];changed.enabled=false;
+                try{RequireInvalid(pending,"surface disable");}
+                finally{changed.enabled=true;}
+                if(!surfaces.IsCurrent())throw new InvalidOperationException("Temporary surface not restored.");
+                RequireInvalid(pending,"surface restoration");
+            }
+            Debug.Log("[ProceduralWorld] V9.2e4f SURFACE INVALIDATION PASS: no stale work/result after disable and restoration.");
+            using(var pending=Begin())
+            {
+                StartProbe(pending);agent.IsControlledExternally=true;
+                try{RequireInvalid(pending,"external owner");}
+                finally{agent.IsControlledExternally=false;}
+                RequireInvalid(pending,"ownership restoration");
+            }
+            Debug.Log("[ProceduralWorld] V9.2e4f OWNERSHIP INVALIDATION PASS: no stale work/result.");
+            using(var pending=Begin())
+            {
+                StartProbe(pending);float width=road.laneWidth;road.laneWidth=width+.1f;
+                try{RequireInvalid(pending,"lane width revision");}
+                finally{road.laneWidth=width;}
+                RequireInvalid(pending,"road restoration");
+            }
+            Debug.Log("[ProceduralWorld] V9.2e4f ROAD INVALIDATION PASS: no stale work/result.");
+            using(var pending=Begin())
+            {
+                StartProbe(pending);pending.Invalidate();RequireInvalid(pending,"explicit world revision");
+            }
+            Debug.Log("[ProceduralWorld] V9.2e4f EXPLICIT INVALIDATION PASS: no stale work/result.");
+
+            int slices=0,maxUnits=0;double maxMs=0,cumulativeMs=0;
+            using(var complete=Begin())
+            {
+                NpcTurnaroundGeometry.SearchResult plan;
+                while(!complete.TryGetResult(out plan))
+                {
+                    if(complete.IsInvalidated||++slices>100000)
+                        throw new InvalidOperationException("Stable guarded planning did not complete.");
+                    int units=complete.Advance(unitBudget,timeBudget);
+                    if(units<0||units>unitBudget||complete.IsInvalidated)
+                        throw new InvalidOperationException("Guarded search budget or validity failure.");
+                    maxUnits=Mathf.Max(maxUnits,units);
+                    maxMs=Math.Max(maxMs,complete.LastSliceMilliseconds);
+                    cumulativeMs+=complete.LastSliceMilliseconds;
+                    if(slices%25==0&&EditorUtility.DisplayCancelableProgressBar("V9.2e4f guarded search",
+                        "Work "+complete.WorkUnits,Mathf.Clamp01(complete.WorkUnits/4507f)))
+                        throw new OperationCanceledException();
+                }
+                if(plan==null||plan.Total!=1782||plan.GoalRejected!=1661||plan.AsphaltRejected!=114||
+                    plan.OverlapRejected!=0||plan.Passed!=7||plan.Steer!=35f||plan.Side!=-1||
+                    plan.Angles==null||!plan.Angles.SequenceEqual(new[]{50f,30f,100f})||
+                    Mathf.Abs(plan.Length-11.404f)>.002f||Mathf.Abs(plan.GoalError-.359f)>.002f||
+                    Mathf.Abs(plan.HeadingError-.08f)>.02f||complete.WorkUnits!=4507)
+                    throw new InvalidOperationException("Guarded search differs from measured repaired-scene geometry reference.");
+                if(Vector3.Distance(start,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f||
+                    Vector3.Distance(linear,rb.linearVelocity)>.001f||Vector3.Distance(angular,rb.angularVelocity)>.001f||
+                    agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward||
+                    !agent.IsWaitingForTurnaround||agent.IsControlledExternally||agent.EditorPilotRouteCount!=2)
+                    throw new InvalidOperationException("Guarded search changed held NPC state.");
+                Debug.Log("[ProceduralWorld] V9.2e4f GUARDED PLAN READY: "+plan.Total+" candidates/"+plan.Passed+
+                    " accepted, "+complete.WorkUnits+" work units, "+slices+" slices, max "+maxUnits+"/"+unitBudget+
+                    " units, cumulative guarded Advance "+cumulativeMs.ToString("F3")+" ms, max guarded Advance "+
+                    maxMs.ToString("F3")+" ms; identical reference geometry; no movement or route change.");
+                // Deliberate lifecycle stimulus only after the held-state proof.
+                // Existing reset API clears the route; no spawn, physics step or
+                // pose change. A completed plan must no longer be retrievable.
+                agent.ResetForPoolReturn();
+                if(complete.TryGetResult(out _)||!complete.IsInvalidated)
+                    throw new InvalidOperationException("Completed plan survived NPC route/lifecycle reset.");
+                RequireInvalid(complete,"pool reset");
+                if(Vector3.Distance(start,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f)
+                    throw new InvalidOperationException("Lifecycle reset moved the held NPC.");
+                Debug.Log("[ProceduralWorld] V9.2e4f COMPLETED PLAN INVALIDATION PASS: pool reset revoked retrieval.");
+            }
+            return "[ProceduralWorld] V9.2e4f NPC GUARDED TURNAROUND PLANNING PILOT PASS: "+source.path+
+                "; "+surfaces.Count+" surfaces, stable guarded plan matches reference; surface, ownership, road, explicit revision and completed pool-reset invalidation passed; "+
+                "no maneuver or route commit, no NPC pose mutation; consecutive Edit Mode slices only, no runtime scheduling or moving traffic certification.";
         }
 
         private static string VerifyTurnaroundBudget(Scene source,NpcCarAgent agent,Rigidbody rb,SplineRoad road,bool forward,
