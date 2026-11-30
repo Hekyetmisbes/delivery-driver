@@ -336,6 +336,8 @@ namespace DeliveryDriver.EditorTools
                 .Concat(new[]{scene.path,chosen,audit.checkpoint,shops.sourceScene,land.sourceScene,links.sourceScene,mixedPlan,mixedReport,
                     landscapePlan,landscapeReport,linkPlan,linkReport,infillPath,dir+"/PilotReport.txt"})
                 .Concat(repaired?new[]{auditedScene,repairPath,gapPath}.Concat(repair.repairs.Select(e=>e.mesh)):Enumerable.Empty<string>())
+                .Concat(repaired&&!string.IsNullOrEmpty(repair.parentRepairScene)?
+                    JunctionProofFiles(repair,dir,scene.name.Substring("RoadRepairPilot_".Length)):Enumerable.Empty<string>())
                 .Distinct().ToDictionary(x=>x,x=>InfillHash(x));
             // Watch shared geometry too; no asset is cloned or saved by the gate.
             var assets=root.GetComponentsInChildren<MeshFilter>(false).Select(x=>(UnityEngine.Object)x.sharedMesh)

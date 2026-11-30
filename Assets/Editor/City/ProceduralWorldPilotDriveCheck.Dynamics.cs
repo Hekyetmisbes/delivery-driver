@@ -266,6 +266,14 @@ namespace DeliveryDriver.EditorTools
                     throw new InvalidOperationException("Could not activate clean temporary physics staging scene.");
                 var copies=new Dictionary<Collider,Collider>();
                 foreach(var c in sourceColliders)copies.Add(c,CloneStaticCollider(c,staging,local));
+                var originalByCopy=copies.ToDictionary(x=>x.Value,x=>x.Key);
+                string OriginalPath(Collider collider)
+                {
+                    if(!originalByCopy.TryGetValue(collider,out var original))return collider.name;
+                    var names=new List<string>();
+                    for(var t=original.transform;t!=null;t=t.parent)names.Add(t.name);
+                    names.Reverse();return string.Join("/",names);
+                }
                 var asphalt=sourceAsphalt.Select(c=>(MeshCollider)copies[c]).ToList();
                 var asphaltSet=new HashSet<Collider>(asphalt);
                 Quaternion rotation=Quaternion.LookRotation(forward,Vector3.up);
@@ -398,7 +406,9 @@ namespace DeliveryDriver.EditorTools
                     if(count==contacts.Length)throw new InvalidOperationException("Body overlap query overflow.");
                     for(int i=0;i<count;i++)
                         if(contacts[i]!=body&&!wheels.Contains(contacts[i] as WheelCollider))
-                            throw new InvalidOperationException("Body overlaps copied environment collider "+contacts[i].name);
+                            throw new InvalidOperationException("Body overlaps copied environment collider "+contacts[i].name+
+                                "; source "+OriginalPath(contacts[i])+"; vehicle "+rb.position.ToString("F3")+
+                                "; heading "+rb.rotation.eulerAngles.y.ToString("F2")+" deg; distance "+stats.distance.ToString("F2")+" m.");
                 }
                 void Tick(bool grounded)
                 {

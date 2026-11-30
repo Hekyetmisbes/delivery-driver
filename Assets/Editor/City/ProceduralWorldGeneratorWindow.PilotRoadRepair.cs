@@ -35,6 +35,12 @@ namespace DeliveryDriver.EditorTools
             public float removedSurfaceArea;
             public List<CurbRepairItem> repairs=new List<CurbRepairItem>();
             public List<RoadGapCandidate> gaps=new List<RoadGapCandidate>();
+            // Optional V9.1d continuation; old V9.1a reports remain readable.
+            public string parentRepairScene,parentRepairSceneSha256,parentRepairReport,parentRepairReportSha256,parentGapReport,parentGapReportSha256;
+            public int continuityNodes,continuityAsphaltTriangles,continuitySidewalkTriangles,continuityClippedTriangles,continuityProbes;
+            public float continuityRemovedArea;
+            public List<JunctionMeshProof> continuityMeshes=new List<JunctionMeshProof>();
+            public List<JunctionSurfaceProof> continuitySurfaces=new List<JunctionSurfaceProof>();
         }
         private struct CurbVertex
         {
@@ -111,9 +117,13 @@ namespace DeliveryDriver.EditorTools
         private static List<CurbCutter> CurbCutters(SplineRoad road,RoadIntersection node)
         {
             var other=node.connectedRoads.Single(x=>x!=road);
-            var a=other.transform.Find("Asphalt");var f=a?.GetComponent<MeshFilter>();var c=a?.GetComponent<MeshCollider>();
+            return JunctionCutters(other.transform.Find("Asphalt"),node);
+        }
+        private static List<CurbCutter> JunctionCutters(Transform a,RoadIntersection node)
+        {
+            var f=a?.GetComponent<MeshFilter>();var c=a?.GetComponent<MeshCollider>();
             if(f==null||c==null||!c.enabled||c.sharedMesh==null||c.sharedMesh!=f.sharedMesh)
-                throw new InvalidOperationException("Missing adjacent asphalt mesh: "+other.name);
+                throw new InvalidOperationException("Missing adjacent road surface at "+node.name);
             Vector3[] vs=f.sharedMesh.vertices.Select(v=>f.transform.TransformPoint(v)).ToArray();
             var ts=f.sharedMesh.triangles;var result=new List<CurbCutter>();
             var center=PilotXZ(node.transform.position);
@@ -136,17 +146,21 @@ namespace DeliveryDriver.EditorTools
             var nodes=new[]{road.startIntersection,road.endIntersection}.Where(n=>n!=null&&n.connectedRoads.Count==2).Distinct().ToArray();
             if(nodes.Length==0)return null;
             var cuts=nodes.SelectMany(n=>CurbCutters(road,n)).ToArray();
+            return PlanCurbSurface(road.transform.Find("Sidewalks"),road.name,cuts,protectedPaths,report);
+        }
+        private static CurbEdit PlanCurbSurface(Transform t,string label,CurbCutter[] cuts,List<Rect> protectedPaths,RoadRepairReport report)
+        {
             if(cuts.Length==0)return null;
-            var t=road.transform.Find("Sidewalks");var f=t?.GetComponent<MeshFilter>();var c=t?.GetComponent<MeshCollider>();
+            var f=t?.GetComponent<MeshFilter>();var c=t?.GetComponent<MeshCollider>();
             if(f==null||c==null||!c.enabled||c.sharedMesh==null||f.sharedMesh!=c.sharedMesh)
-                throw new InvalidOperationException("Missing matching sidewalk collider: "+road.name);
+                throw new InvalidOperationException("Missing matching sidewalk collider: "+label);
             var mesh=f.sharedMesh;
             var vertices=mesh.vertices.ToList();var normals=mesh.normals.ToList();var uv=mesh.uv.ToList();
             if(mesh.subMeshCount!=1||vertices.Count!=normals.Count||vertices.Count!=uv.Count)
-                throw new InvalidOperationException("Unsupported pilot curb mesh layout: "+road.name);
+                throw new InvalidOperationException("Unsupported pilot curb mesh layout: "+label);
             var world=vertices.Select(x=>t.TransformPoint(x)).ToArray();
             var indices=mesh.triangles;var output=new List<int>();
-            var info=new CurbRepairItem{road=road.name};
+            var info=new CurbRepairItem{road=label};
             var touched=new HashSet<string>();
             for(int i=0;i<indices.Length;i+=3)
             {
@@ -164,7 +178,7 @@ namespace DeliveryDriver.EditorTools
                         if(protectedPaths.Any(r=>InfillTouch(r,PilotBox(removed.Select(x=>PilotXZ(x.p))))))
                         {
                             report.protectedConflicts++;
-                            throw new InvalidOperationException("Curb repair touches an existing physical pedestrian approach on "+road.name+
+                            throw new InvalidOperationException("Curb repair touches an existing physical pedestrian approach on "+label+
                                 " at "+cut.node+". No existing access will be cut.");
                         }
                         changed=true;touched.Add(cut.node);info.removedSurfaceArea+=CurbArea(removed);next.AddRange(rest);
@@ -196,7 +210,7 @@ namespace DeliveryDriver.EditorTools
                 for(int j=0;j<3;j++)p.Add(new CurbVertex{p=t.TransformPoint(vertices[output[i+j]])});
                 foreach(var cut in cuts)
                     if(CurbSubtract(p,cut,out _,out var remaining)&&CurbArea(remaining)>.002f)
-                        throw new InvalidOperationException("Residual curb/asphalt overlap on "+road.name+" at "+cut.node);
+                        throw new InvalidOperationException("Residual curb/asphalt overlap on "+label+" at "+cut.node);
             }
             var newMesh=new Mesh{name=mesh.name+" - V9.1a local curb repair"};
             try

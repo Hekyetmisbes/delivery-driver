@@ -1,0 +1,467 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using TrafficSystem.Spline;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using Object=UnityEngine.Object;
+
+namespace DeliveryDriver.EditorTools
+{
+    public sealed partial class ProceduralWorldGeneratorWindow
+    {
+        [Serializable] private sealed class JunctionMeshProof
+        {
+            public string owner,child,mesh,sha256;
+        }
+        [Serializable] private sealed class JunctionSurfaceProof
+        {
+            public string node,owner,child;
+            public Vector3 a,b,c;
+        }
+        private sealed class JunctionAppend
+        {
+            public Transform surface;
+            public List<JunctionSurfaceProof> triangles=new List<JunctionSurfaceProof>();
+        }
+
+        [MenuItem("Tools/Delivery Driver/City/Repair Wide Junction Continuity",false,24)]
+        private static void RunJunctionContinuity()
+        {
+            try{BuildJunctionContinuity();}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.1d junction continuity cancelled.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1d JUNCTION CONTINUITY BLOCKED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+
+        private static Transform JunctionRoadRoot(GameObject root)=>root.transform.Find("Roads and junction visuals")??
+            throw new InvalidOperationException("Missing road visual root.");
+
+        private static MeshCollider JunctionSurface(Transform t)
+        {
+            var f=t?.GetComponent<MeshFilter>();var c=t?.GetComponent<MeshCollider>();
+            if(f==null||c==null||!c.enabled||c.isTrigger||c.convex||!t.gameObject.activeInHierarchy||
+                c.sharedMesh==null||f.sharedMesh!=c.sharedMesh)
+                throw new InvalidOperationException("Invalid physical road surface: "+(t==null?"missing":t.parent.name+"/"+t.name));
+            return c;
+        }
+
+        private static IEnumerable<(Transform surface,RoadIntersection node)> JunctionCurbs(GameObject root,SplineRoad[] roads)
+        {
+            var roadRoot=JunctionRoadRoot(root);
+            foreach(var road in roads)
+            foreach(var node in new[]{road.startIntersection,road.endIntersection}.Distinct())
+                if(node.connectedRoads.Count>=2)yield return (road.transform.Find("Sidewalks"),node);
+            foreach(var node in roads.SelectMany(r=>new[]{r.startIntersection,r.endIntersection}).Distinct().Where(n=>n.connectedRoads.Count>=3))
+                yield return (roadRoot.Find("Intersection_"+node.name+"/SidewalkBase"),node);
+        }
+
+        private static CurbCutter[] JunctionAsphaltCuts(GameObject root,RoadIntersection n)
+        {
+            var cuts=n.connectedRoads.SelectMany(r=>JunctionCutters(r.transform.Find("Asphalt"),n)).ToList();
+            if(n.connectedRoads.Count>=3)
+                cuts.AddRange(JunctionCutters(JunctionRoadRoot(root).Find("Intersection_"+n.name+"/Asphalt"),n));
+            return cuts.ToArray();
+        }
+
+        private static List<Rect> JunctionProtectedPaths(GameObject root)
+        {
+            var names=new[]{"Pedestrian approaches - verified local mesh","V8.2 Supplemental pedestrian approaches",
+                "V8.4 Physical court axes and branches","V8.5 Neighborhood pedestrian axes and branches","V8.6 Oriented urban pedestrian axes and branches",
+                "V8.7 Direct residential court links","V8.9 Mixed use pedestrian approaches"};
+            return names.SelectMany(n=>{
+                var t=root.transform.Find(n)??throw new InvalidOperationException("Missing protected path group "+n);
+                return t.Cast<Transform>().Select(child=>InfillPad(InfillBounds(DistrictPath(child).bounds),.05f));
+            }).ToList();
+        }
+
+        // Actual existing mesh row at a degree-two endpoint. Use referenced
+        // vertices only; fail closed rather than guessing a seam position.
+        private static Vector3 JunctionMouthVertex(Transform surface,Vector3 expected)
+        {
+            var mesh=JunctionSurface(surface).sharedMesh;
+            var vertices=mesh.vertices;
+            var actual=mesh.triangles.Distinct().Select(i=>surface.TransformPoint(vertices[i]))
+                .OrderBy(v=>(v-expected).sqrMagnitude).First();
+            if(Vector3.Distance(expected,actual)>.025f)
+                throw new InvalidOperationException("Could not match actual road mouth at "+surface.parent.name+"/"+surface.name+
+                    "; expected "+expected.ToString("F3")+", nearest "+actual.ToString("F3"));
+            return actual;
+        }
+        private static Vector3 JunctionDirection(SplineRoad r,RoadIntersection n)
+        {
+            bool start=r.startIntersection==n;
+            if(!start&&r.endIntersection!=n)throw new InvalidOperationException("Invalid junction membership.");
+            var a=r.GetControlPoint(start?0:r.ControlPointCount-1);
+            var b=r.GetControlPoint(start?1:r.ControlPointCount-2);
+            var dir=b-a;dir.y=0;
+            if(dir.sqrMagnitude<.0001f||Vector3.Distance(a,n.transform.position)>.025f)
+                throw new InvalidOperationException("Invalid degree-two mouth direction at "+n.name);
+            return dir.normalized;
+        }
+
+        private static float JunctionProjectedArea(Vector3 a,Vector3 b,Vector3 c)=>
+            Mathf.Abs(CurbCross(PilotXZ(b-a),PilotXZ(c-a)))*.5f;
+
+        private static void JunctionCheckPatch(Vector3 a,Vector3 b,Vector3 c,TerrainCollider terrain,Rect[] obstacles,string node)
+        {
+            if(JunctionProjectedArea(a,b,c)<.0001f)return;
+            var bounds=PilotBox(new[]{PilotXZ(a),PilotXZ(b),PilotXZ(c)});
+            if(obstacles.Any(r=>InfillTouch(r,bounds)&&PilotTriangleOverlapsRect(PilotXZ(a),PilotXZ(b),PilotXZ(c),r)))
+                throw new InvalidOperationException("Corner patch conflicts with retained non-road geometry at "+node);
+            if(PilotTriangleGrade(a,b,c)>.35f)
+                throw new InvalidOperationException("Corner patch exceeds 35% local surface grade at "+node);
+            int steps=Mathf.Max(1,Mathf.CeilToInt(Mathf.Max(Vector3.Distance(a,b),Mathf.Max(Vector3.Distance(b,c),Vector3.Distance(c,a)))/.5f));
+            for(int i=0;i<=steps;i++)for(int j=0;j<=steps-i;j++)
+            {
+                Vector3 q=a+(b-a)*(i/(float)steps)+(c-a)*(j/(float)steps);
+                if(!PilotSurfaceRay(terrain,PilotXZ(q),q.y,out float y)||q.y<y-.001f||q.y-y>.5f)
+                    throw new InvalidOperationException("Corner patch unsupported by terrain at "+node+" "+q.ToString("F3"));
+            }
+        }
+
+        private static void JunctionAddTriangle(Dictionary<Transform,JunctionAppend> appends,Transform surface,RoadIntersection node,
+            Vector3 a,Vector3 b,Vector3 c,TerrainCollider terrain,Rect[] obstacles)
+        {
+            if(JunctionProjectedArea(a,b,c)<.0001f)return;
+            if(surface.name=="Asphalt"&&PilotTriangleGrade(a,b,c)>.15f)
+                throw new InvalidOperationException("Asphalt corner exceeds 15% grade at "+node.name);
+            JunctionCheckPatch(a,b,c,terrain,obstacles,node.name);
+            if(Vector3.Cross(b-a,c-a).y<0){var t=b;b=c;c=t;}
+            if(!appends.TryGetValue(surface,out var edit)){edit=new JunctionAppend{surface=surface};appends.Add(surface,edit);}
+            edit.triangles.Add(new JunctionSurfaceProof{node=node.name,owner=surface.parent.name,child=surface.name,a=a,b=b,c=c});
+        }
+
+        private static List<List<CurbVertex>> JunctionUncovered(Vector3 a,Vector3 b,Vector3 c,CurbCutter[] cuts)
+        {
+            var pieces=new List<List<CurbVertex>>{new List<CurbVertex>{new CurbVertex{p=a},new CurbVertex{p=b},new CurbVertex{p=c}}};
+            foreach(var cut in cuts)
+            {
+                var next=new List<List<CurbVertex>>();
+                foreach(var p in pieces)
+                    if(CurbSubtract(p,cut,out var outside,out _))next.AddRange(outside);else next.Add(p);
+                pieces=next;
+                if(pieces.Count>256)throw new InvalidOperationException("Corner patch fragmentation limit.");
+                if(pieces.Count==0)break;
+            }
+            return pieces;
+        }
+
+        private static Dictionary<Transform,JunctionAppend> PlanJunctionCorners(GameObject root,SplineRoad[] roads,RoadRepairReport report)
+        {
+            var result=new Dictionary<Transform,JunctionAppend>();
+            var roadRoot=JunctionRoadRoot(root);
+            var terrain=root.GetComponentsInChildren<TerrainCollider>(false).Single();
+            var obstacles=root.GetComponentsInChildren<Collider>(false)
+                .Where(c=>c.enabled&&c!=terrain&&!c.transform.IsChildOf(roadRoot))
+                .Select(c=>InfillPad(InfillBounds(c.bounds),.025f)).ToArray();
+            var nodes=roads.SelectMany(r=>new[]{r.startIntersection,r.endIntersection}).Distinct()
+                .Where(n=>n.connectedRoads.Count==2).OrderBy(n=>n.name,StringComparer.Ordinal).ToArray();
+            foreach(var node in nodes)
+            {
+                var pair=node.connectedRoads.OrderBy(r=>r.name,StringComparer.Ordinal).ToArray();
+                var d=new[]{JunctionDirection(pair[0],node),JunctionDirection(pair[1],node)};
+                float dot=Vector3.Dot(d[0],d[1]);
+                if(dot<-.99999f)continue; // straight shared cross-section, no wedge
+                if(dot>.98f)throw new InvalidOperationException("Near-reversing road corner requires redesign: "+node.name);
+                var asphalt=pair.Select(r=>r.transform.Find("Asphalt")).ToArray();
+                var curb=pair.Select(r=>r.transform.Find("Sidewalks")).ToArray();
+                var middle=node.transform.position+Vector3.up*.03f;
+                var outer=new Vector3[2];var sidewalkRows=new Vector3[2][];
+                for(int i=0;i<2;i++)
+                {
+                    Vector3 side=Vector3.Cross(Vector3.up,d[i]).normalized;
+                    if(Vector3.Dot(side,d[1-i])>0f)side=-side;
+                    outer[i]=JunctionMouthVertex(asphalt[i],middle+side*4.25f);
+                    sidewalkRows[i]=new Vector3[4];
+                    for(int j=0;j<4;j++)
+                    {
+                        float offset=2.2f*j/3f;
+                        float lift=Mathf.SmoothStep(0f,.15f,Mathf.Clamp01(offset/.25f));
+                        sidewalkRows[i][j]=JunctionMouthVertex(curb[i],middle+side*(4.25f+offset)+Vector3.up*lift);
+                    }
+                }
+                middle=JunctionMouthVertex(asphalt[0],middle);
+                var middleOther=JunctionMouthVertex(asphalt[1],middle);
+                if(Vector3.Distance(middle,middleOther)>.005f)throw new InvalidOperationException("Road center seam differs at "+node.name);
+                if(JunctionProjectedArea(middle,outer[0],outer[1])<.001f)continue;
+                var cuts=JunctionAsphaltCuts(root,node);
+                // Check nearby foreign road and sidewalk geometry, not their long
+                // overall road AABBs. Do not extend an existing corner into
+                // a different road or intersection.
+                var owned=new HashSet<Transform>(asphalt.Concat(curb));
+                var foreign=roadRoot.GetComponentsInChildren<MeshCollider>(false)
+                    .Where(c=>c.enabled&&(c.name=="Asphalt"||c.name=="Sidewalks"||c.name=="SidewalkBase")&&
+                        !owned.Contains(c.transform)&&
+                        InfillTouch(InfillBounds(c.bounds),new Rect(middle.x-7f,middle.z-7f,14f,14f)))
+                    .SelectMany(c=>JunctionCutters(c.transform,node)).ToArray();
+                void CheckForeign(Vector3 a,Vector3 b,Vector3 c)
+                {
+                    var polygon=new List<CurbVertex>{new CurbVertex{p=a},new CurbVertex{p=b},new CurbVertex{p=c}};
+                    if(foreign.Any(cut=>CurbSubtract(polygon,cut,out _,out var intersection)&&CurbArea(intersection)>.002f))
+                        throw new InvalidOperationException("Corner patch conflicts with unrelated road geometry at "+node.name);
+                }
+                var pieces=JunctionUncovered(middle,outer[0],outer[1],cuts);
+                if(pieces.Sum(CurbArea)<.001f)continue;
+                foreach(var p in pieces)for(int i=1;i+1<p.Count;i++)
+                {
+                    CheckForeign(p[0].p,p[i].p,p[i+1].p);
+                    JunctionAddTriangle(result,asphalt[0],node,p[0].p,p[i].p,p[i+1].p,terrain,obstacles);
+                }
+                // Fill corresponding outer sidewalk wedge using actual bevel rows.
+                // No old road or sidewalk vertex is moved. No lane paint is added.
+                for(int j=0;j<3;j++)
+                {
+                    var a=sidewalkRows[0][j];var b=sidewalkRows[1][j];
+                    var c=sidewalkRows[0][j+1];var e=sidewalkRows[1][j+1];
+                    CheckForeign(a,b,c);CheckForeign(c,b,e);
+                    JunctionAddTriangle(result,curb[0],node,a,b,c,terrain,obstacles);
+                    JunctionAddTriangle(result,curb[0],node,c,b,e,terrain,obstacles);
+                }
+                report.continuityNodes++;
+            }
+            return result;
+        }
+
+        private static Mesh AppendJunctionTriangles(JunctionAppend edit)
+        {
+            var t=edit.surface;var mesh=JunctionSurface(t).sharedMesh;
+            var v=mesh.vertices.ToList();var n=mesh.normals.ToList();var uv=mesh.uv.ToList();var tris=mesh.triangles.ToList();
+            if(mesh.subMeshCount!=1||v.Count!=n.Count||v.Count!=uv.Count)
+                throw new InvalidOperationException("Unsupported road mesh layout "+t.parent.name+"/"+t.name);
+            foreach(var p in edit.triangles)
+            {
+                var a=t.InverseTransformPoint(p.a);var b=t.InverseTransformPoint(p.b);var c=t.InverseTransformPoint(p.c);
+                var normal=Vector3.Cross(b-a,c-a).normalized;int first=v.Count;
+                foreach(var q in new[]{a,b,c}){v.Add(q);n.Add(normal);uv.Add(new Vector2(q.x,q.z)/4f);}
+                tris.Add(first);tris.Add(first+1);tris.Add(first+2);
+            }
+            var result=new Mesh{name=mesh.name+" - V9.1d corner continuity"};
+            try
+            {
+                if(v.Count>65535)result.indexFormat=UnityEngine.Rendering.IndexFormat.UInt32;
+                result.SetVertices(v);result.SetNormals(n);result.SetUVs(0,uv);result.SetTriangles(tris,0);result.RecalculateBounds();
+                return result;
+            }
+            catch{Object.DestroyImmediate(result);throw;}
+        }
+
+        private static IEnumerable<string> JunctionProofFiles(RoadRepairReport r,string dir,string suffix)
+        {
+            if(string.IsNullOrEmpty(r.parentRepairScene)||!r.parentRepairScene.StartsWith(dir+"/RoadRepairPilot_",StringComparison.Ordinal)||
+                r.parentRepairScene==r.scene||!File.Exists(r.parentRepairScene)||InfillHash(r.parentRepairScene)!=r.parentRepairSceneSha256||
+                string.IsNullOrEmpty(r.parentRepairReport)||string.IsNullOrEmpty(r.parentGapReport)||
+                !File.Exists(r.parentRepairReport)||InfillHash(r.parentRepairReport)!=r.parentRepairReportSha256||
+                !File.Exists(r.parentGapReport)||InfillHash(r.parentGapReport)!=r.parentGapReportSha256||
+                r.continuityMeshes==null||r.continuityMeshes.Count<1||r.continuitySurfaces==null||
+                r.continuityAsphaltTriangles!=r.continuitySurfaces.Count(x=>x.child=="Asphalt")||
+                r.continuitySidewalkTriangles!=r.continuitySurfaces.Count(x=>x.child=="Sidewalks")||
+                r.continuityProbes!=r.continuitySurfaces.Count*3||
+                r.continuityNodes<0||r.continuityClippedTriangles<0||
+                !LandscapeFinite(r.continuityRemovedArea)||r.continuityRemovedArea<0f||
+                r.continuityAsphaltTriangles+r.continuityClippedTriangles<1)
+                throw new InvalidOperationException("Invalid V9.1d continuation proof.");
+            string parentSuffix=Path.GetFileNameWithoutExtension(r.parentRepairScene).Substring("RoadRepairPilot_".Length);
+            if(r.parentRepairReport!=dir+"/RoadRepairReport_"+parentSuffix+".json"||
+                r.parentGapReport!=dir+"/SourceRoadGapReview_"+parentSuffix+".json")
+                throw new InvalidOperationException("Parent repair proof identity differs.");
+            var parent=JsonUtility.FromJson<RoadRepairReport>(File.ReadAllText(r.parentRepairReport));
+            var gap=JsonUtility.FromJson<SourceGapReport>(File.ReadAllText(r.parentGapReport));
+            if(parent==null||gap==null||!string.IsNullOrEmpty(parent.parentRepairScene)||parent.scene!=r.parentRepairScene||
+                parent.sceneSha256!=r.parentRepairSceneSha256||parent.sourceScene!=r.sourceScene||parent.sourceSha256!=r.sourceSha256||
+                parent.roads!=r.roads||parent.retainedBuildings!=r.retainedBuildings||parent.retainedProps!=r.retainedProps||
+                parent.retainedAccessMeshes!=r.retainedAccessMeshes||gap.scene!=parent.scene||gap.sceneSha256!=parent.sceneSha256||
+                gap.repairReportSha256!=r.parentRepairReportSha256||gap.unresolved!=0)
+                throw new InvalidOperationException("Parent road repair/source review differs.");
+            yield return r.parentRepairScene;yield return r.parentRepairReport;yield return r.parentGapReport;
+            var seen=new HashSet<string>();
+            foreach(var m in r.continuityMeshes)
+            {
+                if(m==null||string.IsNullOrEmpty(m.owner)||string.IsNullOrEmpty(m.child)||!seen.Add(m.owner+"/"+m.child)||
+                    string.IsNullOrEmpty(m.mesh)||!m.mesh.StartsWith(dir+"/RoadRepairAssets_"+suffix+"/",StringComparison.Ordinal)||
+                    !File.Exists(m.mesh)||InfillHash(m.mesh)!=m.sha256)
+                    throw new InvalidOperationException("V9.1d mesh asset differs.");
+                yield return m.mesh;
+            }
+        }
+
+        private static int VerifyJunctionSurfaces(GameObject root,RoadRepairReport report)
+        {
+            int probes=0;var roadRoot=JunctionRoadRoot(root);
+            foreach(var p in report.continuitySurfaces)
+            {
+                if(p==null||(p.child!="Asphalt"&&p.child!="Sidewalks")||
+                    !report.continuityMeshes.Any(m=>m.owner==p.owner&&m.child==p.child))
+                    throw new InvalidOperationException("Missing corner surface proof.");
+                var collider=JunctionSurface(roadRoot.Find(p.owner+"/"+p.child));
+                foreach(var q in new[]{(p.a+p.b+p.c)/3f,p.a*.2f+p.b*.6f+p.c*.2f,p.a*.2f+p.b*.2f+p.c*.6f})
+                {
+                    if(!PilotSurfaceRay(collider,PilotXZ(q),q.y,out float y)||Mathf.Abs(y-q.y)>.005f)
+                        throw new InvalidOperationException("Corner collider seam/sample mismatch at "+p.node+" "+p.child);
+                    probes++;
+                }
+            }
+            return probes;
+        }
+
+        private static void VerifyJunctionContinuity(GameObject root,SplineRoad[] roads,RoadRepairReport report,List<Rect> protectedPaths)
+        {
+            var rr=JunctionRoadRoot(root);
+            foreach(var m in report.continuityMeshes)
+                if(AssetDatabase.GetAssetPath(JunctionSurface(rr.Find(m.owner+"/"+m.child)).sharedMesh)!=m.mesh)
+                    throw new InvalidOperationException("Continuity mesh identity differs "+m.owner+"/"+m.child);
+            if(VerifyJunctionSurfaces(root,report)!=report.continuityProbes)
+                throw new InvalidOperationException("Corner sample accounting differs.");
+            foreach(var group in JunctionCurbs(root,roads).GroupBy(x=>x.surface))
+            {
+                var cuts=group.SelectMany(x=>JunctionAsphaltCuts(root,x.node)).ToArray();
+                var check=PlanCurbSurface(group.Key,group.Key.parent.name+"/"+group.Key.name,cuts,protectedPaths,new RoadRepairReport());
+                if(check==null)continue;
+                Object.DestroyImmediate(check.replacement);
+                if(check.info.removedSurfaceArea>.002f)throw new InvalidOperationException("Residual junction curb intrusion "+group.Key.parent.name);
+            }
+        }
+
+        private static void BuildJunctionContinuity()
+        {
+            var source=SceneManager.GetActiveScene();
+            if(EditorApplication.isPlayingOrWillChangePlaymode||EditorApplication.isCompiling||PilotManualDriveWindow.HasLiveSession||
+                PrefabStageUtility.GetCurrentPrefabStage()!=null||SceneManager.sceneCount!=1||source.isDirty||
+                !source.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
+                throw new InvalidOperationException("Open only the saved verified V9.1a RoadRepairPilot in Edit Mode.");
+            Action verify=RequireWideDriveEvidence(source);
+            string dir=Path.GetDirectoryName(source.path).Replace('\\','/');
+            var report=ReadRoadRepairProof(source,dir,out string parentReport,out string parentGap);
+            if(!string.IsNullOrEmpty(report.parentRepairScene))throw new InvalidOperationException("This is already a V9.1d continuation.");
+            var gap=JsonUtility.FromJson<SourceGapReport>(File.ReadAllText(parentGap));
+            var checkpoint=JsonUtility.FromJson<ProceduralWorldPlanner.PreviewSnapshot>(File.ReadAllText(gap.checkpoint));
+            if(gap.unresolved!=0||checkpoint==null||checkpoint.fingerprint!=gap.fingerprint||InfillHash(gap.checkpoint)!=gap.checkpointSha256)
+                throw new InvalidOperationException("Matching resolved source gap evidence required.");
+            if(!EditorUtility.DisplayDialog("Repair junction continuity?","Fill local degree-two outer road wedges and remove curb intrusion at existing junctions in a separate scene. No new road or source scene changes.","Build separate scene","Cancel"))return;
+            verify();
+            report.continuityMeshes=new List<JunctionMeshProof>();
+            report.continuitySurfaces=new List<JunctionSurfaceProof>();
+            report.parentRepairScene=source.path;report.parentRepairSceneSha256=InfillHash(source.path);
+            report.parentRepairReport=parentReport;report.parentRepairReportSha256=InfillHash(parentReport);
+            report.parentGapReport=parentGap;report.parentGapReportSha256=InfillHash(parentGap);
+            report.limitation="V9.1a proof retained; V9.1d adds local degree-two outer surface wedges and same-level junction curb clipping. No new graph links, markings, full junction redesign or dynamic certification.";
+            string suffix=DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,8);
+            string dest=dir+"/RoadRepairPilot_"+suffix+".unity",folder=dir+"/RoadRepairAssets_"+suffix,
+                json=dir+"/RoadRepairReport_"+suffix+".json",gapJson=dir+"/SourceRoadGapReview_"+suffix+".json";
+            Scene copy=default;bool owned=false,folderOwned=false,jsonOwned=false,gapOwned=false,saved=false;
+            var temporary=new HashSet<Mesh>();
+            try
+            {
+                if(!AssetDatabase.CopyAsset(source.path,dest))throw new InvalidOperationException("Could not copy repaired pilot.");
+                owned=true;copy=EditorSceneManager.OpenScene(dest,OpenSceneMode.Additive);
+                if(copy==source||!copy.IsValid()||!copy.isLoaded||SceneManager.sceneCount!=2||!SceneManager.SetActiveScene(copy))
+                    throw new InvalidOperationException("Invalid continuity scene copy.");
+                var root=copy.GetRootGameObjects().Single(x=>x.name=="PW Physical Pilot - Neighborhood and Buildings");
+                var rr=JunctionRoadRoot(root);
+                var roads=root.GetComponentsInChildren<SplineRoad>(false).OrderBy(x=>x.name,StringComparer.Ordinal).ToArray();
+                Physics.SyncTransforms();
+                var protectedPaths=JunctionProtectedPaths(root);
+                VerifyRepairGeometry(root,roads,JsonUtility.FromJson<RoadRepairReport>(File.ReadAllText(parentReport)));
+                var oldFilters=root.GetComponentsInChildren<MeshFilter>(false).ToDictionary(f=>f,f=>f.sharedMesh);
+                var oldColliders=root.GetComponentsInChildren<Collider>(false).Where(c=>c.enabled).ToArray();
+                var oldRenderers=root.GetComponentsInChildren<Renderer>(false).Count(r=>r.enabled);
+                var roadState=roads.Select(r=>r.name+"|"+r.startIntersection.name+"|"+r.endIntersection.name+"|"+
+                    string.Join(";",Enumerable.Range(0,r.ControlPointCount).Select(i=>r.GetControlPoint(i).ToString("F6")))).ToArray();
+                var changed=new HashSet<Transform>();
+                void Replace(Transform t,Mesh mesh)
+                {
+                    temporary.Add(mesh);var col=JunctionSurface(t);var f=t.GetComponent<MeshFilter>();
+                    f.sharedMesh=mesh;col.sharedMesh=null;col.sharedMesh=mesh;changed.Add(t);
+                }
+                // Plan all corner fills from the original persisted meshes.
+                var appends=PlanJunctionCorners(root,roads,report);
+                foreach(var edit in appends.Values.OrderBy(e=>e.surface.parent.name,StringComparer.Ordinal).ThenBy(e=>e.surface.name,StringComparer.Ordinal))
+                {
+                    Replace(edit.surface,AppendJunctionTriangles(edit));
+                    if(edit.surface.name=="Asphalt")report.continuityAsphaltTriangles+=edit.triangles.Count;
+                    else report.continuitySidewalkTriangles+=edit.triangles.Count;
+                    report.continuitySurfaces.AddRange(edit.triangles);
+                }
+                Physics.SyncTransforms();
+                var groups=JunctionCurbs(root,roads).GroupBy(x=>x.surface).ToArray();
+                for(int i=0;i<groups.Length;i++)
+                {
+                    var group=groups[i];var t=group.Key;
+                    if(EditorUtility.DisplayCancelableProgressBar("V9.1d junction curb cleanup",t.parent.name,i/(float)groups.Length))
+                        throw new OperationCanceledException();
+                    var cuts=group.SelectMany(x=>JunctionAsphaltCuts(root,x.node)).ToArray();
+                    var e=PlanCurbSurface(t,t.parent.name+"/"+t.name,cuts,protectedPaths,new RoadRepairReport());
+                    if(e==null)continue;
+                    Replace(t,e.replacement);report.continuityClippedTriangles+=e.info.changedTriangles;report.continuityRemovedArea+=e.info.removedSurfaceArea;
+                }
+                if(changed.Count==0)throw new InvalidOperationException("No measurable junction continuity repairs found.");
+                // Copy the V9.1a repaired mesh assets into the new evidence folder,
+                // even if their actual geometry did not need another edit.
+                foreach(var e in report.repairs)
+                {
+                    var t=rr.Find(e.road+"/Sidewalks");
+                    if(!changed.Contains(t))Replace(t,Object.Instantiate(JunctionSurface(t).sharedMesh));
+                }
+                if(string.IsNullOrEmpty(AssetDatabase.CreateFolder(dir,Path.GetFileName(folder))))
+                    throw new InvalidOperationException("Could not create continuity assets folder.");
+                folderOwned=true;int index=0;
+                foreach(var t in changed.OrderBy(x=>x.parent.name,StringComparer.Ordinal).ThenBy(x=>x.name,StringComparer.Ordinal))
+                {
+                    var mesh=JunctionSurface(t).sharedMesh;string path=folder+"/Surface_"+(index++).ToString("D3")+".asset";
+                    if(AssetDatabase.Contains(mesh))throw new InvalidOperationException("Unexpected shared mesh mutation.");
+                    AssetDatabase.CreateAsset(mesh,path);AssetDatabase.SaveAssetIfDirty(mesh);
+                    report.continuityMeshes.Add(new JunctionMeshProof{owner=t.parent.name,child=t.name,mesh=path,sha256=InfillHash(path)});
+                    foreach(var e in report.repairs.Where(e=>e.road==t.parent.name&&t.name=="Sidewalks"))e.mesh=path;
+                }
+                Physics.SyncTransforms();
+                if(oldFilters.Any(x=>x.Key.sharedMesh!=x.Value&&!changed.Contains(x.Key.transform))||
+                    oldColliders.Length!=root.GetComponentsInChildren<Collider>(false).Count(c=>c.enabled)||
+                    oldRenderers!=root.GetComponentsInChildren<Renderer>(false).Count(r=>r.enabled)||
+                    !roadState.SequenceEqual(roads.Select(r=>r.name+"|"+r.startIntersection.name+"|"+r.endIntersection.name+"|"+
+                        string.Join(";",Enumerable.Range(0,r.ControlPointCount).Select(i=>r.GetControlPoint(i).ToString("F6")))))||
+                    JunctionProtectedPaths(root).Count!=report.retainedAccessMeshes)
+                    throw new InvalidOperationException("Unexpected retained geometry/graph change.");
+                report.continuityProbes=VerifyJunctionSurfaces(root,report);
+                VerifyRepairGeometry(root,roads,report);
+                if(source.isDirty||InfillHash(source.path)!=report.parentRepairSceneSha256||
+                    InfillHash(parentReport)!=report.parentRepairReportSha256||InfillHash(parentGap)!=report.parentGapReportSha256)
+                    throw new InvalidOperationException("Parent proof changed.");
+                report.scene=dest;
+                if(!EditorSceneManager.SaveScene(copy,dest))throw new InvalidOperationException("Continuity scene save failed.");
+                report.sceneSha256=InfillHash(dest);
+                jsonOwned=true;File.WriteAllText(json,JsonUtility.ToJson(report,true));AssetDatabase.ImportAsset(json);
+                JunctionProofFiles(report,dir,suffix).ToArray();
+                var result=AnalyzeSourceGaps(copy,root,roads,report,json,gap.checkpoint,checkpoint);
+                if(result.unresolved!=0)throw new InvalidOperationException("Source gap evidence no longer resolved.");
+                gapOwned=true;File.WriteAllText(gapJson,JsonUtility.ToJson(result,true));AssetDatabase.ImportAsset(gapJson);
+                saved=true;
+            }
+            finally
+            {
+                bool clean=true;
+                if(source.IsValid()&&source.isLoaded&&SceneManager.GetActiveScene()!=source)SceneManager.SetActiveScene(source);
+                if(copy.IsValid()&&copy.isLoaded&&!EditorSceneManager.CloseScene(copy,true))clean=false;
+                foreach(var mesh in temporary)if(mesh!=null&&!AssetDatabase.Contains(mesh))Object.DestroyImmediate(mesh);
+                if(!saved)
+                {
+                    if(owned&&!AssetDatabase.DeleteAsset(dest))clean=false;
+                    if(folderOwned&&!AssetDatabase.DeleteAsset(folder))clean=false;
+                    if(jsonOwned&&File.Exists(json)&&!AssetDatabase.DeleteAsset(json))clean=false;
+                    if(gapOwned&&File.Exists(gapJson)&&!AssetDatabase.DeleteAsset(gapJson))clean=false;
+                }
+                verify();
+                if(!clean)throw new InvalidOperationException("Junction continuity cleanup failed.");
+            }
+            Debug.Log("[ProceduralWorld] V9.1d JUNCTION CONTINUITY PASS: "+dest+"; outer corners "+report.continuityNodes+
+                ", asphalt triangles "+report.continuityAsphaltTriangles+", sidewalk triangles "+report.continuitySidewalkTriangles+
+                ", clipped curb triangles "+report.continuityClippedTriangles+", removed area "+report.continuityRemovedArea.ToString("F3")+
+                " m2, physical probes "+report.continuityProbes+", retained buildings "+report.retainedBuildings+", props "+report.retainedProps+
+                ", roads "+report.roads+", access meshes "+report.retainedAccessMeshes+"; "+json+"; "+gapJson+
+                "; graph/source unchanged. Not a driving PASS. Full Generate locked.");
+            Selection.activeObject=AssetDatabase.LoadAssetAtPath<SceneAsset>(dest);
+        }
+    }
+}

@@ -55,6 +55,7 @@ namespace DeliveryDriver.EditorTools
                     x.nodes==null||x.nodes.Count<1||string.IsNullOrEmpty(x.mesh)||
                     !x.mesh.StartsWith(dir+"/RoadRepairAssets_"+suffix+"/",StringComparison.Ordinal)||!File.Exists(x.mesh)))
                 throw new InvalidOperationException("Matching V9.1a repair report, source hash and persisted curb assets required.");
+            if(!string.IsNullOrEmpty(r.parentRepairScene))JunctionProofFiles(r,dir,suffix).ToArray();
             return r;
         }
 
@@ -95,6 +96,8 @@ namespace DeliveryDriver.EditorTools
                 if(t==null||AssetDatabase.GetAssetPath(DistrictPath(t).sharedMesh)!=e.mesh)
                     throw new InvalidOperationException("Repaired sidewalk asset identity changed: "+e.road);
             }
+            if(!string.IsNullOrEmpty(r.parentRepairScene))
+                VerifyJunctionContinuity(root,roads,r,protectedPaths);
             // Repeat the previous residual-overlap test on the persisted scene.
             foreach(var road in roads)
             {
