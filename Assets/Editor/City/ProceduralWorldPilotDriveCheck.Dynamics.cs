@@ -645,7 +645,7 @@ namespace DeliveryDriver.EditorTools
                         bool slalom=diagnosticCase%2==1;
                         string label=(slalom?"SLALOM_BRAKE":"STRAIGHT_BRAKE")+"_"+targetKmh.ToString("F0");
                         string stage="acceleration";
-                        float stageMin=float.PositiveInfinity,stageStart=stats.distance,brakingStart=-1f;
+                        float stageMin=float.PositiveInfinity,stageStart=stats.distance,diagnosticBrakingStart=-1f;
                         var stageReports=new List<string>();
                         int diagnosticSteps=0;
                         float lastGas=0f,lastSteer=0f;bool lastBrake=false;
@@ -680,7 +680,7 @@ namespace DeliveryDriver.EditorTools
                                 float steer=slalom?(i<15||i>=45?1f:-1f):0f;
                                 MeasureStep(0f,steer,false);
                             }
-                            BeginStage("braking");brakingStart=stats.distance;
+                            BeginStage("braking");diagnosticBrakingStart=stats.distance;
                             int stable=0;
                             for(int i=0;i<600;i++)
                             {
@@ -697,7 +697,7 @@ namespace DeliveryDriver.EditorTools
                         }
                         Debug.Log("[ProceduralWorld] V9.1j FLAT DYNAMICS CASE "+outcome+": "+label+"; "+stats.Summary()+
                             "; settled clearance "+stats.settledClearance.ToString("F6")+" m; braking distance "+
-                            (brakingStart<0f?"not reached":(stats.distance-brakingStart).ToString("F3")+" m")+
+                            (diagnosticBrakingStart<0f?"not reached":(stats.distance-diagnosticBrakingStart).ToString("F3")+" m")+
                             "; completed phase snapshots: "+string.Join(" | ",stageReports)+
                             "; last completed-step phase minimum "+(float.IsPositiveInfinity(stageMin)?"unmeasured":stageMin.ToString("F6")+" m")+reason+
                             ". Synthetic flat pad; cleanup follows; no city or gameplay PASS.");
