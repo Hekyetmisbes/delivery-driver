@@ -27,7 +27,19 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcPilotMenu,true)]
         private static bool CanRunWideSingleNpc()=>CanAuditWideTraffic();
 
-        private static void CheckWideSingleNpc()
+        private const string NpcPairMenu="Tools/Delivery Driver/City/Run Wide District Two NPC Following Pilot";
+        [MenuItem(NpcPairMenu,false,30)]
+        private static void RunWideNpcPair()
+        {
+            try{CheckWideSingleNpc(pair:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2c NPC PAIR CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2c NPC PAIR STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcPairMenu,true)]
+        private static bool CanRunWideNpcPair()=>CanRunWideSingleNpc();
+
+        private static void CheckWideSingleNpc(bool pair=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -139,6 +151,11 @@ namespace DeliveryDriver.EditorTools
                     return road;
                 }
                 var a=CopyRoad(first);var b=CopyRoad(second);
+                if(pair)
+                    result=CheckNpcFollowingPair(source,staging,local,physics,prefab,a,b,nodeCopies[junction],
+                        forward,departForward,startT,chosenAngle,dt,asphalt,asphaltSet);
+                else
+                {
                 var npc=UnityEngine.Object.Instantiate(prefab);
                 if(npc.scene!=staging)throw new InvalidOperationException("NPC clone must be created in staging.");
                 SceneManager.MoveGameObjectToScene(npc,local);
@@ -254,9 +271,10 @@ namespace DeliveryDriver.EditorTools
                     " km/h, transitions "+transitions+", asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum body clearance "+
                     minClearance.ToString("F6")+" m, maximum tilt "+tilt.ToString("F2")+" deg; native stop completed. "+
                     "Predetermined two-road route only; no spawning pool, recovery, traffic contention, following, player or dead-end certification.";
+                }
             }
             catch(OperationCanceledException){throw;}
-            catch(Exception ex){throw new InvalidOperationException("steps "+stepsTaken+", transitions "+transitions+
+            catch(Exception ex){if(pair)throw;throw new InvalidOperationException("steps "+stepsTaken+", transitions "+transitions+
                 ", distance "+distance.ToString("F2")+" m, peak "+peak.ToString("F2")+" km/h, min clearance "+
                 (float.IsPositiveInfinity(minClearance)?"unmeasured":minClearance.ToString("F6"))+
                 ", grounded samples "+groundSamples+", tilt "+tilt.ToString("F2")+" deg; "+ex.Message,ex);}
@@ -274,6 +292,214 @@ namespace DeliveryDriver.EditorTools
                 verify();
             }
             if(result!=null)Debug.Log(result+" Temporary scenes closed; source unchanged. Full Generate locked.");
+        }
+
+        private sealed class NpcPairState
+        {
+            public string name;
+            public NpcCarAgent agent;
+            public Rigidbody rb;
+            public WheelCollider[] wheels;
+            public BoxCollider body;
+            public float brake, distance, peak, tilt, clearance=float.PositiveInfinity;
+            public int grounded=4,samples,transitions,trafficWait,junctionWait;
+            public Vector3 previous;
+        }
+
+        // Both cars are real existing agents. The leader's deliberate stops
+        // are test stimuli, not a change to autonomous driving parameters.
+        private static string CheckNpcFollowingPair(Scene source,Scene staging,Scene local,PhysicsScene physics,
+            GameObject prefab,SplineRoad a,SplineRoad b,RoadIntersection junction,bool forward,bool departForward,
+            float startT,float angle,float dt,List<MeshCollider> asphalt,HashSet<Collider> asphaltSet)
+        {
+            const float initialGap=18f,leadGoal=23f,followGoal=12f;
+            string phase="setup";int steps=0,holdSamples=0;
+            float minGap=float.PositiveInfinity,releaseDistance=0f,heldGap=0f;
+            NpcPairState lead=null,follow=null;
+            string Describe(NpcPairState car)=>car==null?"not initialized":car.name+" "+car.distance.ToString("F2")+
+                " m, peak "+car.peak.ToString("F2")+" km/h, transitions "+car.transitions+
+                ", asphalt wheels "+car.grounded+"/4 ("+car.samples+" samples), min clearance "+
+                car.clearance.ToString("F6")+" m, tilt "+car.tilt.ToString("F2")+" deg, traffic wait steps "+
+                car.trafficWait+", junction wait steps "+car.junctionWait;
+            try
+            {
+                NpcPairState Spawn(string name,float t)
+                {
+                    var obj=UnityEngine.Object.Instantiate(prefab);
+                    if(obj.scene!=staging)throw new InvalidOperationException("NPC pair clone must originate in staging.");
+                    SceneManager.MoveGameObjectToScene(obj,local);obj.name=name;
+                    obj.transform.SetPositionAndRotation(Vector3.zero,Quaternion.identity);
+                    var agent=obj.GetComponent<NpcCarAgent>();var rb=obj.GetComponent<Rigidbody>();
+                    agent.InitializeEditorPilot(a,t,forward,b);
+                    var wheels=obj.GetComponentsInChildren<WheelCollider>(false);
+                    var bodies=obj.GetComponentsInChildren<Collider>(false).Where(c=>c.enabled&&!c.isTrigger&&!(c is WheelCollider)).ToArray();
+                    if(wheels.Length!=4||bodies.Length!=1||!(bodies[0] is BoxCollider box)||
+                        box.attachedRigidbody!=rb||box.transform!=obj.transform||rb.isKinematic||
+                        (obj.transform.lossyScale-Vector3.one).sqrMagnitude>.000001f)
+                        throw new InvalidOperationException("Expected one root NPC body and four native wheels: "+name);
+                    var lane=a.GetLanePosition(t,forward);
+                    if(!AsphaltHeight(asphalt,lane,out float surface))throw new InvalidOperationException("Missing pair spawn asphalt: "+name);
+                    obj.transform.position=new Vector3(lane.x,surface+agent.GetGroundClearanceOffset(),lane.z);
+                    rb.interpolation=RigidbodyInterpolation.None;
+                    float brake=ReadFloat(new SerializedObject(agent),"braking");
+                    if(brake<=0f)throw new InvalidOperationException("Invalid NPC brake setting.");
+                    agent.SetDriveInputs(0f,brake,0f);
+                    return new NpcPairState{name=name,agent=agent,rb=rb,wheels=wheels,body=box,brake=brake,previous=obj.transform.position};
+                }
+                float followerStation=a.TToDistance(startT);
+                float leaderStation=followerStation+(forward?initialGap:-initialGap);
+                if(leaderStation<=0f||leaderStation>=a.GetTotalLength()||b.GetTotalLength()<35f)
+                    throw new InvalidOperationException("Pair route lacks bounded approach/departure distance.");
+                lead=Spawn("Pilot NPC Leader",a.DistanceToT(leaderStation));
+                follow=Spawn("Pilot NPC Follower",startT);
+                var cars=new[]{lead,follow};
+                Physics.SyncTransforms();
+                foreach(var car in cars)car.previous=car.rb.position;
+                if(staging.rootCount!=0||source.isDirty||cars.Any(c=>c.agent.gameObject.scene!=local||
+                    !physics.Equals(c.agent.gameObject.scene.GetPhysicsScene())))
+                    throw new InvalidOperationException("NPC pair isolation check failed.");
+                Debug.Log("[ProceduralWorld] V9.2c NPC PAIR READY: "+a.name+" -> "+junction.name+" -> "+b.name+
+                    "; reference turn "+angle.ToString("F1")+" deg; two existing Minivan_NPC agents, initial station gap "+
+                    initialGap.ToString("F1")+" m; leader held then released, follower normal controller; no recovery or global physics.");
+
+                var overlaps=new Collider[128];
+                float Gap()=>Vector2.Distance(XZ(lead.rb.position),XZ(follow.rb.position));
+                bool Stopped(NpcPairState car,float speed)=>car.rb.linearVelocity.magnitude<speed&&car.rb.angularVelocity.magnitude<.1f;
+                void Brake(NpcPairState car)=>car.agent.SetDriveInputs(0f,car.brake,0f);
+                float Progress(NpcPairState car)
+                {
+                    if(car.agent.CurrentRoad!=b)return 0f;
+                    float s=b.TToDistance(b.GetClosestT(car.rb.position));
+                    return departForward?s:b.GetTotalLength()-s;
+                }
+                void Step(NpcPairState car)
+                {
+                    var before=car.agent.CurrentRoad;var pose=car.rb.position;
+                    car.agent.StepEditorPilot();
+                    if(Vector3.Distance(pose,car.rb.position)>.001f)
+                        throw new InvalidOperationException(car.name+" changed position outside physics.");
+                    if(car.agent.CurrentRoad!=before)car.transitions++;
+                    if((car.agent.CurrentRoad!=a&&car.agent.CurrentRoad!=b)||car.transitions>1||
+                        (car.agent.CurrentRoad==b&&car.agent.IsDrivingForwardOnRoad!=departForward))
+                        throw new InvalidOperationException(car.name+" left directed two-road corridor.");
+                    if(car.agent.IsWaitingInTraffic)car.trafficWait++;
+                    if(car.agent.IsWaitingAtIntersection)car.junctionWait++;
+                }
+                void Sample(NpcPairState car,bool requireGround)
+                {
+                    var rb=car.rb;var body=car.body;
+                    if(!TrafficFinite(rb.position)||!TrafficFinite(rb.linearVelocity))
+                        throw new InvalidOperationException(car.name+" nonfinite physics state.");
+                    int grounded=0;
+                    foreach(var wheel in car.wheels)
+                        if(wheel.GetGroundHit(out WheelHit hit))
+                        {
+                            if(!asphaltSet.Contains(hit.collider))
+                                throw new InvalidOperationException(car.name+" wheel contacted non-asphalt "+hit.collider.name);
+                            grounded++;
+                        }
+                    if(requireGround)
+                    {
+                        car.samples++;car.grounded=Mathf.Min(car.grounded,grounded);
+                        if(grounded!=4)throw new InvalidOperationException(car.name+" lost asphalt wheel contact: "+grounded+"/4");
+                    }
+                    float currentTilt=Vector3.Angle(rb.rotation*Vector3.up,Vector3.up);
+                    car.tilt=Mathf.Max(car.tilt,currentTilt);
+                    if(currentTilt>15f)throw new InvalidOperationException(car.name+" tilt exceeds 15 deg.");
+                    float clearance=float.PositiveInfinity;
+                    for(int x=-1;x<=1;x++)for(int z=-1;z<=1;z++)
+                    {
+                        var p=rb.position+rb.rotation*(body.center+new Vector3(x*body.size.x*.5f,-body.size.y*.5f,z*body.size.z*.5f));
+                        if(!AsphaltHeight(asphalt,p,out float y))
+                            throw new InvalidOperationException(car.name+" body footprint left asphalt at "+p.ToString("F3"));
+                        clearance=Mathf.Min(clearance,p.y-y);
+                    }
+                    car.clearance=Mathf.Min(car.clearance,clearance);
+                    if(clearance<.01f)throw new InvalidOperationException(car.name+" clearance below 0.010m: "+clearance.ToString("F6"));
+                    int count=physics.OverlapBox(rb.position+rb.rotation*body.center,body.size*.5f,overlaps,rb.rotation,~0,QueryTriggerInteraction.Ignore);
+                    if(count==overlaps.Length)throw new InvalidOperationException(car.name+" body overlap buffer full.");
+                    for(int i=0;i<count;i++)if(overlaps[i].attachedRigidbody!=rb)
+                        throw new InvalidOperationException(car.name+" body overlaps "+overlaps[i].name);
+                    car.peak=Mathf.Max(car.peak,rb.linearVelocity.magnitude*3.6f);
+                    car.distance+=Vector3.Distance(car.previous,rb.position);car.previous=rb.position;
+                }
+                void Tick(bool grounded)
+                {
+                    physics.Simulate(dt);steps++;
+                    foreach(var car in cars)Sample(car,grounded);
+                    minGap=Mathf.Min(minGap,Gap());
+                    if(steps%50==0&&EditorUtility.DisplayCancelableProgressBar("V9.2c isolated NPC following",
+                        phase+"; steps "+steps+", gap "+Gap().ToString("F2")+" m",Mathf.Clamp01(steps*dt/90f)))
+                        throw new OperationCanceledException();
+                }
+
+                phase="settle";int stable=0;
+                for(int i=0;i<Mathf.CeilToInt(6f/dt);i++)
+                {
+                    Tick(i*dt>=1f);
+                    stable=i*dt>=1f&&cars.All(c=>Stopped(c,.05f))?stable+1:0;
+                    if(stable*dt>=1f)break;
+                }
+                if(stable*dt<1f)throw new InvalidOperationException("Pair did not settle.");
+                foreach(var car in cars){car.distance=0f;car.previous=car.rb.position;}
+                Vector3 leadHeldPosition=lead.rb.position;
+                phase="approach stopped leader";
+                for(int i=0;i<Mathf.CeilToInt(25f/dt);i++)
+                {
+                    Step(follow);Tick(true);
+                    if(Vector3.Distance(leadHeldPosition,lead.rb.position)>.2f)
+                        throw new InvalidOperationException("Held leader moved more than .20m.");
+                    if(follow.transitions!=0||follow.agent.CurrentRoad!=a)
+                        throw new InvalidOperationException("Follower passed the held leader or left its approach road.");
+                    // The wait must be from the real traffic sensor, not a
+                    // scripted follower brake or a coincidental halt.
+                    bool waiting=follow.agent.IsWaitingInTraffic&&Stopped(follow,.25f)&&
+                        follow.distance>=4f&&Gap()<initialGap-2f;
+                    holdSamples=waiting?holdSamples+1:0;
+                    if(holdSamples*dt>=.5f){heldGap=Gap();break;}
+                }
+                if(holdSamples*dt<.5f)
+                    throw new InvalidOperationException("No sustained autonomous follower stop behind held leader.");
+                Debug.Log("[ProceduralWorld] V9.2c FOLLOWER WAIT OBSERVED: gap "+heldGap.ToString("F3")+
+                    " m (planar root-to-root), "+holdSamples+" consecutive stopped/traffic-wait samples; follower moved "+
+                    follow.distance.ToString("F2")+" m, leader remains held.");
+                releaseDistance=follow.distance;
+                phase="release leader and traverse junction";bool leaderBraking=false,reached=false;
+                for(int i=0;i<Mathf.CeilToInt(55f/dt);i++)
+                {
+                    if(!leaderBraking)Step(lead);
+                    Step(follow);Tick(true);
+                    if(!leaderBraking&&lead.transitions==1&&Progress(lead)>=leadGoal)
+                    {Brake(lead);leaderBraking=true;}
+                    if(follow.transitions>lead.transitions)
+                        throw new InvalidOperationException("Follower transitioned before leader.");
+                    if(leaderBraking&&follow.transitions==1&&Progress(follow)>=followGoal&&
+                        follow.distance-releaseDistance>=20f)
+                    {reached=true;break;}
+                }
+                if(!reached||lead.transitions!=1||follow.transitions!=1)
+                    throw new InvalidOperationException("Both agents did not reach their directed next-road targets after release.");
+                phase="native stop";foreach(var car in cars)Brake(car);stable=0;
+                for(int i=0;i<Mathf.CeilToInt(5f/dt);i++)
+                {
+                    Tick(true);stable=cars.All(c=>Stopped(c,.15f))?stable+1:0;
+                    if(stable*dt>=.5f)break;
+                }
+                if(stable*dt<.5f)throw new InvalidOperationException("Both agents did not reach native stop.");
+                return "[ProceduralWorld] V9.2c TWO NPC FOLLOWING PILOT PASS: "+source.path+
+                    "; "+steps+" steps; "+Describe(lead)+"; "+Describe(follow)+
+                    "; held gap "+heldGap.ToString("F3")+" m, min planar root gap "+minGap.ToString("F3")+
+                    " m; follower resumed "+(follow.distance-releaseDistance).ToString("F2")+" m after release; "+
+                    "both completed directed junction and native stop. Controlled lead hold/release, no scripted follower driving. "+
+                    "Predetermined routes only; no NpcSpawner/pool, recovery, cross-traffic priority, player or dead-end certification.";
+            }
+            catch(OperationCanceledException){throw;}
+            catch(Exception ex)
+            {
+                throw new InvalidOperationException("phase "+phase+", steps "+steps+", held gap "+heldGap.ToString("F3")+
+                    ", min planar root gap "+(float.IsPositiveInfinity(minGap)?"unmeasured":minGap.ToString("F3"))+
+                    "; "+Describe(lead)+"; "+Describe(follow)+"; "+ex.Message,ex);
+            }
         }
     }
 }
