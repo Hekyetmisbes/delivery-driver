@@ -215,12 +215,49 @@ namespace DeliveryDriver.EditorTools
                 throw new InvalidOperationException("Missing vehicle setting "+key);
             return p.floatValue;
         }
-        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null)
+        private const string DynamicsDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan Dynamics";
+        [MenuItem(DynamicsDiagnosticMenu,false,21)]
+        private static void DiagnoseWideDynamics()
         {
+            try
+            {
+                var source=SceneManager.GetActiveScene();
+                if(!CanRun()||PilotManualDriveWindow.HasLiveSession||SceneManager.sceneCount!=1||source.isDirty||
+                    !source.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_",StringComparison.Ordinal)||
+                    !source.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
+                    throw new InvalidOperationException("Open only a clean verified RoadRepairPilot in Edit Mode and close any manual session.");
+                Action verify=ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(source);
+                if(verify==null)return;
+                var root=source.GetRootGameObjects().Single(o=>o.name=="PW Physical Pilot - Neighborhood and Buildings");
+                var roads=root.transform.Find("Roads and junction visuals");
+                if(roads==null)throw new InvalidOperationException("Missing audited road visuals.");
+                var asphalt=roads.GetComponentsInChildren<MeshCollider>(false).Where(c=>c.enabled&&c.name=="Asphalt"&&
+                    c.gameObject.layer==LayerMask.NameToLayer("Road")&&c.sharedMesh!=null&&!c.convex).ToList();
+                if(asphalt.Count==0)throw new InvalidOperationException("Missing audited asphalt settings.");
+                var car=ReadVehicle();
+                Debug.Log("[ProceduralWorld] V9.1j FLAT DYNAMICS DIAGNOSTIC START: four fresh native-wheel rigs, 40/65 km/h, straight/coast versus slalom, then brake. Synthetic flat surface only; no city driving certification.");
+                for(int caseIndex=0;caseIndex<4;caseIndex++)
+                    RunIsolatedDynamics(source,root,car,null,asphalt,false,true,true,verify,caseIndex);
+                verify();
+                Debug.Log("[ProceduralWorld] V9.1j FLAT DYNAMICS DIAGNOSTIC COMPLETE: four cases reported; inspect individual outcomes. Temporary scenes closed; source unchanged; Full Generate locked. Not a blanket PASS.");
+            }
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.1j dynamics diagnostic cancelled; inspect completed cases.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1j DYNAMICS DIAGNOSTIC BLOCKED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(DynamicsDiagnosticMenu,true)]
+        private static bool CanDiagnoseWideDynamics()=>CanRun()&&!PilotManualDriveWindow.HasLiveSession;
+
+        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null,int diagnosticCase=-1)
+        {
+            bool diagnostic=diagnosticCase>=0;
+            if(diagnostic&&(!wide||!manualTest||loopTest||diagnosticCase>3))
+                throw new InvalidOperationException("Invalid flat dynamics diagnostic case.");
             if(loopTest&&manualTest)throw new InvalidOperationException("Choose either automated loop or manual drive.");
             if(wide&&verifyEvidence==null)throw new InvalidOperationException("Wide district evidence required.");
             verifyEvidence?.Invoke();
-            if(!TryPilotStraight(path,out Vector3 start,out Vector3 forward))
+            Vector3 start=Vector3.zero,forward=Vector3.forward;
+            if(!diagnostic&&!TryPilotStraight(path,out start,out forward))
                 throw new InvalidOperationException("V7.6 physics test requires 45m verified straight route; no simulation performed.");
             if(source.isDirty||SceneManager.sceneCount!=1||SceneManager.GetActiveScene()!=source)
                 throw new InvalidOperationException("Source pilot must remain the only clean active scene.");
@@ -249,7 +286,7 @@ namespace DeliveryDriver.EditorTools
             var originalWheels=new[]{controller.frontLeftCollider,controller.frontRightCollider,
                 controller.rearLeftCollider,controller.rearRightCollider};
             var stats=new DynamicStats();Scene staging=default,local=default;
-            string result=null;bool sessionTransferred=false;
+            string result=null;bool sessionTransferred=false;Mesh diagnosticMesh=null;
             try
             {
                 local=EditorSceneManager.NewPreviewScene();
@@ -265,7 +302,8 @@ namespace DeliveryDriver.EditorTools
                     SceneManager.GetActiveScene()!=staging||source.isDirty)
                     throw new InvalidOperationException("Could not activate clean temporary physics staging scene.");
                 var copies=new Dictionary<Collider,Collider>();
-                foreach(var c in sourceColliders)copies.Add(c,CloneStaticCollider(c,staging,local));
+                if(!diagnostic)
+                    foreach(var c in sourceColliders)copies.Add(c,CloneStaticCollider(c,staging,local));
                 var originalByCopy=copies.ToDictionary(x=>x.Value,x=>x.Key);
                 string OriginalPath(Collider collider)
                 {
@@ -274,7 +312,24 @@ namespace DeliveryDriver.EditorTools
                     for(var t=original.transform;t!=null;t=t.parent)names.Add(t.name);
                     names.Reverse();return string.Join("/",names);
                 }
-                var asphalt=sourceAsphalt.Select(c=>(MeshCollider)copies[c]).ToList();
+                var asphalt=new List<MeshCollider>();
+                if(diagnostic)
+                {
+                    // Owned synthetic flat pad, upward-facing triangles. Same
+                    // road layer/material/filter settings, no saved asset.
+                    var template=sourceAsphalt[0];
+                    var pad=LocalObject(staging,local,"Synthetic flat dynamics asphalt");
+                    pad.layer=template.gameObject.layer;
+                    diagnosticMesh=new Mesh{name="V9.1j temporary flat pad",hideFlags=HideFlags.HideAndDontSave};
+                    diagnosticMesh.vertices=new[]{new Vector3(-25f,.15f,-20f),new Vector3(-25f,.15f,300f),
+                        new Vector3(25f,.15f,300f),new Vector3(25f,.15f,-20f)};
+                    diagnosticMesh.triangles=new[]{0,1,2,0,2,3};
+                    diagnosticMesh.RecalculateNormals();diagnosticMesh.RecalculateBounds();
+                    var surfaceCollider=pad.AddComponent<MeshCollider>();
+                    surfaceCollider.cookingOptions=template.cookingOptions;surfaceCollider.sharedMesh=diagnosticMesh;
+                    CopyCommon(template,surfaceCollider);asphalt.Add(surfaceCollider);
+                }
+                else asphalt.AddRange(sourceAsphalt.Select(c=>(MeshCollider)copies[c]));
                 var asphaltSet=new HashSet<Collider>(asphalt);
                 Quaternion rotation=Quaternion.LookRotation(forward,Vector3.up);
                 Physics.SyncTransforms();
@@ -584,6 +639,70 @@ namespace DeliveryDriver.EditorTools
                             throw new InvalidOperationException(ex.Message+ManualFailureState(throttle,steerInput,braking),ex);
                         }
                     }
+                    if(diagnostic)
+                    {
+                        float targetKmh=diagnosticCase<2?40f:65f;
+                        bool slalom=diagnosticCase%2==1;
+                        string label=(slalom?"SLALOM_BRAKE":"STRAIGHT_BRAKE")+"_"+targetKmh.ToString("F0");
+                        string stage="acceleration";
+                        float stageMin=float.PositiveInfinity,stageStart=stats.distance,brakingStart=-1f;
+                        var stageReports=new List<string>();
+                        int diagnosticSteps=0;
+                        float lastGas=0f,lastSteer=0f;bool lastBrake=false;
+                        void MeasureStep(float gas,float steer,bool braking)
+                        {
+                            if(diagnosticSteps++%50==0&&EditorUtility.DisplayCancelableProgressBar("V9.1j flat dynamics diagnostic",
+                                label+" / "+stage,Mathf.Clamp01((diagnosticCase+Mathf.Min(.99f,diagnosticSteps/2000f))/4f)))
+                                throw new OperationCanceledException();
+                            lastGas=gas;lastSteer=steer;lastBrake=braking;
+                            ManualStep(gas,steer,braking);
+                            stageMin=Mathf.Min(stageMin,sampledClearance);
+                        }
+                        void RecordStage()
+                        {
+                            stageReports.Add(stage+" min clearance "+(float.IsPositiveInfinity(stageMin)?"unmeasured":stageMin.ToString("F6")+" m")+
+                                ", distance "+(stats.distance-stageStart).ToString("F2")+" m, "+ManualFailureState(lastGas,lastSteer,lastBrake).Replace("V9.1i failure pose","phase end pose"));
+                        }
+                        void BeginStage(string name)
+                        {
+                            RecordStage();stage=name;stageMin=float.PositiveInfinity;stageStart=stats.distance;
+                        }
+                        string outcome="COMPLETE";
+                        string reason="";
+                        try
+                        {
+                            for(int i=0;i<750&&rb.linearVelocity.magnitude*3.6f<targetKmh;i++)MeasureStep(1f,0f,false);
+                            if(rb.linearVelocity.magnitude*3.6f<targetKmh)
+                                throw new InvalidOperationException("Target speed not reached within 15 simulated seconds.");
+                            BeginStage(slalom?"slalom coast":"straight coast");
+                            for(int i=0;i<60;i++)
+                            {
+                                float steer=slalom?(i<15||i>=45?1f:-1f):0f;
+                                MeasureStep(0f,steer,false);
+                            }
+                            BeginStage("braking");brakingStart=stats.distance;
+                            int stable=0;
+                            for(int i=0;i<600;i++)
+                            {
+                                MeasureStep(0f,slalom&&i<10?1f:0f,true);
+                                stable=rb.linearVelocity.magnitude<.15f&&rb.angularVelocity.magnitude<.1f?stable+1:0;
+                                if(stable>=25)break;
+                            }
+                            if(stable<25)throw new InvalidOperationException("Vehicle did not settle within bounded braking interval.");
+                            RecordStage();
+                        }
+                        catch(InvalidOperationException ex)
+                        {
+                            outcome="STOPPED";reason="; failed phase "+stage+"; "+ex.Message;
+                        }
+                        Debug.Log("[ProceduralWorld] V9.1j FLAT DYNAMICS CASE "+outcome+": "+label+"; "+stats.Summary()+
+                            "; settled clearance "+stats.settledClearance.ToString("F6")+" m; braking distance "+
+                            (brakingStart<0f?"not reached":(stats.distance-brakingStart).ToString("F3")+" m")+
+                            "; completed phase snapshots: "+string.Join(" | ",stageReports)+
+                            "; last completed-step phase minimum "+(float.IsPositiveInfinity(stageMin)?"unmeasured":stageMin.ToString("F6")+" m")+reason+
+                            ". Synthetic flat pad; cleanup follows; no city or gameplay PASS.");
+                        return;
+                    }
                     string ManualReport()=>"Speed "+(rb.linearVelocity.magnitude*3.6f).ToString("F1")+" km/h | "+
                         "distance "+stats.distance.ToString("F1")+" m | clearance "+sampledClearance.ToString("F3")+
                         " m | last sampled asphalt wheels "+stats.lastGrounded+"/4\n"+stats.Summary()+
@@ -694,6 +813,7 @@ namespace DeliveryDriver.EditorTools
                 bool closed=true;
                 if(!sessionTransferred&&local.IsValid()&&!EditorSceneManager.ClosePreviewScene(local))
                 {closed=false;Debug.LogError("[ProceduralWorld] Could not close temporary physics preview scene.");}
+                if(closed&&diagnosticMesh!=null)UnityEngine.Object.DestroyImmediate(diagnosticMesh);
                 if(staging.IsValid()&&staging.isLoaded)
                 {
                     if(SceneManager.GetActiveScene()!=source)SceneManager.SetActiveScene(source);
