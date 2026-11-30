@@ -33,7 +33,7 @@ namespace DeliveryDriver.EditorTools
         {
             try{BuildJunctionContinuity();}
             catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.1d junction continuity cancelled.");}
-            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1d JUNCTION CONTINUITY BLOCKED: "+ex.Message);Debug.LogException(ex);}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1e JUNCTION CONTINUITY BLOCKED: "+ex.Message);Debug.LogException(ex);}
             finally{EditorUtility.ClearProgressBar();}
         }
 
@@ -113,7 +113,9 @@ namespace DeliveryDriver.EditorTools
             if(obstacles.Any(r=>InfillTouch(r,bounds)&&PilotTriangleOverlapsRect(PilotXZ(a),PilotXZ(b),PilotXZ(c),r)))
                 throw new InvalidOperationException("Corner patch conflicts with retained non-road geometry at "+node);
             if(PilotTriangleGrade(a,b,c)>.35f)
-                throw new InvalidOperationException("Corner patch exceeds 35% local surface grade at "+node);
+                throw new InvalidOperationException("Corner patch exceeds 35% local surface grade at "+node+
+                    "; measured "+(PilotTriangleGrade(a,b,c)*100f).ToString("F2")+"%; vertices "+
+                    a.ToString("F4")+" / "+b.ToString("F4")+" / "+c.ToString("F4"));
             int steps=Mathf.Max(1,Mathf.CeilToInt(Mathf.Max(Vector3.Distance(a,b),Mathf.Max(Vector3.Distance(b,c),Vector3.Distance(c,a)))/.5f));
             for(int i=0;i<=steps;i++)for(int j=0;j<=steps-i;j++)
             {
@@ -160,8 +162,11 @@ namespace DeliveryDriver.EditorTools
                 .Select(c=>InfillPad(InfillBounds(c.bounds),.025f)).ToArray();
             var nodes=roads.SelectMany(r=>new[]{r.startIntersection,r.endIntersection}).Distinct()
                 .Where(n=>n.connectedRoads.Count==2).OrderBy(n=>n.name,StringComparer.Ordinal).ToArray();
+            var rejected=new List<string>();
             foreach(var node in nodes)
             {
+                try
+                {
                 var pair=node.connectedRoads.OrderBy(r=>r.name,StringComparer.Ordinal).ToArray();
                 var d=new[]{JunctionDirection(pair[0],node),JunctionDirection(pair[1],node)};
                 float dot=Vector3.Dot(d[0],d[1]);
@@ -206,23 +211,78 @@ namespace DeliveryDriver.EditorTools
                 }
                 var pieces=JunctionUncovered(middle,outer[0],outer[1],cuts);
                 if(pieces.Sum(CurbArea)<.001f)continue;
-                foreach(var p in pieces)for(int i=1;i+1<p.Count;i++)
+                // Preserve the measured mouth rows at each end. A single chord
+                // across a wide outer bend compresses the bevel in XZ, causing
+                // an artificially steep triangle even on perfectly flat roads.
+                // Use a common radial sector for asphalt and all curb rings.
+                for(int i=0;i<2;i++)
+                    if(Vector3.Distance(outer[i],sidewalkRows[i][0])>.005f)
+                        throw new InvalidOperationException("Asphalt/sidewalk mouth seam differs at "+node.name);
+                Vector3 FlatRadial(Vector3 v)
                 {
-                    CheckForeign(p[0].p,p[i].p,p[i+1].p);
-                    JunctionAddTriangle(result,asphalt[0],node,p[0].p,p[i].p,p[i+1].p,terrain,obstacles);
+                    var q=v-middle;q.y=0f;return q;
                 }
-                // Fill corresponding outer sidewalk wedge using actual bevel rows.
-                // No old road or sidewalk vertex is moved. No lane paint is added.
-                for(int j=0;j<3;j++)
+                var r0=FlatRadial(outer[0]);var r1=FlatRadial(outer[1]);
+                if(r0.sqrMagnitude<1f||r1.sqrMagnitude<1f)
+                    throw new InvalidOperationException("Invalid outer corner radius at "+node.name);
+                float angle=Vector3.Angle(r0,r1);
+                if(angle>=179f)throw new InvalidOperationException("Ambiguous outer corner sweep at "+node.name);
+                int slices=Mathf.Max(1,Mathf.CeilToInt(angle/15f));
+                var rows=new Vector3[slices+1][];
+                for(int k=0;k<=slices;k++)
                 {
-                    var a=sidewalkRows[0][j];var b=sidewalkRows[1][j];
-                    var c=sidewalkRows[0][j+1];var e=sidewalkRows[1][j+1];
-                    CheckForeign(a,b,c);CheckForeign(c,b,e);
-                    JunctionAddTriangle(result,curb[0],node,a,b,c,terrain,obstacles);
-                    JunctionAddTriangle(result,curb[0],node,c,b,e,terrain,obstacles);
+                    rows[k]=new Vector3[4];
+                    if(k==0||k==slices)
+                    {
+                        int end=k==0?0:1;
+                        rows[k][0]=outer[end];
+                        for(int j=1;j<4;j++)rows[k][j]=sidewalkRows[end][j];
+                        continue;
+                    }
+                    float u=k/(float)slices;
+                    Vector3 dir=Vector3.Slerp(r0.normalized,r1.normalized,u).normalized;
+                    for(int j=0;j<4;j++)
+                    {
+                        Vector3 a=j==0?outer[0]:sidewalkRows[0][j],b=j==0?outer[1]:sidewalkRows[1][j];
+                        float radius=Mathf.Lerp(FlatRadial(a).magnitude,FlatRadial(b).magnitude,u);
+                        rows[k][j]=middle+dir*radius;
+                        rows[k][j].y=Mathf.Lerp(a.y,b.y,u);
+                    }
                 }
+                int asphaltBefore=result.TryGetValue(asphalt[0],out var previous)?previous.triangles.Count:0;
+                for(int k=0;k<slices;k++)
+                {
+                    // Same exact inner edge for both surfaces. Subtract existing
+                    // asphalt so the expanded fan does not double-cover the road.
+                    foreach(var p in JunctionUncovered(middle,rows[k][0],rows[k+1][0],cuts))
+                    for(int j=1;j+1<p.Count;j++)
+                    {
+                        CheckForeign(p[0].p,p[j].p,p[j+1].p);
+                        JunctionAddTriangle(result,asphalt[0],node,p[0].p,p[j].p,p[j+1].p,terrain,obstacles);
+                    }
+                    for(int j=0;j<3;j++)
+                    {
+                        var a=rows[k][j];var b=rows[k+1][j];
+                        var c=rows[k][j+1];var e=rows[k+1][j+1];
+                        CheckForeign(a,b,c);CheckForeign(c,b,e);
+                        JunctionAddTriangle(result,curb[0],node,a,b,c,terrain,obstacles);
+                        JunctionAddTriangle(result,curb[0],node,c,b,e,terrain,obstacles);
+                    }
+                }
+                if(!result.TryGetValue(asphalt[0],out var after)||after.triangles.Count<=asphaltBefore)
+                    throw new InvalidOperationException("Outer wedge was not filled at "+node.name);
                 report.continuityNodes++;
+                }
+                catch(InvalidOperationException ex)
+                {
+                    // Collect all local planning failures, but commit none of
+                    // the partial plan if any corner is unsafe.
+                    rejected.Add(node.name+": "+ex.Message);
+                }
             }
+            if(rejected.Count>0)
+                throw new InvalidOperationException("Corner preflight rejected "+rejected.Count+" of "+nodes.Length+
+                    " degree-two nodes; no partial repair applied. "+string.Join(" | ",rejected));
             return result;
         }
 
@@ -296,6 +356,9 @@ namespace DeliveryDriver.EditorTools
                 if(p==null||(p.child!="Asphalt"&&p.child!="Sidewalks")||
                     !report.continuityMeshes.Any(m=>m.owner==p.owner&&m.child==p.child))
                     throw new InvalidOperationException("Missing corner surface proof.");
+                float grade=PilotTriangleGrade(p.a,p.b,p.c);
+                if(!LandscapeFinite(grade)||grade>(p.child=="Asphalt" ? .15f : .35f))
+                    throw new InvalidOperationException("Stored corner grade exceeds limit at "+p.node);
                 var collider=JunctionSurface(roadRoot.Find(p.owner+"/"+p.child));
                 foreach(var q in new[]{(p.a+p.b+p.c)/3f,p.a*.2f+p.b*.6f+p.c*.2f,p.a*.2f+p.b*.2f+p.c*.6f})
                 {
@@ -347,7 +410,7 @@ namespace DeliveryDriver.EditorTools
             report.parentRepairScene=source.path;report.parentRepairSceneSha256=InfillHash(source.path);
             report.parentRepairReport=parentReport;report.parentRepairReportSha256=InfillHash(parentReport);
             report.parentGapReport=parentGap;report.parentGapReportSha256=InfillHash(parentGap);
-            report.limitation="V9.1a proof retained; V9.1d adds local degree-two outer surface wedges and same-level junction curb clipping. No new graph links, markings, full junction redesign or dynamic certification.";
+            report.limitation="V9.1a proof retained; V9.1e uses shared radial outer surface sectors and same-level junction curb clipping. No new graph links, markings, full junction redesign or dynamic certification.";
             string suffix=DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,8);
             string dest=dir+"/RoadRepairPilot_"+suffix+".unity",folder=dir+"/RoadRepairAssets_"+suffix,
                 json=dir+"/RoadRepairReport_"+suffix+".json",gapJson=dir+"/SourceRoadGapReview_"+suffix+".json";
@@ -455,10 +518,13 @@ namespace DeliveryDriver.EditorTools
                 verify();
                 if(!clean)throw new InvalidOperationException("Junction continuity cleanup failed.");
             }
-            Debug.Log("[ProceduralWorld] V9.1d JUNCTION CONTINUITY PASS: "+dest+"; outer corners "+report.continuityNodes+
+            Debug.Log("[ProceduralWorld] V9.1e JUNCTION CONTINUITY PASS: "+dest+"; outer corners "+report.continuityNodes+
                 ", asphalt triangles "+report.continuityAsphaltTriangles+", sidewalk triangles "+report.continuitySidewalkTriangles+
                 ", clipped curb triangles "+report.continuityClippedTriangles+", removed area "+report.continuityRemovedArea.ToString("F3")+
-                " m2, physical probes "+report.continuityProbes+", retained buildings "+report.retainedBuildings+", props "+report.retainedProps+
+                " m2, physical probes "+report.continuityProbes+
+                ", max asphalt/sidewalk patch grade "+(100f*report.continuitySurfaces.Where(p=>p.child=="Asphalt").Select(p=>PilotTriangleGrade(p.a,p.b,p.c)).DefaultIfEmpty(0f).Max()).ToString("F2")+
+                "%/"+(100f*report.continuitySurfaces.Where(p=>p.child=="Sidewalks").Select(p=>PilotTriangleGrade(p.a,p.b,p.c)).DefaultIfEmpty(0f).Max()).ToString("F2")+
+                "%, retained buildings "+report.retainedBuildings+", props "+report.retainedProps+
                 ", roads "+report.roads+", access meshes "+report.retainedAccessMeshes+"; "+json+"; "+gapJson+
                 "; graph/source unchanged. Not a driving PASS. Full Generate locked.");
             Selection.activeObject=AssetDatabase.LoadAssetAtPath<SceneAsset>(dest);
