@@ -388,6 +388,200 @@ namespace DeliveryDriver.EditorTools
             }
         }
 
+        private const string Node1793SliverMenu="Tools/Delivery Driver/City/Repair Recorded Node 1793 Curb Sliver";
+        [MenuItem(Node1793SliverMenu,false,25)]
+        private static void RepairRecordedNode1793CurbSliver()
+        {
+            try{BuildRecordedNode1793CurbSliver();}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1o NODE 1793 SLIVER REPAIR BLOCKED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(Node1793SliverMenu,true)]
+        private static bool CanRepairRecordedNode1793CurbSliver()=>!EditorApplication.isPlayingOrWillChangePlaymode&&
+            !EditorApplication.isCompiling&&!PilotManualDriveWindow.HasLiveSession;
+
+        // Bounded follow-up to the measured V9.1n overlap. A new sibling
+        // continuation of the original V9.1a proof, not a mutation of V9.1f.
+        // Never delete a normal curb triangle to make a driving guard pass.
+        private static void BuildRecordedNode1793CurbSliver()
+        {
+            var source=SceneManager.GetActiveScene();
+            if(!CanRepairRecordedNode1793CurbSliver()||PrefabStageUtility.GetCurrentPrefabStage()!=null||
+                SceneManager.sceneCount!=1||source.isDirty||
+                source.path!="Assets/ProceduralPilotTests/Istanbul_Buildings_Wide_500m_20261129_135838_43031d13/RoadRepairPilot_20261130_152938_d7c4d9d9.unity")
+                throw new InvalidOperationException("Open the exact clean recorded V9.1f repaired pilot in Edit Mode.");
+            Action verify=RequireWideDriveEvidence(source);
+            if(verify==null)return;
+            string dir=Path.GetDirectoryName(source.path).Replace('\\','/');
+            var report=ReadRoadRepairProof(source,dir,out string oldReport,out string oldGap);
+            var sourceGap=JsonUtility.FromJson<SourceGapReport>(File.ReadAllText(oldGap));
+            var checkpoint=JsonUtility.FromJson<ProceduralWorldPlanner.PreviewSnapshot>(File.ReadAllText(sourceGap.checkpoint));
+            if(string.IsNullOrEmpty(report.parentRepairScene)||sourceGap.unresolved!=0||checkpoint==null||
+                checkpoint.fingerprint!=sourceGap.fingerprint||InfillHash(sourceGap.checkpoint)!=sourceGap.checkpointSha256)
+                throw new InvalidOperationException("Matching V9.1f continuation and source gap proof required.");
+            const string owner="Intersection_Pilot_Node_1793",child="SidewalkBase";
+            var proof=report.continuityMeshes.Single(m=>m.owner==owner&&m.child==child);
+            if(Path.GetFileName(proof.mesh)!="Surface_013.asset")
+                throw new InvalidOperationException("Recorded mesh identity differs.");
+            var rootSource=source.GetRootGameObjects().Single(g=>g.name=="PW Physical Pilot - Neighborhood and Buildings");
+            var curbSource=JunctionSurface(JunctionRoadRoot(rootSource).Find(owner+"/"+child));
+            var original=curbSource.sharedMesh;
+            var indices=original.triangles;
+            var vertices=original.vertices;
+            if(original.subMeshCount!=1||vertices.Length!=318||indices.Length!=492||
+                AssetDatabase.GetAssetPath(original)!=proof.mesh)
+                throw new InvalidOperationException("Recorded triangle inventory differs.");
+            Vector3 a=vertices[indices[0]],b=vertices[indices[1]],c=vertices[indices[2]];
+            Vector3 ab=curbSource.transform.TransformVector(b-a),ac=curbSource.transform.TransformVector(c-a),
+                bc=curbSource.transform.TransformVector(c-b);
+            float shortest=Mathf.Min(ab.magnitude,Mathf.Min(ac.magnitude,bc.magnitude)),
+                longest=Mathf.Max(ab.magnitude,Mathf.Max(ac.magnitude,bc.magnitude)),
+                area=Vector3.Cross(ab,ac).magnitude*.5f;
+            // Conservative eligibility: only the exact recorded needle-like
+            // face, never general small-triangle deletion or welding.
+            if(!LandscapeFinite(area)||!LandscapeFinite(shortest)||!LandscapeFinite(longest)||
+                shortest>.0002f||longest<.3f||longest>.8f||area>.00005f||shortest/longest>.001f)
+                throw new InvalidOperationException("Recorded face is not an eligible microscopic sliver: edge "+shortest.ToString("F8")+
+                    " m, length "+longest.ToString("F6")+" m, area "+area.ToString("F9")+" m2.");
+            var triangleBounds=PilotBox(new[]{a,b,c}.Select(v=>PilotXZ(curbSource.transform.TransformPoint(v))));
+            if(JunctionProtectedPaths(rootSource).Any(p=>InfillTouch(p,triangleBounds)))
+                throw new InvalidOperationException("Recorded sliver touches protected pedestrian approach bounds.");
+            var prefab=AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Resources/Company/Vehicles/Minivan.prefab");
+            var controller=prefab!=null?prefab.GetComponent<CarController>():null;
+            if(controller==null)throw new InvalidOperationException("Minivan settings unavailable.");
+            var settings=new SerializedObject(controller);
+            var centerProperty=settings.FindProperty("simpleBodyColliderCenter");
+            var sizeProperty=settings.FindProperty("simpleBodyColliderSize");
+            var useSimple=settings.FindProperty("useSimpleBodyCollider");
+            if(centerProperty==null||sizeProperty==null||useSimple==null||!useSimple.boolValue)
+                throw new InvalidOperationException("Expected original simple Minivan body.");
+            Vector3 bodyCenter=centerProperty.vector3Value,bodyHalf=sizeProperty.vector3Value*.5f;
+            if(Vector3.Distance(bodyCenter,new Vector3(0f,.75f,.05f))>.0001f||
+                Vector3.Distance(bodyHalf,new Vector3(.925f,.675f,2.175f))>.0001f)
+                throw new InvalidOperationException("Recorded Minivan body dimensions changed.");
+            Vector3 pose=new Vector3(-360.1707f,.1512f,-2607.5460f);
+            Quaternion[] rotations={Quaternion.Euler(-.354f,157.26f,2.704f),Quaternion.Euler(0f,157.26f,0f)};
+            bool[] Overlaps(MeshCollider target)=>rotations.Select(q=>Physics.OverlapBox(pose+q*bodyCenter,bodyHalf,q,~0,
+                QueryTriggerInteraction.Ignore).Contains(target)).ToArray();
+            Physics.SyncTransforms();
+            if(!Overlaps(curbSource).All(x=>x))
+                throw new InvalidOperationException("Recorded two-pose overlap no longer reproduces; no repair.");
+            if(!EditorUtility.DisplayDialog("Repair recorded curb sliver?",
+                "Create a separate pilot. Remove only the measured microscopic triangle after all eligibility checks; retain all other geometry. Save only if both recorded overlap queries clear and existing evidence checks pass.",
+                "Build separate scene","Cancel"))return;
+            verify();
+            string sourceHash=InfillHash(source.path),oldReportHash=InfillHash(oldReport),oldGapHash=InfillHash(oldGap);
+            string suffix=DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,8);
+            string dest=dir+"/RoadRepairPilot_"+suffix+".unity",folder=dir+"/RoadRepairAssets_"+suffix,
+                json=dir+"/RoadRepairReport_"+suffix+".json",gapJson=dir+"/SourceRoadGapReview_"+suffix+".json";
+            Scene copy=default;Mesh candidate=null;
+            bool owned=false,folderOwned=false,jsonOwned=false,gapOwned=false,saved=false;
+            try
+            {
+                if(!AssetDatabase.CopyAsset(source.path,dest))throw new InvalidOperationException("Could not copy recorded pilot.");
+                owned=true;copy=EditorSceneManager.OpenScene(dest,OpenSceneMode.Additive);
+                if(copy==source||!copy.IsValid()||!copy.isLoaded||SceneManager.sceneCount!=2||!SceneManager.SetActiveScene(copy))
+                    throw new InvalidOperationException("Invalid sliver repair copy.");
+                var root=copy.GetRootGameObjects().Single(g=>g.name=="PW Physical Pilot - Neighborhood and Buildings");
+                var rr=JunctionRoadRoot(root);
+                var roads=root.GetComponentsInChildren<SplineRoad>(false).OrderBy(r=>r.name,StringComparer.Ordinal).ToArray();
+                var target=JunctionSurface(rr.Find(owner+"/"+child));
+                if(target.sharedMesh!=original)throw new InvalidOperationException("Copied target mesh identity differs.");
+                var oldFilters=root.GetComponentsInChildren<MeshFilter>(false).ToDictionary(x=>x,x=>x.sharedMesh);
+                int colliderCount=root.GetComponentsInChildren<Collider>(false).Count(x=>x.enabled),
+                    rendererCount=root.GetComponentsInChildren<Renderer>(false).Count(x=>x.enabled);
+                string[] roadState=roads.Select(r=>r.name+"|"+r.startIntersection.name+"|"+r.endIntersection.name+"|"+
+                    string.Join(";",Enumerable.Range(0,r.ControlPointCount).Select(i=>r.GetControlPoint(i).ToString("F6")))).ToArray();
+                candidate=Object.Instantiate(original);
+                candidate.name=original.name+" - V9.1o recorded sliver removed";
+                int[] retained=indices.Skip(3).ToArray();
+                candidate.SetTriangles(retained,0);candidate.RecalculateBounds();
+                if(candidate.vertexCount!=original.vertexCount||!candidate.vertices.SequenceEqual(vertices)||
+                    !candidate.triangles.SequenceEqual(retained))
+                    throw new InvalidOperationException("Unexpected candidate vertex/index change.");
+                target.GetComponent<MeshFilter>().sharedMesh=candidate;
+                target.sharedMesh=null;target.sharedMesh=candidate;
+                Physics.SyncTransforms();
+                if(Overlaps(target).Any(x=>x))
+                    throw new InvalidOperationException("Removing the sliver did not clear both original-size recorded queries. No repair saved.");
+                if(!Overlaps(curbSource).All(x=>x)||curbSource.sharedMesh!=original)
+                    throw new InvalidOperationException("Original target unexpectedly changed.");
+                if(string.IsNullOrEmpty(AssetDatabase.CreateFolder(dir,Path.GetFileName(folder))))
+                    throw new InvalidOperationException("Could not create sibling repair assets folder.");
+                folderOwned=true;
+                var changed=new HashSet<Transform>();
+                foreach(var m in report.continuityMeshes)
+                {
+                    var t=rr.Find(m.owner+"/"+m.child);
+                    var col=JunctionSurface(t);var filter=t.GetComponent<MeshFilter>();
+                    string newPath=folder+"/"+Path.GetFileName(m.mesh);
+                    if(m==proof)
+                    {
+                        AssetDatabase.CreateAsset(candidate,newPath);AssetDatabase.SaveAssetIfDirty(candidate);
+                    }
+                    else
+                    {
+                        if(AssetDatabase.GetAssetPath(col.sharedMesh)!=m.mesh||!AssetDatabase.CopyAsset(m.mesh,newPath))
+                            throw new InvalidOperationException("Could not preserve existing continuity mesh "+m.mesh);
+                    }
+                    var persisted=AssetDatabase.LoadAssetAtPath<Mesh>(newPath);
+                    if(persisted==null)throw new InvalidOperationException("Persisted mesh unavailable "+newPath);
+                    if(m!=proof&&InfillHash(m.mesh)!=InfillHash(newPath))
+                        throw new InvalidOperationException("Copied continuity asset bytes differ "+m.mesh);
+                    filter.sharedMesh=persisted;col.sharedMesh=null;col.sharedMesh=persisted;
+                    changed.Add(t);m.mesh=newPath;m.sha256=InfillHash(newPath);
+                    foreach(var e in report.repairs.Where(e=>e.road==m.owner&&m.child=="Sidewalks"))e.mesh=newPath;
+                }
+                report.limitation+=" V9.1o removed only recorded Surface_013 triangle 0; prior continuation "+source.path+
+                    " sha256 "+sourceHash+"; prior repair report sha256 "+oldReportHash+"; prior gap report sha256 "+oldGapHash+
+                    "; no new roads or driving certification.";
+                Physics.SyncTransforms();
+                if(Overlaps(target).Any(x=>x)||!Overlaps(curbSource).All(x=>x)||
+                    !target.sharedMesh.triangles.SequenceEqual(retained)||!target.sharedMesh.vertices.SequenceEqual(vertices)||
+                    oldFilters.Any(x=>!changed.Contains(x.Key.transform)&&x.Key.sharedMesh!=x.Value)||
+                    colliderCount!=root.GetComponentsInChildren<Collider>(false).Count(x=>x.enabled)||
+                    rendererCount!=root.GetComponentsInChildren<Renderer>(false).Count(x=>x.enabled)||
+                    !roadState.SequenceEqual(roads.Select(r=>r.name+"|"+r.startIntersection.name+"|"+r.endIntersection.name+"|"+
+                        string.Join(";",Enumerable.Range(0,r.ControlPointCount).Select(i=>r.GetControlPoint(i).ToString("F6"))))))
+                    throw new InvalidOperationException("Persisted sliver repair or retained geometry check failed.");
+                VerifyRepairGeometry(root,roads,report);
+                if(source.isDirty||InfillHash(source.path)!=sourceHash||InfillHash(oldReport)!=oldReportHash||
+                    InfillHash(oldGap)!=oldGapHash)
+                    throw new InvalidOperationException("Recorded source/evidence changed.");
+                report.scene=dest;
+                if(!EditorSceneManager.SaveScene(copy,dest))throw new InvalidOperationException("Sliver repair scene save failed.");
+                report.sceneSha256=InfillHash(dest);
+                jsonOwned=true;File.WriteAllText(json,JsonUtility.ToJson(report,true));AssetDatabase.ImportAsset(json);
+                JunctionProofFiles(report,dir,suffix).ToArray();
+                var result=AnalyzeSourceGaps(copy,root,roads,report,json,sourceGap.checkpoint,checkpoint);
+                if(result.unresolved!=0)throw new InvalidOperationException("Source gap proof no longer resolved.");
+                gapOwned=true;File.WriteAllText(gapJson,JsonUtility.ToJson(result,true));AssetDatabase.ImportAsset(gapJson);
+                saved=true;
+            }
+            finally
+            {
+                bool clean=true;
+                if(source.IsValid()&&source.isLoaded&&SceneManager.GetActiveScene()!=source)SceneManager.SetActiveScene(source);
+                if(copy.IsValid()&&copy.isLoaded&&!EditorSceneManager.CloseScene(copy,true))clean=false;
+                if(candidate!=null&&!AssetDatabase.Contains(candidate))Object.DestroyImmediate(candidate);
+                if(!saved)
+                {
+                    if(owned&&!AssetDatabase.DeleteAsset(dest))clean=false;
+                    if(folderOwned&&!AssetDatabase.DeleteAsset(folder))clean=false;
+                    if(jsonOwned&&File.Exists(json)&&!AssetDatabase.DeleteAsset(json))clean=false;
+                    if(gapOwned&&File.Exists(gapJson)&&!AssetDatabase.DeleteAsset(gapJson))clean=false;
+                }
+                verify();
+                if(!clean)throw new InvalidOperationException("Sliver repair cleanup failed.");
+            }
+            Debug.Log("[ProceduralWorld] V9.1o NODE 1793 SLIVER REPAIR PASS: "+dest+
+                "; removed exactly triangle 0, 164 -> 163 triangles; shortest edge "+shortest.ToString("F8")+
+                " m, longest edge "+longest.ToString("F6")+" m, area "+area.ToString("F9")+
+                " m2; both recorded full-size overlap queries true -> false; source still overlaps, retained geometry and evidence checked; "+
+                json+"; "+gapJson+"; no driving PASS. Full Generate locked.");
+            Selection.activeObject=AssetDatabase.LoadAssetAtPath<SceneAsset>(dest);
+        }
+
         private static void BuildJunctionContinuity()
         {
             var source=SceneManager.GetActiveScene();
