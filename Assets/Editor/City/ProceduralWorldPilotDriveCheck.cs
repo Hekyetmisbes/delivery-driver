@@ -342,8 +342,8 @@ namespace DeliveryDriver.EditorTools
                 throw new InvalidOperationException("Close the active pilot manual drive session first.");
             if(EditorApplication.isPlayingOrWillChangePlaymode||EditorApplication.isCompiling||
                 SceneManager.sceneCount!=1||scene.isDirty||!scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_",StringComparison.Ordinal)||
-                (wide?!scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal):scene.name!="PhysicalPilot"))
-                throw new InvalidOperationException(wide?"Open only the clean saved V9.0-audited MixedUsePilot in Edit Mode.":"Open only a saved, unchanged V7.4 building pilot scene in Edit Mode.");
+                (wide?(!scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal)&&!scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal)):scene.name!="PhysicalPilot"))
+                throw new InvalidOperationException(wide?"Open only the clean saved audited MixedUsePilot or verified RoadRepairPilot in Edit Mode.":"Open only a saved, unchanged V7.4 building pilot scene in Edit Mode.");
             Action verifyEvidence=wide?ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(scene):null;
             if(wide&&verifyEvidence==null)return;
             string reportPath=Path.Combine(Path.GetDirectoryName(scene.path),"PilotReport.txt");

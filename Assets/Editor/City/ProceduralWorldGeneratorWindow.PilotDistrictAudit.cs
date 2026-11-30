@@ -50,13 +50,16 @@ namespace DeliveryDriver.EditorTools
             finally{EditorUtility.ClearProgressBar();}
         }
 
-        private static MixedUseReport ReadDistrictMixed(Scene source,string dir,out string planPath,out string reportPath)
+        private static MixedUseReport ReadDistrictMixed(Scene source,string dir,out string planPath,out string reportPath)=>
+            ReadDistrictMixed(source.path,dir,out planPath,out reportPath);
+
+        private static MixedUseReport ReadDistrictMixed(string scenePath,string dir,out string planPath,out string reportPath)
         {
-            string suffix=source.name.Substring("MixedUsePilot_".Length);
+            string suffix=Path.GetFileNameWithoutExtension(scenePath).Substring("MixedUsePilot_".Length);
             planPath=dir+"/MixedUsePlan_"+suffix+".json";reportPath=dir+"/MixedUseReport_"+suffix+".json";
             var p=JsonUtility.FromJson<MixedUseReport>(File.ReadAllText(planPath));
             var r=JsonUtility.FromJson<MixedUseReport>(File.ReadAllText(reportPath));
-            if(p==null||r==null||r.scene!=source.path||!string.IsNullOrEmpty(p.scene)||
+            if(p==null||r==null||r.scene!=scenePath||!string.IsNullOrEmpty(p.scene)||
                 string.IsNullOrEmpty(r.sourceScene)||!r.sourceScene.StartsWith(dir+"/LandscapeUrbanPilot_",StringComparison.Ordinal)||
                 !File.Exists(r.sourceScene)||InfillHash(r.sourceScene)!=r.sourceSha256||
                 p.sourceScene!=r.sourceScene||p.sourceSha256!=r.sourceSha256||p.fingerprint!=r.fingerprint||p.checkpoint!=r.checkpoint||
@@ -272,10 +275,14 @@ namespace DeliveryDriver.EditorTools
         // protected for the whole isolated session.
         internal static Action RequireWideDriveEvidence(Scene scene)
         {
+            bool repaired=scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal);
             if(!scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_Wide_",StringComparison.Ordinal)||
-                !scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal)||scene.isDirty)
-                throw new InvalidOperationException("Expected saved wide MixedUsePilot.");
+                (!repaired&&!scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal))||scene.isDirty)
+                throw new InvalidOperationException("Expected saved wide MixedUsePilot or verified RoadRepairPilot.");
             string dir=Path.GetDirectoryName(scene.path).Replace('\\','/'),hash=InfillHash(scene.path);
+            string repairPath=null,gapPath=null;
+            var repair=repaired?ReadRoadRepairProof(scene,dir,out repairPath,out gapPath):null;
+            string auditedScene=repair?.sourceScene??scene.path,auditedHash=repair?.sourceSha256??hash;
             string chosen=AssetDatabase.GetAssetPath(Selection.activeObject);
             if(string.IsNullOrEmpty(chosen)||!chosen.StartsWith(dir+"/DistrictAudit_",StringComparison.Ordinal)||!chosen.EndsWith(".json",StringComparison.Ordinal))
             {
@@ -283,18 +290,18 @@ namespace DeliveryDriver.EditorTools
                 chosen=Directory.GetFiles(dir,"DistrictAudit_*.json").OrderByDescending(x=>x,StringComparer.Ordinal)
                     .Select(x=>x.Replace('\\','/')).FirstOrDefault(x=>
                     {
-                        try{var r=JsonUtility.FromJson<DistrictAuditReport>(File.ReadAllText(x));return r!=null&&r.sourceScene==scene.path&&r.sourceSha256==hash;}
+                        try{var r=JsonUtility.FromJson<DistrictAuditReport>(File.ReadAllText(x));return r!=null&&r.sourceScene==auditedScene&&r.sourceSha256==auditedHash;}
                         catch(Exception){return false;}
                     });
                 if(string.IsNullOrEmpty(chosen))throw new InvalidOperationException("Run V9.0 Audit Final Mixed Use District first.");
             }
             var audit=JsonUtility.FromJson<DistrictAuditReport>(File.ReadAllText(chosen));
-            if(audit==null||audit.sourceScene!=scene.path||audit.sourceSha256!=hash||audit.roadComponents!=1||
+            if(audit==null||audit.sourceScene!=auditedScene||audit.sourceSha256!=auditedHash||audit.roadComponents!=1||
                 audit.cycleRank<1||audit.roadGraphNodes<3||audit.roads<3||audit.buildings<1||audit.props<0||
                 !LandscapeFinite(audit.roadLength)||audit.roadLength<=0||audit.shopApproachProbes<1||
                 string.IsNullOrEmpty(audit.checkpoint)||!File.Exists(audit.checkpoint))
                 throw new InvalidOperationException("Matching V9.0 connected district audit and checkpoint required.");
-            var shops=ReadDistrictMixed(scene,dir,out string mixedPlan,out string mixedReport);
+            var shops=ReadDistrictMixed(auditedScene,dir,out string mixedPlan,out string mixedReport);
             var land=ReadMixedLandscape(shops.sourceScene,dir,out string landscapePlan,out string landscapeReport);
             var links=ReadLandscapeLinks(land.sourceScene,dir,out string linkPlan,out string linkReport);
             var last=ReadUrbanLinkSource(links.sourceScene,dir,out var middle,out var first);
@@ -323,10 +330,12 @@ namespace DeliveryDriver.EditorTools
                 root.GetComponentsInChildren<Renderer>(false).Count(r=>r.enabled)!=audit.rendererCount)
                 throw new InvalidOperationException("Audited physical inventory differs.");
             string infillPath=dir+"/InfillReport_"+Path.GetFileNameWithoutExtension(first.sourceScene).Substring("DensePilot_".Length)+".json";
+            if(repaired)VerifyRepairedRoadDriveProof(scene,root,roads,repair,audit,checkpoint,gapPath);
             var files=reports.SelectMany((r,i)=>new[]{r.sourceScene,r.blockPlan,dir+"/"+new[]{"CourtReport_","NeighborhoodReport_","UrbanReport_"}[i]+
                 Path.GetFileNameWithoutExtension(r.scene).Substring(new[]{"CourtPilot_","NeighborhoodPilot_","UrbanPilot_"}[i].Length)+".json"})
                 .Concat(new[]{scene.path,chosen,audit.checkpoint,shops.sourceScene,land.sourceScene,links.sourceScene,mixedPlan,mixedReport,
                     landscapePlan,landscapeReport,linkPlan,linkReport,infillPath,dir+"/PilotReport.txt"})
+                .Concat(repaired?new[]{auditedScene,repairPath,gapPath}.Concat(repair.repairs.Select(e=>e.mesh)):Enumerable.Empty<string>())
                 .Distinct().ToDictionary(x=>x,x=>InfillHash(x));
             // Watch shared geometry too; no asset is cloned or saved by the gate.
             var assets=root.GetComponentsInChildren<MeshFilter>(false).Select(x=>(UnityEngine.Object)x.sharedMesh)
