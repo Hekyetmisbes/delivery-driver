@@ -453,15 +453,25 @@ namespace DeliveryDriver.EditorTools
                             physics.Equals(Physics.defaultPhysicsScene)||physics.Equals(source.GetPhysicsScene())||
                             vehicle==null||vehicle.scene!=local)
                             throw new InvalidOperationException("Manual drive isolation changed; stopping before next step.");
-                        float speed=Vector3.Dot(rb.linearVelocity,rb.rotation*Vector3.forward);
-                        // A conservative low-speed manual sandbox, not the
-                        // production CarController. Gas only forward; S/Space
-                        // brakes. No autonomous steering or pose manipulation.
-                        float desiredSpeed=Mathf.Abs(steerInput)>.05f?5f/3.6f:TargetSpeed;
-                        float error=desiredSpeed-speed;
-                        float torque=braking?0f:Mathf.Clamp(error*180f,0f,motor*.25f)*Mathf.Clamp01(throttle);
-                        float brakingTorque=braking?brake*.5f:
-                            throttle>.01f?Mathf.Clamp(-error*300f,0f,brake*.25f):coast;
+                        // Wide exploration uses the prefab's serialized AWD torque
+                        // without the pilot's 10/5 km/h governor. The small pilot
+                        // retains its validated low-speed control. Neither mode
+                        // executes CarController or bypasses Sample's guards.
+                        float torque,brakingTorque;
+                        if(wide)
+                        {
+                            torque=braking?0f:motor*Mathf.Clamp01(throttle);
+                            brakingTorque=braking?brake*.5f:throttle>.01f?0f:coast;
+                        }
+                        else
+                        {
+                            float speed=Vector3.Dot(rb.linearVelocity,rb.rotation*Vector3.forward);
+                            float desiredSpeed=Mathf.Abs(steerInput)>.05f?5f/3.6f:TargetSpeed;
+                            float error=desiredSpeed-speed;
+                            torque=braking?0f:Mathf.Clamp(error*180f,0f,motor*.25f)*Mathf.Clamp01(throttle);
+                            brakingTorque=braking?brake*.5f:
+                                throttle>.01f?Mathf.Clamp(-error*300f,0f,brake*.25f):coast;
+                        }
                         currentSteer=Mathf.MoveTowards(currentSteer,Mathf.Clamp(steerInput,-1f,1f)*steerLimit,
                             steerRate*steerLimit*Step);
                         wheels[0].steerAngle=currentSteer<0f?Mathf.Max(-steerLimit,currentSteer*ackermann):currentSteer;
@@ -480,7 +490,8 @@ namespace DeliveryDriver.EditorTools
                     string ManualReport()=>"Speed "+(rb.linearVelocity.magnitude*3.6f).ToString("F1")+" km/h | "+
                         "distance "+stats.distance.ToString("F1")+" m | clearance "+sampledClearance.ToString("F3")+
                         " m | last sampled asphalt wheels "+stats.lastGrounded+"/4\n"+stats.Summary()+
-                        ", peak steering "+stats.maxSteer.ToString("F1")+" deg";
+                        ", peak steering "+stats.maxSteer.ToString("F1")+" deg"+
+                        (wide?"\nV9.1g free-speed exploration — no pilot speed governor.":"");
                     void CloseManual()
                     {
                         if(local.IsValid()&&!EditorSceneManager.ClosePreviewScene(local))
@@ -496,7 +507,9 @@ namespace DeliveryDriver.EditorTools
                     sessionTransferred=true;
                     Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE READY: ":"[ProceduralWorld] V7.8 MANUAL DRIVE READY: ")+source.path+
                         "; settled native 1500kg rig, clearance "+stats.settledClearance.ToString("F3")+
-                        " m; temporary local physics; manual W/A/D, S/Space brake. No Play Mode, no CarController or save initialization.");
+                        " m; temporary local physics; manual W/A/D, S/Space brake."+
+                        (wide?" V9.1g free-speed exploration: prefab AWD torque, no 10/5 km/h governor; all physical guards active.":"")+
+                        " No Play Mode, no CarController or save initialization.");
                     return;
                 }
                 if(loopTest)
