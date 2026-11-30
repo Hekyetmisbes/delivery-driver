@@ -1525,6 +1525,37 @@ namespace TrafficSystem
             isWaitingAtIntersection = false;
         }
 
+        // Called only by the existing pool return path, never during driving.
+        // Recovery.OnDisable still cancels its own coroutine and ownership.
+        public void ResetForPoolReturn()
+        {
+            ClearIntersectionState();
+            currentMotorTorque = 0f;
+            currentBrakeTorque = 0f;
+            currentSteerAngle = 0f;
+            if (allWheelColliders != null)
+            {
+                foreach (var wheel in allWheelColliders)
+                {
+                    if (wheel == null) continue;
+                    wheel.motorTorque = 0f;
+                    wheel.brakeTorque = 0f;
+                    wheel.steerAngle = 0f;
+                }
+            }
+            isWaitingForTurnaround = false;
+            isWaitingInTraffic = false;
+            crossApproachSensorFiltered = false;
+            crossApproachSpeedLimit = JunctionCreepSpeed;
+            currentRoad = null;
+            currentT = 0f;
+            isDrivingForwardOnRoad = true;
+            plannedRoute.Clear();
+            finalDestinationRoad = null;
+            nextPlanTime = 0f;
+            IsControlledExternally = false;
+        }
+
         private void OnDisable()
         {
 #if UNITY_EDITOR
