@@ -374,9 +374,10 @@ namespace TrafficSystem
             bool Valid()
             {
                 if(!held()||!source.IsCurrent()||road==null||road.gameObject.scene!=roadScene||
+                    agent.gameObject.scene!=roadScene||rb.isKinematic||
                     road.laneWidth!=laneWidth||road.startIntersection!=from||road.endIntersection!=to||
                     !road.transform.localToWorldMatrix.Equals(roadMatrix)||road.ControlPointCount!=points.Count||
-                    body==null||!body.enabled||body.isTrigger||body.attachedRigidbody!=rb||
+                    body==null||!body.enabled||body.isTrigger||body.attachedRigidbody!=rb||body.transform!=rb.transform||
                     !body.center.Equals(bodyCenter)||!body.size.Equals(bodySize)||
                     (body.transform.lossyScale-Vector3.one).sqrMagnitude>.000001f)return false;
                 for(int i=0;i<points.Count;i++)if(!road.GetControlPoint(i).Equals(points[i]))return false;
@@ -399,9 +400,17 @@ namespace TrafficSystem
         private bool CheckCurrent()
         {
             if(disposed||IsInvalidated)return false;
-            if(valid())return true;
-            Invalidate();
-            return false;
+            try
+            {
+                if(valid())return true;
+                Invalidate();
+                return false;
+            }
+            catch
+            {
+                Invalidate();
+                throw;
+            }
         }
 
         public int Advance(int maxWorkUnits,double softMilliseconds)
