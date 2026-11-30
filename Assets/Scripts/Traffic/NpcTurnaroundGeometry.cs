@@ -45,11 +45,104 @@ namespace TrafficSystem
                     right*((Mathf.Cos(yaw)-Mathf.Cos(nextYaw))/curvature);
         }
 
+        // Cooperative, main-thread search. A work unit is one endpoint
+        // evaluation or one sampled clearance callback. A callback is atomic;
+        // elapsed budget is soft, checked between units, not a frame guarantee.
+        // Keep road, vehicle and clearance inputs stable until completion;
+        // a result is not permission to move and must be revalidated.
+        public sealed class SearchSession : IDisposable
+        {
+            private IEnumerator<int> work;
+            private SearchResult pending;
+            private bool advancing;
+            public SearchResult Result { get; private set; }
+            public bool IsComplete => Result!=null;
+            public bool IsCancelled { get; private set; }
+            public long WorkUnits { get; private set; }
+            public int LastSliceUnits { get; private set; }
+            public double LastSliceMilliseconds { get; private set; }
+
+            internal void SetWork(IEnumerator<int> iterator) { work=iterator; }
+            internal void SetPending(SearchResult result) { pending=result; }
+
+            public int Advance(int maxWorkUnits,double softMilliseconds)
+            {
+                if(maxWorkUnits<=0||double.IsNaN(softMilliseconds)||softMilliseconds<=0)
+                    throw new ArgumentOutOfRangeException("Invalid search slice budget.");
+                if(advancing||IsCancelled)throw new InvalidOperationException("Search is advancing or cancelled.");
+                LastSliceUnits=0;LastSliceMilliseconds=0;
+                if(IsComplete)return 0;
+                if(work==null)throw new InvalidOperationException("Search not initialized.");
+                var clock=System.Diagnostics.Stopwatch.StartNew();
+                advancing=true;
+                try
+                {
+                    do
+                    {
+                        if(!work.MoveNext())
+                        {
+                            work.Dispose();work=null;
+                            if(pending==null)throw new InvalidOperationException("Search completed without accounting.");
+                            Result=pending;pending=null;
+                            break;
+                        }
+                        LastSliceUnits++;WorkUnits++;
+                    }
+                    while(LastSliceUnits<maxWorkUnits&&clock.Elapsed.TotalMilliseconds<softMilliseconds);
+                    return LastSliceUnits;
+                }
+                catch
+                {
+                    CancelInternal();
+                    throw;
+                }
+                finally
+                {
+                    LastSliceMilliseconds=clock.Elapsed.TotalMilliseconds;
+                    advancing=false;
+                }
+            }
+
+            private void CancelInternal()
+            {
+                if(IsComplete)return;
+                IsCancelled=true;pending=null;
+                if(work!=null){work.Dispose();work=null;}
+            }
+            public void Dispose()
+            {
+                if(advancing)throw new InvalidOperationException("Cannot cancel within a search callback.");
+                CancelInternal();
+            }
+        }
+
         // Clearance contract: 0 accepted, 1 asphalt/height rejected,
         // 2 overlap rejected. The caller owns the scene query and footprint.
+        public static SearchSession BeginSearch(SplineRoad road,bool forward,Vector3 start,Vector3 heading,
+            float wheelbase,float rearX,float rearZ,float maxSteer,float remaining,
+            Func<Vector3,float,int> CheckPose,Action<int,int> progress=null)
+        {
+            var session=new SearchSession();
+            session.SetWork(SearchWork(road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
+                CheckPose,progress,session.SetPending).GetEnumerator());
+            return session;
+        }
+
+        // Existing synchronous API uses exactly the same work iterator.
         public static SearchResult Search(SplineRoad road,bool forward,Vector3 start,Vector3 heading,
             float wheelbase,float rearX,float rearZ,float maxSteer,float remaining,
             Func<Vector3,float,int> CheckPose,Action<int,int> progress=null)
+        {
+            using(var session=BeginSearch(road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,CheckPose,progress))
+            {
+                while(!session.IsComplete)session.Advance(int.MaxValue,double.MaxValue);
+                return session.Result;
+            }
+        }
+
+        private static IEnumerable<int> SearchWork(SplineRoad road,bool forward,Vector3 start,Vector3 heading,
+            float wheelbase,float rearX,float rearZ,float maxSteer,float remaining,
+            Func<Vector3,float,int> CheckPose,Action<int,int> progress,Action<SearchResult> finish)
         {
             const float sampleStep=.20f, goalError=.60f, goalHeading=10f;
             if(road==null||!road.IsUsable||CheckPose==null||!Finite(wheelbase)||wheelbase<=.5f||
@@ -77,7 +170,7 @@ namespace TrafficSystem
                 Vector3 h=heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw);
                 return rear-h*rearZ-Vector3.Cross(Vector3.up,h)*rearX;
             }
-            void Evaluate(float steer,int side,float a,float b,float c)
+            IEnumerable<int> Evaluate(float steer,int side,float a,float b,float c)
             {
                 total++;
                 if(total%80==0)progress?.Invoke(total,passed);
@@ -99,7 +192,8 @@ namespace TrafficSystem
                 Vector3 targetHeading=road.GetTangent(t)*(forward?-1f:1f);
                 float angle=Vector2.Angle(XZ(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw)),XZ(targetHeading));
                 if(rem<3f||rem>Mathf.Min(length-2f,remaining+12f)||error>goalError||angle>goalHeading)
-                {goalRejected++;return;}
+                {goalRejected++;yield return 1;yield break;}
+                yield return 1;
                 rear=initialRear;yaw=0f;
                 float path=0f;
                 for(int i=0;i<3;i++)
@@ -110,9 +204,10 @@ namespace TrafficSystem
                     {
                         Pose(rear,yaw,dist*j/samples,k*side*signed[i],out Vector3 sampleRear,out float sampleYaw);
                         int check=CheckPose(sampleRear,sampleYaw);
-                        if(check==1){asphaltRejected++;return;}
-                        if(check==2){overlapRejected++;return;}
+                        if(check==1){asphaltRejected++;yield return 1;yield break;}
+                        if(check==2){overlapRejected++;yield return 1;yield break;}
                         if(check!=0)throw new InvalidOperationException("Unknown turnaround clearance result.");
+                        yield return 1;
                     }
                     Pose(rear,yaw,dist,k*side*signed[i],out Vector3 nr,out float ny);
                     rear=nr;yaw=ny;path+=Mathf.Abs(dist);
@@ -130,23 +225,23 @@ namespace TrafficSystem
             foreach(float steer in new[]{maxSteer,maxSteer*.8f,maxSteer*.6f})
             foreach(int side in new[]{-1,1})
             {
-                Evaluate(steer,side,180f,0f,0f);
+                foreach(int unit in Evaluate(steer,side,180f,0f,0f))yield return unit;
                 for(int a=15;a<=100;a+=5)
                 for(int c=15;c<=100;c+=5)
                 {
                     int b=180-a-c;
                     if(b<15||b>150)continue;
-                    Evaluate(steer,side,a,b,c);
+                    foreach(int unit in Evaluate(steer,side,a,b,c))yield return unit;
                 }
             }
             if(total!=goalRejected+asphaltRejected+overlapRejected+passed)
                 throw new InvalidOperationException("Turnaround candidate accounting mismatch.");
-            return new SearchResult
+            finish(new SearchResult
             {
                 Total=total,GoalRejected=goalRejected,AsphaltRejected=asphaltRejected,
                 OverlapRejected=overlapRejected,Passed=passed,Length=best,GoalError=bestGoal,
                 HeadingError=bestHeading,Steer=bestSteer,Side=bestSide,Angles=bestAngles,Description=bestDescription
-            };
+            });
         }
     }
 
