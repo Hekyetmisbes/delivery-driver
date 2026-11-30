@@ -63,7 +63,19 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTerminalMenu,true)]
         private static bool CanRunWideNpcTerminal()=>CanRunWideSingleNpc();
 
-        private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false)
+        private const string NpcTurnaroundGeometryMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Geometry Pilot";
+        [MenuItem(NpcTurnaroundGeometryMenu,false,33)]
+        private static void RunWideNpcTurnaroundGeometry()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e2a TURNAROUND GEOMETRY CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e2a TURNAROUND GEOMETRY STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundGeometryMenu,true)]
+        private static bool CanRunWideNpcTurnaroundGeometry()=>CanRunWideSingleNpc();
+
+        private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -121,6 +133,8 @@ namespace DeliveryDriver.EditorTools
             if(first==null)throw new InvalidOperationException("No bounded supported adjacent turn found on the six proven roads.");
             if(terminal)
             {
+                if(!turnaroundGeometry)
+                {
                 int queries=0,repeated=0,immediate=0,truncated=0;
                 foreach(var start in allRoads.OrderBy(r=>r.name,StringComparer.Ordinal))
                 foreach(bool direction in new[]{true,false})
@@ -152,6 +166,7 @@ namespace DeliveryDriver.EditorTools
                     throw new InvalidOperationException("Expected full route and repeated-leg coverage.");
                 Debug.Log("[ProceduralWorld] V9.2e1 DIRECTED ROUTE APPEND PASS: "+queries+" queries; "+repeated+
                     " repeated routes, "+immediate+" immediate turnaround routes, "+truncated+" capacity-limited prefixes; exact order and tail exit retained.");
+                }
                 first=null;
                 foreach(var road in allRoads.OrderBy(r=>r.name.Contains("piece_-")?1:0).ThenBy(r=>r.name,StringComparer.Ordinal))
                 {
@@ -410,6 +425,11 @@ namespace DeliveryDriver.EditorTools
                         " m, stable native stop "+stable+" samples, 0 road transitions, no direction flip or terminal reservation, asphalt wheels "+minGrounded+
                         "/4 ("+groundSamples+" samples), minimum clearance "+minClearance.ToString("F6")+" m, tilt "+tilt.ToString("F2")+
                         " deg; physical turnaround NOT certified.";
+                    if(turnaroundGeometry)
+                    {
+                        Debug.Log(result);
+                        result=AuditTerminalTurnaroundGeometry(source,physics,agent,rb,body,wheels,a,forward,asphalt,remaining);
+                    }
                 }
                 else
                 {
@@ -450,6 +470,186 @@ namespace DeliveryDriver.EditorTools
                 verify();
             }
             if(result!=null)Debug.Log(result+" Temporary scenes closed; source unchanged. Full Generate locked.");
+        }
+
+        // Geometry only: do not move the settled Rigidbody, alter its route,
+        // issue wheel inputs or interpret a sampled path as physical proof.
+        private static string AuditTerminalTurnaroundGeometry(Scene source,PhysicsScene physics,NpcCarAgent agent,
+            Rigidbody rb,BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,
+            List<MeshCollider> asphalt,float remaining)
+        {
+            const float margin=.20f, sampleStep=.20f, goalError=.60f, goalHeading=10f;
+            var settings=new SerializedObject(agent);
+            float maxSteer=ReadFloat(settings,"maxSteerAngle");
+            if(!TrafficFinite(maxSteer)||maxSteer<10f||maxSteer>55f||wheels.Length!=4||
+                body.transform!=agent.transform||rb.linearVelocity.magnitude>=.15f)
+                throw new InvalidOperationException("Unsupported terminal geometry or vehicle steering configuration.");
+            var wheelLocal=wheels.Select(w=>agent.transform.InverseTransformPoint(w.transform.TransformPoint(w.center))).ToArray();
+            var ordered=wheelLocal.OrderBy(v=>v.z).ToArray();
+            float rearZ=(ordered[0].z+ordered[1].z)*.5f,frontZ=(ordered[2].z+ordered[3].z)*.5f;
+            float rearX=(ordered[0].x+ordered[1].x)*.5f,wheelbase=frontZ-rearZ;
+            if(wheelbase<=.5f||Mathf.Abs(rearX)>.15f)
+                throw new InvalidOperationException("Unsupported wheelbase or asymmetric rear axle.");
+            float radius=wheelbase/Mathf.Tan(maxSteer*Mathf.Deg2Rad);
+            if(!TrafficFinite(radius)||radius<=0f)throw new InvalidOperationException("Invalid bicycle radius.");
+            var start=rb.position;
+            var heading=Vector3.ProjectOnPlane(rb.rotation*Vector3.forward,Vector3.up).normalized;
+            if(heading.sqrMagnitude<.99f||!AsphaltHeight(asphalt,start,out float initialSurface))
+                throw new InvalidOperationException("No valid settled root heading/asphalt.");
+            var right=Vector3.Cross(Vector3.up,heading);
+            float rootHeight=start.y-initialSurface;
+            // Enclose body and all four wheel disks, plus fixed sample margin.
+            float minX=body.center.x-body.size.x*.5f,maxX=body.center.x+body.size.x*.5f;
+            float minZ=body.center.z-body.size.z*.5f,maxZ=body.center.z+body.size.z*.5f;
+            for(int i=0;i<wheels.Length;i++)
+            {
+                float wr=wheels[i].radius*Mathf.Max(Mathf.Abs(wheels[i].transform.lossyScale.x),Mathf.Abs(wheels[i].transform.lossyScale.z));
+                minX=Mathf.Min(minX,wheelLocal[i].x-wr);maxX=Mathf.Max(maxX,wheelLocal[i].x+wr);
+                minZ=Mathf.Min(minZ,wheelLocal[i].z-wr);maxZ=Mathf.Max(maxZ,wheelLocal[i].z+wr);
+            }
+            float length=road.GetTotalLength();
+            // Widths are contiguous sampled asphalt around road center, not
+            // a claim that every point or an entire maneuver fits.
+            var widths=new List<string>();
+            for(int k=0;k<=6;k++)
+            {
+                float rem=k*2f;
+                if(rem>length)break;
+                float t=road.DistanceToT(forward?length-rem:rem);
+                Vector3 center=road.GetPoint(t),side=Vector3.ProjectOnPlane(road.GetRight(t),Vector3.up).normalized;
+                float left=0f,r=0f;
+                if(AsphaltHeight(asphalt,center,out _))
+                {
+                    for(int j=1;j<=48&&AsphaltHeight(asphalt,center-side*(j*.25f),out _);j++)left=j*.25f;
+                    for(int j=1;j<=48&&AsphaltHeight(asphalt,center+side*(j*.25f),out _);j++)r=j*.25f;
+                }
+                widths.Add(rem.ToString("F0")+"m:"+left.ToString("F2")+"/"+r.ToString("F2"));
+            }
+            Debug.Log("[ProceduralWorld] V9.2e2a TERMINAL GEOMETRY READY: "+road.name+
+                "; remaining "+remaining.ToString("F3")+" m; wheelbase "+wheelbase.ToString("F3")+
+                " m, max steer "+maxSteer.ToString("F1")+" deg, ideal rear-axle min radius "+radius.ToString("F3")+
+                " m, footprint "+(maxX-minX).ToString("F3")+" x "+(maxZ-minZ).ToString("F3")+
+                " m; asphalt cross-sections remaining:left/right m ["+string.Join("; ",widths)+
+                "] (.25m increments, each side capped at12m); root "+start.ToString("F3")+
+                ", heading "+heading.ToString("F3")+".");
+
+            var hits=new Collider[128];
+            int total=0,goalRejected=0,asphaltRejected=0,overlapRejected=0,passed=0;
+            float best=float.PositiveInfinity,bestGoal=0f,bestHeading=0f;
+            string bestDescription=null;
+            Vector3 initialRear=start+right*rearX+heading*rearZ;
+            // Kinematic constant curvature about rear axle, using signed
+            // distance (reverse is negative), positive yaw toward right.
+            void Pose(Vector3 rear,float yaw,float signedDistance,float curvature,out Vector3 nextRear,out float nextYaw)
+            {
+                nextYaw=yaw+signedDistance*curvature;
+                if(Mathf.Abs(curvature)<.00001f)
+                    nextRear=rear+signedDistance*(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw));
+                else
+                    nextRear=rear+heading*((Mathf.Sin(nextYaw)-Mathf.Sin(yaw))/curvature)+
+                        right*((Mathf.Cos(yaw)-Mathf.Cos(nextYaw))/curvature);
+            }
+            Vector3 RootAt(Vector3 rear,float yaw)
+            {
+                Vector3 h=heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw);
+                return rear-h*rearZ-Vector3.Cross(Vector3.up,h)*rearX;
+            }
+            int CheckPose(Vector3 rear,float yaw)
+            {
+                Vector3 root=RootAt(rear,yaw);
+                if(!AsphaltHeight(asphalt,root,out float surface))return 1;
+                root.y=surface+rootHeight;
+                var rotation=Quaternion.LookRotation(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw),Vector3.up);
+                // Sample body/wheel envelope on <=.4m grid with margin. The
+                // sampled support is conservative but not continuous proof.
+                int nx=Mathf.CeilToInt((maxX-minX+2*margin)/.4f);
+                int nz=Mathf.CeilToInt((maxZ-minZ+2*margin)/.4f);
+                for(int x=0;x<=nx;x++)for(int z=0;z<=nz;z++)
+                {
+                    var point=root+rotation*new Vector3(Mathf.Lerp(minX-margin,maxX+margin,x/(float)nx),0f,
+                        Mathf.Lerp(minZ-margin,maxZ+margin,z/(float)nz));
+                    if(!AsphaltHeight(asphalt,point,out float ground)||Mathf.Abs(ground-surface)>.10f)return 1;
+                }
+                Vector3 extents=body.size*.5f+new Vector3(margin,0f,margin);
+                int count=physics.OverlapBox(root+rotation*body.center,extents,hits,rotation,~0,QueryTriggerInteraction.Ignore);
+                if(count>=hits.Length)return 2;
+                for(int i=0;i<count;i++)if(hits[i].attachedRigidbody!=rb)return 2;
+                return 0;
+            }
+            void Evaluate(float steer,int side,float a,float b,float c)
+            {
+                total++;
+                if(total%80==0&&EditorUtility.DisplayCancelableProgressBar("V9.2e2a terminal geometry",
+                    "Candidates "+total+", accepted "+passed,Mathf.Clamp01(total/5000f)))throw new OperationCanceledException();
+                float k=Mathf.Tan(steer*Mathf.Deg2Rad)/wheelbase;
+                float[] angles={a,b,c};
+                float[] signed={1f,-1f,1f};
+                Vector3 rear=initialRear;float yaw=0f;
+                for(int i=0;i<3;i++)
+                {
+                    float dist=angles[i]*Mathf.Deg2Rad/k*signed[i];
+                    Pose(rear,yaw,dist,k*side*signed[i],out Vector3 nr,out float ny);
+                    rear=nr;yaw=ny;
+                }
+                Vector3 end=RootAt(rear,yaw);
+                float t=road.GetClosestT(end),station=road.TToDistance(t);
+                float rem=forward?length-station:station;
+                Vector3 target=road.GetLanePosition(t,!forward);
+                float error=Vector2.Distance(XZ(end),XZ(target));
+                Vector3 targetHeading=road.GetTangent(t)*(forward?-1f:1f);
+                float angle=Vector2.Angle(XZ(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw)),XZ(targetHeading));
+                if(rem<3f||rem>Mathf.Min(length-2f,remaining+12f)||error>goalError||angle>goalHeading)
+                {goalRejected++;return;}
+                rear=initialRear;yaw=0f;
+                float path=0f;
+                for(int i=0;i<3;i++)
+                {
+                    float dist=angles[i]*Mathf.Deg2Rad/k*signed[i];
+                    int samples=Mathf.Max(1,Mathf.CeilToInt(Mathf.Abs(dist)/sampleStep));
+                    for(int j=0;j<=samples;j++)
+                    {
+                        Pose(rear,yaw,dist*j/samples,k*side*signed[i],out Vector3 sampleRear,out float sampleYaw);
+                        int check=CheckPose(sampleRear,sampleYaw);
+                        if(check==1){asphaltRejected++;return;}
+                        if(check==2){overlapRejected++;return;}
+                    }
+                    Pose(rear,yaw,dist,k*side*signed[i],out Vector3 nr,out float ny);
+                    rear=nr;yaw=ny;path+=Mathf.Abs(dist);
+                }
+                passed++;
+                if(path<best)
+                {
+                    best=path;bestGoal=error;bestHeading=angle;
+                    bestDescription="steer "+steer.ToString("F1")+" deg, initial "+(side>0?"right":"left")+
+                        ", forward/reverse/forward yaw "+a.ToString("F0")+"/"+b.ToString("F0")+"/"+c.ToString("F0")+
+                        " deg, end remaining "+rem.ToString("F3")+" m";
+                }
+            }
+            foreach(float steer in new[]{maxSteer,maxSteer*.8f,maxSteer*.6f})
+            foreach(int side in new[]{-1,1})
+            {
+                Evaluate(steer,side,180f,0f,0f);
+                for(int a=15;a<=100;a+=5)
+                for(int c=15;c<=100;c+=5)
+                {
+                    int b=180-a-c;
+                    if(b<15||b>150)continue;
+                    Evaluate(steer,side,a,b,c);
+                }
+            }
+            if(total!=goalRejected+asphaltRejected+overlapRejected+passed)
+                throw new InvalidOperationException("Turnaround candidate accounting mismatch.");
+            if(Vector3.Distance(start,rb.position)>.001f||!agent.IsWaitingForTurnaround||
+                agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward)
+                throw new InvalidOperationException("Geometry audit changed settled NPC state.");
+            return "[ProceduralWorld] V9.2e2a TURNAROUND GEOMETRY AUDIT COMPLETE: "+source.path+
+                "; "+road.name+"; candidates "+total+", endpoint rejected "+goalRejected+
+                ", asphalt/height rejected "+asphaltRejected+", static overlap rejected "+overlapRejected+
+                ", sampled geometry candidates "+passed+"; "+(passed==0?
+                    "NO CANDIDATE in bounded forward/three-point family; terminal hold retained.":
+                    "CANDIDATE FOUND: "+bestDescription+", total length "+best.ToString("F3")+
+                    " m, lane error "+bestGoal.ToString("F3")+" m, heading error "+bestHeading.ToString("F2")+" deg.")+
+                " Geometry only; no wheel-driven turnaround, no runtime enablement, no scene mutation.";
         }
 
         private sealed class NpcPairState
