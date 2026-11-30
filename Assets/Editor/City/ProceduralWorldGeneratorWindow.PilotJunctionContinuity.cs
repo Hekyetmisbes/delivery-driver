@@ -33,7 +33,7 @@ namespace DeliveryDriver.EditorTools
         {
             try{BuildJunctionContinuity();}
             catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.1d junction continuity cancelled.");}
-            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1e JUNCTION CONTINUITY BLOCKED: "+ex.Message);Debug.LogException(ex);}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1f JUNCTION CONTINUITY BLOCKED: "+ex.Message);Debug.LogException(ex);}
             finally{EditorUtility.ClearProgressBar();}
         }
 
@@ -381,7 +381,7 @@ namespace DeliveryDriver.EditorTools
             foreach(var group in JunctionCurbs(root,roads).GroupBy(x=>x.surface))
             {
                 var cuts=group.SelectMany(x=>JunctionAsphaltCuts(root,x.node)).ToArray();
-                var check=PlanCurbSurface(group.Key,group.Key.parent.name+"/"+group.Key.name,cuts,protectedPaths,new RoadRepairReport());
+                var check=PlanCurbSurface(group.Key,group.Key.parent.name+"/"+group.Key.name,cuts,protectedPaths,new RoadRepairReport(),junction:true);
                 if(check==null)continue;
                 Object.DestroyImmediate(check.replacement);
                 if(check.info.removedSurfaceArea>.002f)throw new InvalidOperationException("Residual junction curb intrusion "+group.Key.parent.name);
@@ -410,7 +410,7 @@ namespace DeliveryDriver.EditorTools
             report.parentRepairScene=source.path;report.parentRepairSceneSha256=InfillHash(source.path);
             report.parentRepairReport=parentReport;report.parentRepairReportSha256=InfillHash(parentReport);
             report.parentGapReport=parentGap;report.parentGapReportSha256=InfillHash(parentGap);
-            report.limitation="V9.1a proof retained; V9.1e uses shared radial outer surface sectors and same-level junction curb clipping. No new graph links, markings, full junction redesign or dynamic certification.";
+            report.limitation="V9.1a proof retained; V9.1f uses shared radial outer surface sectors and bounded junction curb partition/cleanup. No new graph links, markings, full junction redesign or dynamic certification.";
             string suffix=DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,8);
             string dest=dir+"/RoadRepairPilot_"+suffix+".unity",folder=dir+"/RoadRepairAssets_"+suffix,
                 json=dir+"/RoadRepairReport_"+suffix+".json",gapJson=dir+"/SourceRoadGapReview_"+suffix+".json";
@@ -456,7 +456,7 @@ namespace DeliveryDriver.EditorTools
                     if(EditorUtility.DisplayCancelableProgressBar("V9.1d junction curb cleanup",t.parent.name,i/(float)groups.Length))
                         throw new OperationCanceledException();
                     var cuts=group.SelectMany(x=>JunctionAsphaltCuts(root,x.node)).ToArray();
-                    var e=PlanCurbSurface(t,t.parent.name+"/"+t.name,cuts,protectedPaths,new RoadRepairReport());
+                    var e=PlanCurbSurface(t,t.parent.name+"/"+t.name,cuts,protectedPaths,new RoadRepairReport(),junction:true);
                     if(e==null)continue;
                     Replace(t,e.replacement);report.continuityClippedTriangles+=e.info.changedTriangles;report.continuityRemovedArea+=e.info.removedSurfaceArea;
                 }
@@ -518,7 +518,7 @@ namespace DeliveryDriver.EditorTools
                 verify();
                 if(!clean)throw new InvalidOperationException("Junction continuity cleanup failed.");
             }
-            Debug.Log("[ProceduralWorld] V9.1e JUNCTION CONTINUITY PASS: "+dest+"; outer corners "+report.continuityNodes+
+            Debug.Log("[ProceduralWorld] V9.1f JUNCTION CONTINUITY PASS: "+dest+"; outer corners "+report.continuityNodes+
                 ", asphalt triangles "+report.continuityAsphaltTriangles+", sidewalk triangles "+report.continuitySidewalkTriangles+
                 ", clipped curb triangles "+report.continuityClippedTriangles+", removed area "+report.continuityRemovedArea.ToString("F3")+
                 " m2, physical probes "+report.continuityProbes+

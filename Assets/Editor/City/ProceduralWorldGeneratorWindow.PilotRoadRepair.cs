@@ -114,6 +114,96 @@ namespace DeliveryDriver.EditorTools
                 throw new InvalidOperationException("Curb clipping area conservation failed.");
             removed=inner;return true;
         }
+        // Junction-only clipping: partition the overlap by the actual height
+        // band and local radius rather than rejecting an entire mixed fragment.
+        // Signed distances use double precision relative to the cutter.
+        private static List<CurbVertex> CurbHalfPrecise(List<CurbVertex> polygon,Func<Vector3,double> signed,bool inside)
+        {
+            var result=new List<CurbVertex>();
+            for(int i=0;i<polygon.Count;i++)
+            {
+                var a=polygon[i];var b=polygon[(i+1)%polygon.Count];
+                double x=signed(a.p),y=signed(b.p);
+                bool ia=inside?x>=0:x<=0,ib=inside?y>=0:y<=0;
+                if(ia)result.Add(a);
+                if(ia!=ib&&Math.Abs(x-y)>1e-15)
+                {
+                    double t=Math.Max(0d,Math.Min(1d,x/(x-y)));
+                    var v=CurbVertex.Lerp(a,b,(float)t);
+                    v.p=new Vector3((float)(a.p.x+((double)b.p.x-a.p.x)*t),
+                        (float)(a.p.y+((double)b.p.y-a.p.y)*t),
+                        (float)(a.p.z+((double)b.p.z-a.p.z)*t));
+                    result.Add(v);
+                }
+            }
+            return result;
+        }
+        private static bool CurbSubtractJunction(List<CurbVertex> polygon,CurbCutter cut,
+            out List<List<CurbVertex>> outside,out List<CurbVertex> removed)
+        {
+            outside=new List<List<CurbVertex>>();removed=null;
+            if(!InfillTouch(PilotBox(polygon.Select(x=>PilotXZ(x.p))),cut.bounds))return false;
+            var inner=polygon;var kept=new List<List<CurbVertex>>();
+            bool Partition(Func<Vector3,double> signed)
+            {
+                // A coplanar face belongs to the retained inside partition
+                // only; avoid duplicating its entire area on both sides.
+                if(inner.All(v=>signed(v.p)>=0d))return true;
+                var part=CurbHalfPrecise(inner,signed,false);
+                if(part.Count>=3&&CurbArea(part)>1e-7f)kept.Add(part);
+                inner=CurbHalfPrecise(inner,signed,true);
+                return inner.Count>=3&&CurbArea(inner)>=CurbClipMinArea;
+            }
+            var corners=new[]{cut.a,cut.b,cut.c};
+            for(int i=0;i<3;i++)
+            {
+                Vector3 a=corners[i],b=corners[(i+1)%3];
+                double dx=(double)b.x-a.x,dz=(double)b.z-a.z;
+                double length=Math.Sqrt(dx*dx+dz*dz);
+                if(length<1e-9)return false;
+                double Signed(Vector3 q)=>(dx*((double)q.z-a.z)-dz*((double)q.x-a.x))/length;
+                // Preserve a genuine shared edge/skirt, as in the old guard.
+                if(inner.All(v=>Math.Abs(Signed(v.p))<.0005d))return false;
+                if(!Partition(Signed))return false;
+            }
+            double Height(Vector3 q)=>(double)q.y-cut.a.y+
+                ((double)cut.normal.x*((double)q.x-cut.a.x)+(double)cut.normal.z*((double)q.z-cut.a.z))/cut.normal.y;
+            if(!Partition(q=>.449999d-Height(q))||!Partition(q=>.449999d+Height(q)))return false;
+            // Only when needed, clip against an inscribed local polygon.
+            // It never extends the old 16m radius. The legacy residual test
+            // remains mandatory as well, including for the narrow annulus.
+            double DistanceSquared(Vector3 q)
+            {
+                double x=(double)q.x-cut.nodePosition.x,z=(double)q.z-cut.nodePosition.z;
+                return x*x+z*z;
+            }
+            if(inner.Any(v=>DistanceSquared(v.p)>CurbClipRadius*CurbClipRadius))
+            {
+                const int sides=128;
+                double apothem=CurbClipRadius*Math.Cos(Math.PI/sides);
+                for(int i=0;i<sides;i++)
+                {
+                    double angle=(i+.5d)*2d*Math.PI/sides,nx=Math.Cos(angle),nz=Math.Sin(angle);
+                    if(!Partition(q=>apothem-nx*((double)q.x-cut.nodePosition.x)-nz*((double)q.z-cut.nodePosition.z)))return false;
+                }
+            }
+            // Float mesh serialization must not move removal outside the old
+            // eligibility limits. The legacy path can still handle a fragment
+            // that qualifies under its exact original tests.
+            foreach(var v in inner)
+                if(Math.Abs(Height(v.p))>.45d||DistanceSquared(v.p)>CurbClipRadius*CurbClipRadius)
+                    return false;
+            float original=CurbArea(polygon),lost=CurbArea(inner),retained=kept.Sum(CurbArea);
+            if(Mathf.Abs(original-lost-retained)>Mathf.Max(.002f,original*.002f))
+                throw new InvalidOperationException("Junction curb clipping area conservation failed.");
+            outside=kept;removed=inner;return true;
+        }
+        private static bool CurbSubtractForSurface(List<CurbVertex> polygon,CurbCutter cut,bool junction,
+            out List<List<CurbVertex>> outside,out List<CurbVertex> removed)
+        {
+            if(junction&&CurbSubtractJunction(polygon,cut,out outside,out removed))return true;
+            return CurbSubtract(polygon,cut,out outside,out removed);
+        }
         private static List<CurbCutter> CurbCutters(SplineRoad road,RoadIntersection node)
         {
             var other=node.connectedRoads.Single(x=>x!=road);
@@ -148,7 +238,7 @@ namespace DeliveryDriver.EditorTools
             var cuts=nodes.SelectMany(n=>CurbCutters(road,n)).ToArray();
             return PlanCurbSurface(road.transform.Find("Sidewalks"),road.name,cuts,protectedPaths,report);
         }
-        private static CurbEdit PlanCurbSurface(Transform t,string label,CurbCutter[] cuts,List<Rect> protectedPaths,RoadRepairReport report)
+        private static CurbEdit PlanCurbSurface(Transform t,string label,CurbCutter[] cuts,List<Rect> protectedPaths,RoadRepairReport report,bool junction=false)
         {
             if(cuts.Length==0)return null;
             var f=t?.GetComponent<MeshFilter>();var c=t?.GetComponent<MeshCollider>();
@@ -158,60 +248,83 @@ namespace DeliveryDriver.EditorTools
             var vertices=mesh.vertices.ToList();var normals=mesh.normals.ToList();var uv=mesh.uv.ToList();
             if(mesh.subMeshCount!=1||vertices.Count!=normals.Count||vertices.Count!=uv.Count)
                 throw new InvalidOperationException("Unsupported pilot curb mesh layout: "+label);
-            var world=vertices.Select(x=>t.TransformPoint(x)).ToArray();
-            var indices=mesh.triangles;var output=new List<int>();
+            var indices=mesh.triangles.ToList();
             var info=new CurbRepairItem{road=label};
             var touched=new HashSet<string>();
-            for(int i=0;i<indices.Length;i+=3)
+            List<int> output=null;
+            // Re-triangulation can expose a previously mixed fragment. Clean
+            // actual emitted triangles before persisting any mesh. The old
+            // degree-two path retains its original single-pass behavior.
+            int maxPasses=junction?6:1;
+            for(int pass=0;pass<maxPasses;pass++)
             {
-                var polygon=new List<CurbVertex>();
-                for(int j=0;j<3;j++){int k=indices[i+j];polygon.Add(new CurbVertex{p=world[k],n=normals[k],uv=uv[k]});}
-                var fragments=new List<List<CurbVertex>>{polygon};bool changed=false;
-                var originalBounds=PilotBox(polygon.Select(x=>PilotXZ(x.p)));
-                foreach(var cut in cuts)
+                var world=vertices.Select(x=>t.TransformPoint(x)).ToArray();
+                output=new List<int>();int changedThisPass=0;
+                for(int i=0;i<indices.Count;i+=3)
                 {
-                    if(!InfillTouch(originalBounds,cut.bounds))continue;
-                    var next=new List<List<CurbVertex>>();
+                    var polygon=new List<CurbVertex>();
+                    for(int j=0;j<3;j++){int k=indices[i+j];polygon.Add(new CurbVertex{p=world[k],n=normals[k],uv=uv[k]});}
+                    var fragments=new List<List<CurbVertex>>{polygon};bool changed=false;
+                    var originalBounds=PilotBox(polygon.Select(x=>PilotXZ(x.p)));
+                    foreach(var cut in cuts)
+                    {
+                        if(!InfillTouch(originalBounds,cut.bounds))continue;
+                        var next=new List<List<CurbVertex>>();
+                        foreach(var piece in fragments)
+                        {
+                            if(!CurbSubtractForSurface(piece,cut,junction,out var rest,out var removed)){next.Add(piece);continue;}
+                            if(protectedPaths.Any(r=>InfillTouch(r,PilotBox(removed.Select(x=>PilotXZ(x.p))))))
+                            {
+                                report.protectedConflicts++;
+                                throw new InvalidOperationException("Curb repair touches an existing physical pedestrian approach on "+label+
+                                    " at "+cut.node+". No existing access will be cut.");
+                            }
+                            changed=true;touched.Add(cut.node);info.removedSurfaceArea+=CurbArea(removed);next.AddRange(rest);
+                        }
+                        fragments=next;
+                        if(fragments.Count>256)throw new InvalidOperationException("Curb triangle fragmentation limit.");
+                        if(fragments.Count==0)break;
+                    }
+                    if(!changed){output.Add(indices[i]);output.Add(indices[i+1]);output.Add(indices[i+2]);continue;}
+                    changedThisPass++;
                     foreach(var piece in fragments)
                     {
-                        if(!CurbSubtract(piece,cut,out var rest,out var removed)){next.Add(piece);continue;}
-                        if(protectedPaths.Any(r=>InfillTouch(r,PilotBox(removed.Select(x=>PilotXZ(x.p))))))
+                        int first=vertices.Count;
+                        foreach(var v in piece){vertices.Add(t.InverseTransformPoint(v.p));normals.Add(v.n);uv.Add(v.uv);}
+                        for(int j=1;j+1<piece.Count;j++)
                         {
-                            report.protectedConflicts++;
-                            throw new InvalidOperationException("Curb repair touches an existing physical pedestrian approach on "+label+
-                                " at "+cut.node+". No existing access will be cut.");
+                            if(Vector3.Cross(piece[j].p-piece[0].p,piece[j+1].p-piece[0].p).sqrMagnitude<1e-12f)continue;
+                            output.Add(first);output.Add(first+j);output.Add(first+j+1);
                         }
-                        changed=true;touched.Add(cut.node);info.removedSurfaceArea+=CurbArea(removed);next.AddRange(rest);
                     }
-                    fragments=next;
-                    if(fragments.Count>256)throw new InvalidOperationException("Curb triangle fragmentation limit.");
-                    if(fragments.Count==0)break;
                 }
-                if(!changed){output.Add(indices[i]);output.Add(indices[i+1]);output.Add(indices[i+2]);continue;}
-                info.changedTriangles++;
-                foreach(var piece in fragments)
+                info.changedTriangles+=changedThisPass;
+                if(info.changedTriangles==0)return null;
+                if(output.Count<3||vertices.Count>250000)throw new InvalidOperationException("Invalid repaired curb mesh size.");
+                // Independently test both the old and junction-aware eligibility
+                // on the exact float vertices that will be persisted.
+                float residual=0f,maxResidual=0f;string residualNode="";
+                for(int i=0;i<output.Count;i+=3)
                 {
-                    int first=vertices.Count;
-                    foreach(var v in piece){vertices.Add(t.InverseTransformPoint(v.p));normals.Add(v.n);uv.Add(v.uv);}
-                    for(int j=1;j+1<piece.Count;j++)
+                    var polygon=new List<CurbVertex>();
+                    for(int j=0;j<3;j++)polygon.Add(new CurbVertex{p=t.TransformPoint(vertices[output[i+j]])});
+                    foreach(var cut in cuts)
                     {
-                        if(Vector3.Cross(piece[j].p-piece[0].p,piece[j+1].p-piece[0].p).sqrMagnitude<1e-12f)continue;
-                        output.Add(first);output.Add(first+j);output.Add(first+j+1);
+                        float area=0f;
+                        if(CurbSubtract(polygon,cut,out _,out var oldRemaining))area=CurbArea(oldRemaining);
+                        if(junction&&CurbSubtractJunction(polygon,cut,out _,out var newRemaining))
+                            area=Mathf.Max(area,CurbArea(newRemaining));
+                        residual+=area;
+                        if(area>maxResidual){maxResidual=area;residualNode=cut.node;}
                     }
                 }
+                if(maxResidual<=.002f&&(!junction||residual<=.002f))break;
+                if(pass+1==maxPasses||changedThisPass==0)
+                    throw new InvalidOperationException("Residual curb/asphalt overlap on "+label+" at "+residualNode+
+                        "; max "+maxResidual.ToString("F6")+" m2, summed "+residual.ToString("F6")+" m2, passes "+(pass+1));
+                indices=output;
             }
-            if(info.changedTriangles==0)return null;
-            if(output.Count<3||vertices.Count>250000)throw new InvalidOperationException("Invalid repaired curb mesh size.");
             info.nodes=touched.OrderBy(x=>x,StringComparer.Ordinal).ToList();
-            // Recheck retained surface triangles in world coordinates before creating the mesh.
-            for(int i=0;i<output.Count;i+=3)
-            {
-                var p=new List<CurbVertex>();
-                for(int j=0;j<3;j++)p.Add(new CurbVertex{p=t.TransformPoint(vertices[output[i+j]])});
-                foreach(var cut in cuts)
-                    if(CurbSubtract(p,cut,out _,out var remaining)&&CurbArea(remaining)>.002f)
-                        throw new InvalidOperationException("Residual curb/asphalt overlap on "+label+" at "+cut.node);
-            }
             var newMesh=new Mesh{name=mesh.name+" - V9.1a local curb repair"};
             try
             {
