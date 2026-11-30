@@ -482,13 +482,13 @@ namespace DeliveryDriver.EditorTools
                     }
                     string ManualFailureState(float throttle,float steerInput,bool braking)
                     {
-                        Vector3 up=rb.rotation*Vector3.up,forward=rb.rotation*Vector3.forward,right=rb.rotation*Vector3.right;
+                        Vector3 up=rb.rotation*Vector3.up,bodyForward=rb.rotation*Vector3.forward,right=rb.rotation*Vector3.right;
                         var detail=new System.Text.StringBuilder();
                         detail.Append("; V9.1h failure pose ").Append(rb.position.ToString("F4"))
                             .Append("; heading ").Append(rb.rotation.eulerAngles.y.ToString("F2"))
                             .Append("; instantaneous speed ").Append((rb.linearVelocity.magnitude*3.6f).ToString("F3"))
                             .Append(" km/h; roll/pitch ").Append((Mathf.Atan2(right.y,up.y)*Mathf.Rad2Deg).ToString("F3"))
-                            .Append("/").Append((Mathf.Asin(Mathf.Clamp(forward.y,-1f,1f))*Mathf.Rad2Deg).ToString("F3"))
+                            .Append("/").Append((Mathf.Asin(Mathf.Clamp(bodyForward.y,-1f,1f))*Mathf.Rad2Deg).ToString("F3"))
                             .Append(" deg; gas/steer/brake ").Append(throttle.ToString("F2")).Append("/").Append(steerInput.ToString("F2")).Append("/").Append(braking)
                             .Append("; distance ").Append(stats.distance.ToString("F3")).Append(" m");
                         for(int i=0;i<wheels.Length;i++)
