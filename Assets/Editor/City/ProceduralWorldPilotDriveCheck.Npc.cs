@@ -12,6 +12,237 @@ namespace DeliveryDriver.EditorTools
 {
     internal static partial class ProceduralWorldPilotDriveCheck
     {
+        private const string NpcPoolLifecycleMenu="Tools/Delivery Driver/City/Run NPC Play Mode Pool Lifecycle Pilot";
+        private static NpcPoolLifecycleProbe activePoolProbe;
+
+        [MenuItem(NpcPoolLifecycleMenu,true)]
+        private static bool CanRunNpcPoolLifecycle()=>Application.isPlaying&&!EditorApplication.isPaused&&activePoolProbe==null;
+
+        [MenuItem(NpcPoolLifecycleMenu,false,38)]
+        private static void RunNpcPoolLifecycle()
+        {
+            if(!CanRunNpcPoolLifecycle())return;
+            var name=SceneManager.GetActiveScene().name;
+            if(name=="Game"||name=="MainMenu"||name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
+            {
+                Debug.LogError("[ProceduralWorld] V9.2e3b POOL LIFECYCLE STOPPED: use a separate empty temporary scene in Play Mode.");
+                return;
+            }
+            activePoolProbe=new NpcPoolLifecycleProbe();
+            activePoolProbe.Begin();
+        }
+
+        // Runtime lifecycle fixture, not a road-driving or physics pilot.
+        // Call the actual private pool checkout/return, without running the
+        // spawner's unrelated player-distance and global-network discovery.
+        private sealed class NpcPoolLifecycleProbe
+        {
+            private const System.Reflection.BindingFlags PrivateInstance=
+                System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+            private Scene scene;
+            private NpcSpawner spawner;
+            private GameObject npc;
+            private NpcCarAgent agent;
+            private NpcRecovery recovery;
+            private Rigidbody rb;
+            private WheelCollider[] wheels;
+            private int instance,phase;
+            private float started,timeout,phaseDuration,reusedAt;
+            private double wallStart;
+            private AsyncOperation unloading;
+            private string outcome;
+
+            private static System.Reflection.FieldInfo Field(object target,string name)
+            {
+                return target.GetType().GetField(name,PrivateInstance)??
+                    throw new InvalidOperationException("Missing lifecycle field: "+name);
+            }
+            private static object Read(object target,string name)=>Field(target,name).GetValue(target);
+            private static void Write(object target,string name,object value)=>Field(target,name).SetValue(target,value);
+            private object PoolCall(string name,params object[] args)
+            {
+                var method=typeof(NpcSpawner).GetMethod(name,PrivateInstance)??
+                    throw new InvalidOperationException("Missing pool method: "+name);
+                return method.Invoke(spawner,args);
+            }
+            private static void Require(bool condition,string message)
+            {
+                if(!condition)throw new InvalidOperationException(message);
+            }
+            private void CheckNeutral()
+            {
+                Require(wheels.All(w=>Mathf.Abs(w.motorTorque)<.001f&&Mathf.Abs(w.brakeTorque)<.001f&&
+                    Mathf.Abs(w.steerAngle)<.001f),"Stale native wheel command.");
+                Require((float)Read(agent,"currentMotorTorque")==0f&&(float)Read(agent,"currentBrakeTorque")==0f&&
+                    (float)Read(agent,"currentSteerAngle")==0f,"Stale agent torque/steer memory.");
+            }
+            private void CheckRecoveryIdle()
+            {
+                Require(Read(recovery,"currentState").ToString()=="Idle"&&(float)Read(recovery,"stuckTimer")==0f&&
+                    (int)Read(recovery,"maneuverAttempts")==0&&(float)Read(recovery,"cumulativeYaw")==0f&&
+                    (float)Read(recovery,"donutTimer")==0f,"Stale recovery state/history.");
+            }
+
+            public void Begin()
+            {
+                EditorApplication.update+=Tick;
+                EditorApplication.playModeStateChanged+=PlayStateChanged;
+                wallStart=EditorApplication.timeSinceStartup;
+                try
+                {
+                    Require(Time.timeScale>0f,"Unpaused positive timeScale required.");
+                    var prefab=AssetDatabase.LoadAssetAtPath<GameObject>(NpcPilotPrefab);
+                    Require(prefab!=null&&prefab.activeSelf&&prefab.GetComponent<NpcCarAgent>()!=null&&
+                        prefab.GetComponent<NpcRecovery>()!=null&&prefab.GetComponentsInChildren<WheelCollider>(true).Length==4&&
+                        prefab.GetComponentsInChildren<MonoBehaviour>(true).All(m=>m!=null&&(m is NpcCarAgent||m is NpcRecovery)),
+                        "Expected existing active four-wheel NPC prefab.");
+                    scene=SceneManager.CreateScene("PW NPC Pool Lifecycle "+Guid.NewGuid().ToString("N"),
+                        new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+                    Require(scene.IsValid()&&scene.isLoaded&&scene.GetPhysicsScene().IsValid()&&
+                        !scene.GetPhysicsScene().Equals(Physics.defaultPhysicsScene),"No isolated runtime physics scene.");
+                    var root=new GameObject("PW NPC pool fixture");
+                    SceneManager.MoveGameObjectToScene(root,scene);
+                    spawner=root.AddComponent<NpcSpawner>();
+                    spawner.enabled=false; // no Start, global traffic or auto spawn
+                    spawner.SetNpcPrefabs(new[]{prefab});
+                    Write(spawner,"npcContainer",root.transform);
+                    Require((bool)Read(spawner,"enablePooling"),"Pool must be enabled.");
+                    npc=(GameObject)PoolCall("GetOrCreateNpc");
+                    Require(npc!=null&&!npc.activeSelf&&npc.scene==scene&&spawner.PooledNpcCount==0,
+                        "Checkout did not produce an inactive isolated NPC.");
+                    instance=npc.GetInstanceID();
+                    agent=npc.GetComponent<NpcCarAgent>();recovery=npc.GetComponent<NpcRecovery>();
+                    rb=npc.GetComponent<Rigidbody>();wheels=npc.GetComponentsInChildren<WheelCollider>(true);
+                    Require(rb!=null&&!rb.isKinematic&&recovery.enabled&&wheels.Length==4,
+                        "Expected dynamic Rigidbody and enabled recovery.");
+                    // Stationary fixture: don't run driving, network or physics simulation.
+                    // Recovery.Update and its coroutine run normally in Play Mode.
+                    agent.enabled=false;
+                    npc.transform.SetPositionAndRotation(Vector3.zero,Quaternion.identity);
+                    rb.position=Vector3.zero;rb.rotation=Quaternion.identity;
+                    npc.SetActive(true);
+                    recovery.Initialize();
+                    timeout=(float)Read(recovery,"stuckTimeSeconds");
+                    phaseDuration=(float)Read(recovery,"phaseDuration");
+                    Require(timeout>0f&&timeout<30f&&phaseDuration>0f&&phaseDuration<10f,
+                        "Unsupported recovery fixture timeout.");
+                    started=Time.time;
+                    Debug.Log("[ProceduralWorld] V9.2e3b POOL LIFECYCLE READY: instance "+instance+
+                        ", actual stuck threshold "+timeout.ToString("F3")+" s; waiting for real Update/coroutine.");
+                }
+                catch(Exception ex){Fail(ex);}
+            }
+
+            private void Tick()
+            {
+                if(!Application.isPlaying)return;
+                try
+                {
+                    if(phase==3)
+                    {
+                        if(unloading!=null&&!unloading.isDone)return;
+                        Require(!scene.IsValid()||!scene.isLoaded,"Owned scene did not unload.");
+                        Debug.Log(outcome+" Temporary runtime scene unloaded. Full Generate locked.");
+                        Detach();return;
+                    }
+                    Require(EditorApplication.timeSinceStartup-wallStart<120.0,"Lifecycle wall-clock timeout.");
+                    Require(npc!=null&&npc.scene==scene,"NPC fixture lost isolation.");
+                    if(phase==0)
+                    {
+                        if(Read(recovery,"currentState").ToString()!="Maneuvering")
+                        {
+                            Require(Time.time-started<timeout+4f,"Real recovery coroutine did not start.");
+                            return;
+                        }
+                        Require(agent.IsControlledExternally&&(int)Read(recovery,"maneuverAttempts")>0,
+                            "Recovery did not own control.");
+                        if(!wheels.Any(w=>Mathf.Abs(w.motorTorque)>.01f))
+                        {
+                            Require(Time.time-started<timeout+4f,"Recovery issued no wheel torque.");
+                            return;
+                        }
+                        Debug.Log("[ProceduralWorld] V9.2e3b REAL RECOVERY COROUTINE OBSERVED: instance "+instance+
+                            ", elapsed "+(Time.time-started).ToString("F3")+" s, wheel motor command active.");
+                        // Seed old-use controller memory and velocity explicitly,
+                        // then exercise the genuine production pool return.
+                        Write(agent,"currentMotorTorque",123f);
+                        Write(agent,"currentBrakeTorque",456f);
+                        Write(agent,"currentSteerAngle",12f);
+                        rb.linearVelocity=new Vector3(1f,0f,0f);
+                        rb.angularVelocity=new Vector3(0f,1f,0f);
+                        PoolCall("ReturnNpcToPool",npc);
+                        Require(!npc.activeSelf&&spawner.PooledNpcCount==1&&!agent.IsControlledExternally&&
+                            rb.linearVelocity.sqrMagnitude<.000001f&&rb.angularVelocity.sqrMagnitude<.000001f,
+                            "Actual pool return retained activation, control or velocity.");
+                        CheckNeutral();CheckRecoveryIdle();
+                        Debug.Log("[ProceduralWorld] V9.2e3b POOL RETURN RESET PASS: actual OnDisable, neutral wheel/agent state, zero velocity.");
+                        phase=1;
+                        return;
+                    }
+                    if(phase==1)
+                    {
+                        var reused=(GameObject)PoolCall("GetOrCreateNpc");
+                        Require(reused==npc&&reused.GetInstanceID()==instance&&!reused.activeSelf&&spawner.PooledNpcCount==0,
+                            "Pool did not return the same inactive instance.");
+                        npc.transform.SetPositionAndRotation(Vector3.zero,Quaternion.identity);
+                        rb.position=Vector3.zero;rb.rotation=Quaternion.identity;
+                        npc.SetActive(true);
+                        recovery.Initialize();
+                        CheckNeutral();CheckRecoveryIdle();
+                        Require(!agent.IsControlledExternally,"Reactivation retained recovery ownership.");
+                        // External owner as controlled stimulus prevents a new
+                        // stuck recovery; stale coroutine would change torque or ownership.
+                        agent.IsControlledExternally=true;
+                        reusedAt=Time.time;phase=2;
+                        Debug.Log("[ProceduralWorld] V9.2e3b SAME INSTANCE REACTIVATED: "+instance);
+                        return;
+                    }
+                    CheckNeutral();CheckRecoveryIdle();
+                    Require(npc.activeSelf&&agent.IsControlledExternally&&spawner.PooledNpcCount==0,
+                        "Stale coroutine or recovery stole new control.");
+                    if(Time.time-reusedAt<4f*phaseDuration+2f)return;
+                    float watch=Time.time-reusedAt;
+                    agent.IsControlledExternally=false;
+                    PoolCall("ReturnNpcToPool",npc);
+                    CheckNeutral();CheckRecoveryIdle();
+                    Require(!npc.activeSelf&&spawner.PooledNpcCount==1&&!agent.IsControlledExternally,
+                        "Second pool return failed.");
+                    Finish("[ProceduralWorld] V9.2e3b NPC PLAY MODE POOL LIFECYCLE PILOT PASS: instance "+
+                        instance+", real recovery coroutine interrupted by actual pool return; same instance reused, "+
+                        watch.ToString("F3")+" s no stale ownership or wheel command; second return clean; "+
+                        "stationary fixture with agent driving disabled, no road or traffic physics certification.");
+                }
+                catch(Exception ex){Fail(ex);}
+            }
+
+            private void Finish(string message)
+            {
+                outcome=message;phase=3;
+                if(scene.IsValid()&&scene.isLoaded)
+                    unloading=SceneManager.UnloadSceneAsync(scene);
+            }
+            private void Fail(Exception ex)
+            {
+                Debug.LogError("[ProceduralWorld] V9.2e3b POOL LIFECYCLE STOPPED: "+ex.Message);
+                Debug.LogException(ex);
+                if(phase==3){Detach();return;}
+                try{Finish("[ProceduralWorld] V9.2e3b POOL LIFECYCLE cleanup");}
+                catch(Exception cleanup){Debug.LogException(cleanup);Detach();}
+            }
+            private void PlayStateChanged(PlayModeStateChange state)
+            {
+                if(state!=PlayModeStateChange.ExitingPlayMode)return;
+                Debug.Log("[ProceduralWorld] V9.2e3b POOL LIFECYCLE CANCELLED by Play Mode exit.");
+                Detach();
+            }
+            private void Detach()
+            {
+                EditorApplication.update-=Tick;
+                EditorApplication.playModeStateChanged-=PlayStateChanged;
+                activePoolProbe=null;
+            }
+        }
+
         private const string NpcPilotMenu="Tools/Delivery Driver/City/Run Wide District Single NPC Pilot";
         private const string NpcPilotPrefab="Assets/Prefabs/NPCs/Minivan_NPC.prefab";
 
