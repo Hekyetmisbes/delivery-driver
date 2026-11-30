@@ -70,6 +70,8 @@ namespace TrafficSystem
 
         private bool isWaitingAtIntersection = false;
         private bool isWaitingInTraffic = false;
+        private bool isWaitingForTurnaround;
+        public bool IsWaitingForTurnaround => isWaitingForTurnaround;
         private RoadIntersection currentIntersectionReserved = null;
         private RoadIntersection queuedIntersection;
         private SplineRoad reservationExitRoad;
@@ -218,11 +220,12 @@ namespace TrafficSystem
             var physics = gameObject.scene.GetPhysicsScene();
             if (Application.isPlaying || editorPilotRoute || !physics.IsValid() ||
                 physics.Equals(Physics.defaultPhysicsScene) || start == null || next == null ||
-                start == next || start.gameObject.scene != gameObject.scene ||
+                start.gameObject.scene != gameObject.scene ||
                 next.gameObject.scene != gameObject.scene || !start.IsUsable || !next.IsUsable)
                 throw new System.InvalidOperationException("An owned local editor physics scene and two distinct local roads are required.");
             var exit = forward ? start.endIntersection : start.startIntersection;
-            if (exit == null || (next.startIntersection != exit && next.endIntersection != exit))
+            if (exit == null || (next.startIntersection != exit && next.endIntersection != exit) ||
+                (start == next && HasDistinctExitRoad(start, exit)))
                 throw new System.InvalidOperationException("Pilot route is not directionally connected.");
             editorPilotRoute = true;
             editorPilotPhysics = physics;
@@ -230,7 +233,8 @@ namespace TrafficSystem
             if (!HasRequiredWheelColliders() || allWheelColliders.Length != 4 || IsControlledExternally)
                 throw new System.InvalidOperationException("Expected four native NPC wheels and normal agent control.");
             InitializeOnRoad(start, t, forward, false);
-            plannedRoute.Add(next);
+            if (!TryAppendDirectedPath(plannedRoute, start, forward, new List<SplineRoad> { start, next }))
+                throw new System.InvalidOperationException("Pilot route append failed.");
         }
 
         public void StepEditorPilot()
@@ -266,6 +270,7 @@ namespace TrafficSystem
             }
 
             ClearIntersectionState();
+            isWaitingForTurnaround = false;
             currentRoad = road;
             currentT = Mathf.Clamp01(t);
             isDrivingForwardOnRoad = isForwardDirection;
@@ -293,179 +298,146 @@ namespace TrafficSystem
             }
         }
 
+        private static RoadIntersection DirectedExit(SplineRoad road, bool forward)
+        {
+            return road == null ? null : forward ? road.endIntersection : road.startIntersection;
+        }
+
+        private static bool TryDirectedEntry(SplineRoad road, RoadIntersection entry, out bool forward)
+        {
+            forward = false;
+            if (road == null || !road.IsUsable || entry == null ||
+                road.startIntersection == road.endIntersection) return false;
+            if (road.startIntersection == entry) { forward = true; return true; }
+            return road.endIntersection == entry;
+        }
+
+        private static bool TryRouteTailExit(List<SplineRoad> route, SplineRoad current, bool forward,
+            out RoadIntersection exit)
+        {
+            exit = null;
+            if (route == null || route.Count == 0 || route[0] != current || current == null) return false;
+            exit = DirectedExit(current, forward);
+            for (int i = 1; i < route.Count; i++)
+            {
+                if (!TryDirectedEntry(route[i], exit, out bool direction)) return false;
+                exit = DirectedExit(route[i], direction);
+            }
+            return true;
+        }
+
+        private static bool TryAppendDirectedPath(List<SplineRoad> route, SplineRoad current, bool forward,
+            List<SplineRoad> path)
+        {
+            if (!TryRouteTailExit(route, current, forward, out RoadIntersection exit) ||
+                path == null || path.Count == 0 || path[0] != route[route.Count - 1]) return false;
+            // Validate the complete extension before mutating the existing
+            // plan. Repeated road references are meaningful directed legs.
+            for (int i = 1; i < path.Count; i++)
+            {
+                if (!TryDirectedEntry(path[i], exit, out bool direction)) return false;
+                exit = DirectedExit(path[i], direction);
+            }
+            for (int i = 1; i < path.Count && route.Count < MaxPlannedRouteSize; i++)
+                route.Add(path[i]);
+            return true;
+        }
+
+#if UNITY_EDITOR
+        // Exercise the exact production append/tail logic without a scene
+        // mutation or random destination selection.
+        public static List<SplineRoad> EditorPilotAppendDirectedPath(SplineRoad start, bool forward,
+            List<SplineRoad> path, out RoadIntersection tailExit)
+        {
+            var route = new List<SplineRoad> { start };
+            if (!TryAppendDirectedPath(route, start, forward, path) ||
+                !TryRouteTailExit(route, start, forward, out tailExit))
+                throw new System.InvalidOperationException("NPC directed route append rejected path.");
+            return route;
+        }
+#endif
+
         private void PlanRouteToRandomDestination()
         {
 #if UNITY_EDITOR
             if (editorPilotRoute) return;
 #endif
             if (Time.time < nextPlanTime) return;
-            if (RoadNetworkManager.Instance == null || RoadNetworkManager.Instance.roads.Count == 0) return;
+            if (RoadNetworkManager.Instance == null || RoadNetworkManager.Instance.roads.Count == 0 || currentRoad == null) return;
+            nextPlanTime = Time.time + PlanCooldown;
 
-            // If we have a destination and a healthy path to it, don't change anything
-            if (finalDestinationRoad != null && plannedRoute.Count > 5) return;
-
-            // If we reached our destination, clear it to pick a new one
-            if (currentRoad == finalDestinationRoad)
+            if (plannedRoute.Count == 0 || plannedRoute[0] != currentRoad ||
+                !TryRouteTailExit(plannedRoute, currentRoad, isDrivingForwardOnRoad, out _))
             {
+                plannedRoute.Clear();
+                plannedRoute.Add(currentRoad);
                 finalDestinationRoad = null;
             }
+            if (finalDestinationRoad != null && plannedRoute.Count > 5) return;
+            if (plannedRoute.Count == 1 && currentRoad == finalDestinationRoad) finalDestinationRoad = null;
 
-            SplineRoad startRoad = plannedRoute.Count > 0 ? plannedRoute[plannedRoute.Count - 1] : currentRoad;
-            if (startRoad == null) return;
-
-            RoadIntersection exitIntersection = null;
-            
-            // Calculate which intersection to exit from at the end of our current plan
-            if (startRoad == currentRoad)
-            {
-                exitIntersection = isDrivingForwardOnRoad ? startRoad.endIntersection : startRoad.startIntersection;
-            }
-            else
-            {
-                // We need to know how we entered startRoad to know where to exit
-                SplineRoad prevRoad = plannedRoute.Count > 1 ? plannedRoute[plannedRoute.Count - 2] : currentRoad;
-                RoadIntersection entryIntersection = (startRoad.startIntersection == prevRoad.startIntersection || startRoad.startIntersection == prevRoad.endIntersection)
-                    ? startRoad.startIntersection : startRoad.endIntersection;
-                
-                exitIntersection = (entryIntersection == startRoad.startIntersection) ? startRoad.endIntersection : startRoad.startIntersection;
-            }
-
-            if (exitIntersection == null) 
+            SplineRoad startRoad = plannedRoute[plannedRoute.Count - 1];
+            if (!TryRouteTailExit(plannedRoute, currentRoad, isDrivingForwardOnRoad, out RoadIntersection exitIntersection) ||
+                exitIntersection == null) return;
+            if (finalDestinationRoad == null) finalDestinationRoad = RoadNetworkManager.Instance.GetRandomRoad();
+            if (finalDestinationRoad == null || finalDestinationRoad == startRoad)
             {
                 AddRandomNeighborToRoute();
                 return;
             }
 
-            if (finalDestinationRoad == null)
-            {
-                finalDestinationRoad = RoadNetworkManager.Instance.GetRandomRoad();
-            }
-
-            if (finalDestinationRoad == null || finalDestinationRoad == startRoad) return;
-
-            nextPlanTime = Time.time + PlanCooldown;
             List<SplineRoad> path = SplinePathfinder.FindRoadPath(startRoad, exitIntersection, finalDestinationRoad);
-            
-            if (path != null && path.Count > 0)
-            {
-                // APPEND instead of Clear to maintain continuity and prevent "forgetting" the next junction
-                int startIndex = (path[0] == startRoad) ? 1 : 0;
-                for (int i = startIndex; i < path.Count; i++)
-                {
-                    // Avoid cycles or redundant planning
-                    if (!plannedRoute.Contains(path[i]))
-                    {
-                        plannedRoute.Add(path[i]);
-                    }
-                    if (plannedRoute.Count >= MaxPlannedRouteSize) break;
-                }
-            }
-            else
-            {
+            if (!TryAppendDirectedPath(plannedRoute, currentRoad, isDrivingForwardOnRoad, path))
                 AddRandomNeighborToRoute();
-            }
+        }
+
+        private static bool HasDistinctExitRoad(SplineRoad road, RoadIntersection exit)
+        {
+            if (exit == null || exit.connectedRoads == null) return false;
+            foreach (SplineRoad candidate in exit.connectedRoads)
+                if (candidate != road && TryDirectedEntry(candidate, exit, out _)) return true;
+            return false;
         }
 
         private void AddRandomNeighborToRoute()
         {
-            SplineRoad lastRoad = plannedRoute.Count > 0 ? plannedRoute[plannedRoute.Count - 1] : currentRoad;
-            if (lastRoad == null) return;
-
-            RoadIntersection targetIntersection = null;
-            if (lastRoad == currentRoad)
-            {
-                targetIntersection = isDrivingForwardOnRoad ? lastRoad.endIntersection : lastRoad.startIntersection;
-            }
-            else
-            {
-                SplineRoad prevRoad = plannedRoute.Count > 1 ? plannedRoute[plannedRoute.Count - 2] : currentRoad;
-                RoadIntersection entryIntersection = (lastRoad.startIntersection == prevRoad.startIntersection || lastRoad.startIntersection == prevRoad.endIntersection)
-                    ? lastRoad.startIntersection : lastRoad.endIntersection;
-                targetIntersection = (entryIntersection == lastRoad.startIntersection) ? lastRoad.endIntersection : lastRoad.startIntersection;
-            }
-
-            if (targetIntersection == null) return;
-
-            List<SplineRoad> potentialNext = new List<SplineRoad>(targetIntersection.connectedRoads);
-            potentialNext.Remove(lastRoad);
-
-            if (potentialNext.Count > 0)
-            {
-                plannedRoute.Add(potentialNext[Random.Range(0, potentialNext.Count)]);
-            }
+            if (plannedRoute.Count == 0 || plannedRoute.Count >= MaxPlannedRouteSize ||
+                !TryRouteTailExit(plannedRoute, currentRoad, isDrivingForwardOnRoad, out RoadIntersection exit) ||
+                exit == null) return;
+            SplineRoad last = plannedRoute[plannedRoute.Count - 1];
+            var options = new List<SplineRoad>();
+            if (exit.connectedRoads != null)
+                foreach (SplineRoad candidate in exit.connectedRoads)
+                    if (candidate != last && TryDirectedEntry(candidate, exit, out _)) options.Add(candidate);
+            if (options.Count > 0)
+                plannedRoute.Add(options[Random.Range(0, options.Count)]);
+            else if (TryDirectedEntry(last, exit, out _))
+                plannedRoute.Add(last); // pending physical turnaround, never an instantaneous direction flip
         }
 
         private SplineRoad GetNextRoadForIntersection(RoadIntersection intersection)
         {
             if (intersection == null) return null;
-
-            // 1. Check plannedRoute
             if (plannedRoute.Count > 1 && plannedRoute[0] == currentRoad)
             {
-                SplineRoad plannedNext = plannedRoute[1];
-                if (plannedNext != null && plannedNext != currentRoad && IsRoadConnectedTo(plannedNext, intersection))
-                {
-                    return plannedNext;
-                }
+                SplineRoad next = plannedRoute[1];
+                if (next == currentRoad) return null; // turnaround not yet physically implemented
+                if (TryDirectedEntry(next, intersection, out _)) return next;
             }
-            else if (plannedRoute.Count > 0 && plannedRoute[0] != currentRoad)
-            {
-                SplineRoad plannedNext = plannedRoute[0];
-                if (plannedNext != null && IsRoadConnectedTo(plannedNext, intersection))
-                {
-                    return plannedNext;
-                }
-            }
-
-            // 2. Fallback to connected roads of intersection
 #if UNITY_EDITOR
             if (editorPilotRoute) return null;
 #endif
-            if (intersection.connectedRoads != null && intersection.connectedRoads.Count > 0)
-            {
-                List<SplineRoad> options = new List<SplineRoad>(intersection.connectedRoads.Count);
-                for (int i = 0; i < intersection.connectedRoads.Count; i++)
-                {
-                    SplineRoad r = intersection.connectedRoads[i];
-                    if (r != null && r != currentRoad && r.IsUsable)
-                    {
-                        options.Add(r);
-                    }
-                }
-
-                if (options.Count > 0)
-                {
-                    SplineRoad picked = options[Random.Range(0, options.Count)];
-                    if (plannedRoute.Count > 0 && plannedRoute[0] == currentRoad)
-                    {
-                        plannedRoute.Insert(1, picked);
-                    }
-                    else
-                    {
-                        plannedRoute.Add(picked);
-                    }
-                    return picked;
-                }
-            }
-
-            return null;
-        }
-
-        private bool IsRoadConnectedTo(SplineRoad road, RoadIntersection intersection)
-        {
-            if (road == null || intersection == null) return false;
-            if (road.startIntersection == intersection || road.endIntersection == intersection) return true;
-
-            Vector3 jPos = intersection.transform.position;
-            return Vector3.Distance(road.GetPoint(0f), jPos) < 10f || Vector3.Distance(road.GetPoint(1f), jPos) < 10f;
+            // Never insert a fallback in front of a disconnected suffix.
+            plannedRoute.Clear();
+            plannedRoute.Add(currentRoad);
+            finalDestinationRoad = null;
+            AddRandomNeighborToRoute();
+            return plannedRoute.Count > 1 && plannedRoute[1] != currentRoad ? plannedRoute[1] : null;
         }
 
         private bool DetermineEnterForward(SplineRoad nextRoad, RoadIntersection junction)
         {
-            Vector3 junctionPos = junction != null ? junction.transform.position : transform.position;
-            float distToStart = Vector3.Distance(nextRoad.GetPoint(0f), junctionPos);
-            float distToEnd = Vector3.Distance(nextRoad.GetPoint(1f), junctionPos);
-            return distToStart <= distToEnd;
+            return nextRoad.startIntersection == junction;
         }
 
         public float GetGroundClearanceOffset()
@@ -554,8 +526,14 @@ namespace TrafficSystem
             SplineRoad junctionOutgoingRoad = reservationExitRoad;
 
             bool isApproachingEnd = (lookAheadDist > totalLength || lookAheadDist < 0f || distanceRemaining < lookAheadDistance);
-            if (isApproachingEnd)
-                approachingIntersection = isDrivingForwardOnRoad ? currentRoad.endIntersection : currentRoad.startIntersection;
+            RoadIntersection directedEnd = DirectedExit(currentRoad, isDrivingForwardOnRoad);
+            bool pendingTurnaround = directedEnd == null || !HasDistinctExitRoad(currentRoad, directedEnd) ||
+                (plannedRoute.Count > 1 && plannedRoute[0] == currentRoad && plannedRoute[1] == currentRoad);
+            float actualSpeed = rb.linearVelocity.magnitude;
+            float terminalBrakeHorizon = .5f + actualSpeed * .25f + actualSpeed * actualSpeed / 4f;
+            if (pendingTurnaround && distanceRemaining <= JunctionStopBuffer + terminalBrakeHorizon + lookAheadDistance)
+                isApproachingEnd = true;
+            if (isApproachingEnd) approachingIntersection = directedEnd;
 
             if (queuedIntersection != null && queuedIntersection != approachingIntersection)
             {
@@ -570,8 +548,15 @@ namespace TrafficSystem
                 reservationApproachRoad = null;
             }
 
+            // A repeated immediate leg is a real turnaround intent, not a
+            // direction toggle. Hold the incoming lane until a physical
+            // turnaround controller is implemented and validated.
+            bool terminalHold = isApproachingEnd && pendingTurnaround;
+            if (terminalHold && reservationExitRoad == null)
+                ClearIntersectionState();
+            isWaitingForTurnaround = terminalHold;
             bool yieldForIntersection = false;
-            if (approachingIntersection != null)
+            if (approachingIntersection != null && !terminalHold)
             {
                 // Never hold two adjacent junction reservations at once.
                 bool canEnter = reservationExitRoad == null && approachingIntersection.RequestEntry(this);
@@ -594,7 +579,7 @@ namespace TrafficSystem
             }
             isWaitingAtIntersection = yieldForIntersection;
 
-            if (yieldForIntersection)
+            if (yieldForIntersection || terminalHold)
             {
                 // Stay on the incoming lane until permission is granted.
                 // Do not use the outgoing curve or change currentRoad.
@@ -665,26 +650,19 @@ namespace TrafficSystem
                     }
                     else
                     {
-                        // No connecting road (dead end): reverse direction when reaching the end
-                        if (distanceRemaining < 2.5f)
-                        {
-                            isDrivingForwardOnRoad = !isDrivingForwardOnRoad;
-                            plannedRoute.Clear();
-                            PlanRouteToRandomDestination();
-                        }
+                        // Invalid or missing continuation: stop without changing direction.
+                        terminalHold = true;
+                        isWaitingForTurnaround = true;
+                        if (reservationExitRoad == null) ClearIntersectionState();
                         float safeDist = isDrivingForwardOnRoad ? Mathf.Min(totalLength, distanceOnRoad + lookAheadDistance) : Mathf.Max(0f, distanceOnRoad - lookAheadDistance);
                         targetPosition = currentRoad.GetLanePosition(currentRoad.DistanceToT(safeDist), isDrivingForwardOnRoad);
                     }
                 }
                 else
                 {
-                    // No intersection reference: if reached dead end, reverse
-                    if (distanceRemaining < 2.5f)
-                    {
-                        isDrivingForwardOnRoad = !isDrivingForwardOnRoad;
-                        plannedRoute.Clear();
-                        PlanRouteToRandomDestination();
-                    }
+                    terminalHold = true;
+                    isWaitingForTurnaround = true;
+                    if (reservationExitRoad == null) ClearIntersectionState();
                     float safeDist = isDrivingForwardOnRoad ? Mathf.Min(totalLength, distanceOnRoad + lookAheadDistance) : Mathf.Max(0f, distanceOnRoad - lookAheadDistance);
                     targetPosition = currentRoad.GetLanePosition(currentRoad.DistanceToT(safeDist), isDrivingForwardOnRoad);
                 }
@@ -698,12 +676,12 @@ namespace TrafficSystem
 
             // 5. Dynamic Speed Adjustment
             float commandedSpeed = targetSpeed;
-            if (distanceRemaining < 15f || yieldForIntersection)
+            if (distanceRemaining < 15f || yieldForIntersection || terminalHold)
             {
                 commandedSpeed = curveSpeed;
             }
 
-            if (yieldForIntersection)
+            if (yieldForIntersection || terminalHold)
             {
                 // Decelerate smoothly to the stop line before intersection
                 float stopBuffer = Mathf.Max(0f, distanceRemaining - JunctionStopBuffer);
@@ -718,7 +696,8 @@ namespace TrafficSystem
             }
 
             // 6. Multi-Sensor Obstacle Avoidance & Adaptive Cruise Control (ACC)
-            bool emergencyStop = yieldForIntersection && distanceRemaining <= JunctionStopBuffer + 0.8f;
+            bool emergencyStop = (yieldForIntersection && distanceRemaining <= JunctionStopBuffer + .8f) ||
+                (terminalHold && distanceRemaining <= JunctionStopBuffer + Mathf.Max(.8f, terminalBrakeHorizon));
             isWaitingInTraffic = false;
 
             if (CheckObstaclesAhead(targetPosition, junctionOutgoingRoad, out float closestDist, out Rigidbody leadVehicleRb))
@@ -853,7 +832,7 @@ namespace TrafficSystem
             currentMotorTorque = Mathf.MoveTowards(currentMotorTorque, targetMotor, (acceleration / torqueRampTime) * Time.fixedDeltaTime);
             currentBrakeTorque = Mathf.MoveTowards(currentBrakeTorque, targetBrake, (braking / 0.2f) * Time.fixedDeltaTime);
 
-            if (yieldForIntersection && emergencyStop)
+            if ((yieldForIntersection || terminalHold) && emergencyStop)
                 currentMotorTorque = 0f;
 
             ApplyTorqueToWheels(currentMotorTorque, currentBrakeTorque);
@@ -1358,6 +1337,7 @@ namespace TrafficSystem
         private void OnDisable()
         {
             ClearIntersectionState();
+            isWaitingForTurnaround = false;
             isWaitingInTraffic = false;
         }
 

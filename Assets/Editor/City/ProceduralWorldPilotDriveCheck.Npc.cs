@@ -51,7 +51,19 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcJunctionMenu,true)]
         private static bool CanRunWideNpcJunction()=>CanRunWideSingleNpc();
 
-        private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false)
+        private const string NpcTerminalMenu="Tools/Delivery Driver/City/Run Wide District NPC Route and Terminal Pilot";
+        [MenuItem(NpcTerminalMenu,false,32)]
+        private static void RunWideNpcTerminal()
+        {
+            try{CheckWideSingleNpc(terminal:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e1 NPC ROUTE AND TERMINAL CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e1 NPC ROUTE AND TERMINAL STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTerminalMenu,true)]
+        private static bool CanRunWideNpcTerminal()=>CanRunWideSingleNpc();
+
+        private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -107,6 +119,55 @@ namespace DeliveryDriver.EditorTools
                 first=a;second=b;junction=j;forward=f;departForward=d;startT=a.DistanceToT(start);chosenAngle=angle;break;
             }
             if(first==null)throw new InvalidOperationException("No bounded supported adjacent turn found on the six proven roads.");
+            if(terminal)
+            {
+                int queries=0,repeated=0,immediate=0,truncated=0;
+                foreach(var start in allRoads.OrderBy(r=>r.name,StringComparer.Ordinal))
+                foreach(bool direction in new[]{true,false})
+                foreach(var goal in allRoads)
+                {
+                    if(start==goal)continue;
+                    var exit=direction?start.endIntersection:start.startIntersection;
+                    var path=SplinePathfinder.FindRoadPath(start,exit,goal);
+                    if(path==null||path.Count<2||path[0]!=start||path[path.Count-1]!=goal)
+                        throw new InvalidOperationException("Missing directed path: "+start.name+" -> "+goal.name);
+                    var plan=NpcCarAgent.EditorPilotAppendDirectedPath(start,direction,path,out var tail);
+                    if(plan.Count!=Mathf.Min(20,path.Count)||!plan.SequenceEqual(path.Take(plan.Count)))
+                        throw new InvalidOperationException("Directed append lost or reordered a route leg.");
+                    var node=exit;
+                    for(int k=1;k<plan.Count;k++)
+                    {
+                        var leg=plan[k];
+                        if(leg.startIntersection==node&&leg.endIntersection!=node)node=leg.endIntersection;
+                        else if(leg.endIntersection==node&&leg.startIntersection!=node)node=leg.startIntersection;
+                        else throw new InvalidOperationException("Non-contiguous directed leg: "+leg.name);
+                    }
+                    if(node!=tail)throw new InvalidOperationException("Directed route tail exit mismatch.");
+                    if(path.Distinct().Count()!=path.Count)repeated++;
+                    if(path.Zip(path.Skip(1),(x,y)=>x==y).Any(x=>x))immediate++;
+                    if(plan.Count<path.Count)truncated++;
+                    queries++;
+                }
+                if(queries!=allRoads.Length*2*(allRoads.Length-1)||repeated==0||immediate==0)
+                    throw new InvalidOperationException("Expected full route and repeated-leg coverage.");
+                Debug.Log("[ProceduralWorld] V9.2e1 DIRECTED ROUTE APPEND PASS: "+queries+" queries; "+repeated+
+                    " repeated routes, "+immediate+" immediate turnaround routes, "+truncated+" capacity-limited prefixes; exact order and tail exit retained.");
+                first=null;
+                foreach(var road in allRoads.OrderBy(r=>r.name.Contains("piece_-")?1:0).ThenBy(r=>r.name,StringComparer.Ordinal))
+                {
+                    float len=road.GetTotalLength();if(len<22f)continue;
+                    foreach(bool direction in new[]{true,false})
+                    {
+                        var end=direction?road.endIntersection:road.startIntersection;
+                        if(end==null||end.connectedRoads==null||end.connectedRoads.Count!=1||end.connectedRoads[0]!=road)continue;
+                        float station=direction?len-15f:15f;
+                        if(!LaneSupported(road,direction,station,direction?len-3f:3f))continue;
+                        first=second=road;junction=end;forward=direction;departForward=!direction;startT=road.DistanceToT(station);chosenAngle=180f;break;
+                    }
+                    if(first!=null)break;
+                }
+                if(first==null)throw new InvalidOperationException("No supported graph terminal for bounded physical stop; no turn geometry assumed.");
+            }
             SplineRoad side=null;bool sideForward=false;float sideAngle=0f,sideStartT=0f;
             if(crossTraffic)
             {
@@ -217,7 +278,7 @@ namespace DeliveryDriver.EditorTools
                         throw new InvalidOperationException("Copied road length differs.");
                     return road;
                 }
-                var a=CopyRoad(first);var b=CopyRoad(second);
+                var a=CopyRoad(first);var b=terminal?a:CopyRoad(second);
                 if(pair)
                     result=CheckNpcFollowingPair(source,staging,local,physics,prefab,a,b,nodeCopies[junction],
                         forward,departForward,startT,chosenAngle,dt,asphalt,asphaltSet,
@@ -249,7 +310,9 @@ namespace DeliveryDriver.EditorTools
                 Physics.SyncTransforms();
                 if(staging.rootCount!=0||source.isDirty||npc.scene!=local||!physics.Equals(npc.scene.GetPhysicsScene()))
                     throw new InvalidOperationException("NPC isolation check failed.");
-                Debug.Log("[ProceduralWorld] V9.2b NPC PILOT READY: "+NpcPilotPrefab+"; "+first.name+" -> "+junction.name+" -> "+second.name+
+                if(terminal)Debug.Log("[ProceduralWorld] V9.2e1 NPC TERMINAL READY: "+first.name+" -> "+junction.name+
+                    "; 15m approach, same-road return intent retained; physical turnaround not enabled.");
+                else Debug.Log("[ProceduralWorld] V9.2b NPC PILOT READY: "+NpcPilotPrefab+"; "+first.name+" -> "+junction.name+" -> "+second.name+
                     "; reference turn "+chosenAngle.ToString("F1")+" deg; body "+body.size.ToString("F3")+
                     "; mass "+rb.mass.ToString("F1")+" kg; spring targets "+string.Join("/",wheels.Select(w=>w.suspensionSpring.targetPosition.ToString("F3")))+
                     "; current NPC cruise/curve "+ReadFloat(settings,"targetSpeed").ToString("F1")+"/"+ReadFloat(settings,"curveSpeed").ToString("F1")+
@@ -306,15 +369,28 @@ namespace DeliveryDriver.EditorTools
                 if(stable*dt<1f)throw new InvalidOperationException("NPC did not settle within six seconds.");
                 distance=0f;previous=rb.position;
                 bool reached=false;
+                if(terminal)stable=0;
                 for(int i=0;i<Mathf.CeilToInt(55f/dt);i++)
                 {
                     var before=agent.CurrentRoad;var pose=rb.position;
                     agent.StepEditorPilot();
                     if(Vector3.Distance(pose,rb.position)>.001f)throw new InvalidOperationException("NPC control tick changed position without physics.");
                     if(agent.CurrentRoad!=before)transitions++;
+                    if(terminal&&(agent.CurrentRoad!=a||agent.IsDrivingForwardOnRoad!=forward||nodeCopies[junction].HasEditorPilotEntry(agent)))
+                        throw new InvalidOperationException("Terminal hold changed road/direction or took terminal reservation.");
                     if(agent.CurrentRoad!=a&&agent.CurrentRoad!=b||transitions>1)
                         throw new InvalidOperationException("NPC left planned two-road corridor.");
                     Tick(true);
+                    if(terminal)
+                    {
+                        float station=a.TToDistance(a.GetClosestT(rb.position));
+                        float remaining=forward?a.GetTotalLength()-station:station;
+                        if(remaining<3f)throw new InvalidOperationException("Terminal approach entered unsafe last 3m.");
+                        stable=agent.IsWaitingForTurnaround&&remaining<=8f&&rb.linearVelocity.magnitude<.15f&&
+                            rb.angularVelocity.magnitude<.1f?stable+1:0;
+                        if(stable*dt>=1f){reached=true;break;}
+                        continue;
+                    }
                     if(agent.CurrentRoad==b)
                     {
                         float s=b.TToDistance(b.GetClosestT(rb.position));
@@ -324,6 +400,19 @@ namespace DeliveryDriver.EditorTools
                         if(progress>=12f){reached=true;break;}
                     }
                 }
+                if(terminal)
+                {
+                    if(!reached||transitions!=0||distance<5f)throw new InvalidOperationException("No sustained autonomous terminal stop after physical approach.");
+                    float station=a.TToDistance(a.GetClosestT(rb.position));
+                    float remaining=forward?a.GetTotalLength()-station:station;
+                    result="[ProceduralWorld] V9.2e1 NPC TERMINAL HOLD PILOT PASS: "+source.path+"; "+first.name+" -> "+junction.name+
+                        "; "+stepsTaken+" steps, "+distance.ToString("F2")+" m, peak "+peak.ToString("F2")+" km/h, remaining "+remaining.ToString("F3")+
+                        " m, stable native stop "+stable+" samples, 0 road transitions, no direction flip or terminal reservation, asphalt wheels "+minGrounded+
+                        "/4 ("+groundSamples+" samples), minimum clearance "+minClearance.ToString("F6")+" m, tilt "+tilt.ToString("F2")+
+                        " deg; physical turnaround NOT certified.";
+                }
+                else
+                {
                 if(!reached||transitions!=1||distance<40f)
                     throw new InvalidOperationException("NPC did not physically traverse the planned junction and reach 12m of the next lane.");
                 agent.SetDriveInputs(0f,brake,0f);stable=0;
@@ -339,6 +428,7 @@ namespace DeliveryDriver.EditorTools
                     " km/h, transitions "+transitions+", asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum body clearance "+
                     minClearance.ToString("F6")+" m, maximum tilt "+tilt.ToString("F2")+" deg; native stop completed. "+
                     "Predetermined two-road route only; no spawning pool, recovery, traffic contention, following, player or dead-end certification.";
+                }
                 }
             }
             catch(OperationCanceledException){throw;}
