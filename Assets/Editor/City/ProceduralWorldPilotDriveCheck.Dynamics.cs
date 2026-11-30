@@ -405,6 +405,11 @@ namespace DeliveryDriver.EditorTools
 
         private const string DynamicsDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan Dynamics";
         private const string ComDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan COM Candidate";
+        private const string KeyboardDiagnosticMenu="Tools/Delivery Driver/City/Verify Wide Minivan Keyboard Handling";
+        [MenuItem(KeyboardDiagnosticMenu,false,26)]
+        private static void VerifyWideKeyboardHandling()=>RunFlatDynamicsDiagnostic(false,true);
+        [MenuItem(KeyboardDiagnosticMenu,true)]
+        private static bool CanVerifyWideKeyboardHandling()=>CanDiagnoseWideDynamics();
         [MenuItem(DynamicsDiagnosticMenu,false,21)]
         private static void DiagnoseWideDynamics()=>RunFlatDynamicsDiagnostic(false);
         [MenuItem(ComDiagnosticMenu,false,22)]
@@ -412,9 +417,9 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(ComDiagnosticMenu,true)]
         private static bool CanDiagnoseWideComCandidate()=>CanDiagnoseWideDynamics();
 
-        private static void RunFlatDynamicsDiagnostic(bool candidateCom)
+        private static void RunFlatDynamicsDiagnostic(bool candidateCom,bool keyboardProfile=false)
         {
-            string version=candidateCom?"V9.1k":"V9.1l";
+            string version=keyboardProfile?"V9.1q":candidateCom?"V9.1k":"V9.1l";
             try
             {
                 var source=SceneManager.GetActiveScene();
@@ -431,11 +436,12 @@ namespace DeliveryDriver.EditorTools
                     c.gameObject.layer==LayerMask.NameToLayer("Road")&&c.sharedMesh!=null&&!c.convex).ToList();
                 if(asphalt.Count==0)throw new InvalidOperationException("Missing audited asphalt settings.");
                 var car=ReadVehicle();
-                Debug.Log("[ProceduralWorld] "+version+" FLAT DYNAMICS DIAGNOSTIC START: four fresh native-wheel rigs, 40/65 km/h, straight/coast versus slalom, then brake. "+
+                Debug.Log("[ProceduralWorld] "+version+" FLAT DYNAMICS DIAGNOSTIC START: four fresh native-wheel rigs, "+
+                    (keyboardProfile?"20 km/h left/right turns and 40/65 km/h powered slalom, release and brake; same balanced keyboard profile as interactive wide driving. ":"40/65 km/h, straight/coast versus slalom, then brake. ")+
                     (candidateCom?"Explicit COM candidate override: local y=0.35m. ":"Current serialized prefab COM; historical V9.1j baseline recorded in DEV_LOG. ")+
                     "Synthetic flat surface only; no city driving certification.");
                 for(int caseIndex=0;caseIndex<4;caseIndex++)
-                    RunIsolatedDynamics(source,root,car,null,asphalt,false,true,true,verify,caseIndex,candidateCom);
+                    RunIsolatedDynamics(source,root,car,null,asphalt,false,true,true,verify,caseIndex,candidateCom,keyboardProfile);
                 verify();
                 Debug.Log("[ProceduralWorld] "+version+" FLAT DYNAMICS DIAGNOSTIC COMPLETE: four cases reported; inspect individual outcomes. Temporary scenes closed; source unchanged; Full Generate locked. Not a blanket PASS.");
             }
@@ -446,9 +452,12 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(DynamicsDiagnosticMenu,true)]
         private static bool CanDiagnoseWideDynamics()=>CanRun()&&!PilotManualDriveWindow.HasLiveSession;
 
-        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null,int diagnosticCase=-1,bool candidateCom=false)
+        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null,int diagnosticCase=-1,bool candidateCom=false,bool keyboardDiagnostic=false)
         {
             bool diagnostic=diagnosticCase>=0;
+            bool balancedKeyboard=wide&&manualTest&&(!diagnostic||keyboardDiagnostic);
+            if(keyboardDiagnostic&&(!diagnostic||candidateCom))
+                throw new InvalidOperationException("Keyboard verification requires current prefab COM and flat diagnostic.");
             if(candidateCom&&!diagnostic)throw new InvalidOperationException("COM candidate is diagnostic-only.");
             if(diagnostic&&(!wide||!manualTest||loopTest||diagnosticCase>3))
                 throw new InvalidOperationException("Invalid flat dynamics diagnostic case.");
@@ -741,10 +750,12 @@ namespace DeliveryDriver.EditorTools
                             steerFall<=0f||reduceStart<0f||reduceFull<=reduceStart||highFactor<=0f||highFactor>1f||frontRoll<0f||rearRoll<0f)
                             throw new InvalidOperationException("Invalid production steering/anti-roll settings.");
                     }
-                    // Preserve the measured V9.1j/k/l flat-pad diagnostic
-                    // profile. Interactive exploration now uses the prefab's
-                    // speed-sensitive steering without the extra 0.25g cap.
-                    const float diagnosticLateralGravityFraction=.25f;
+                    // Keep historical 0.25g COM experiments reproducible.
+                    // The balanced keyboard profile scales the full input
+                    // range by an intermediate nominal curvature envelope,
+                    // rather than saturating small smoothed inputs at a cap.
+                    // Nominal bicycle-model targets, not measured tire grip.
+                    const float diagnosticLateralGravityFraction=.25f,keyboardLateralGravityFraction=.55f;
                     float manualSteerCap=steerLimit,lastManualSteerInput=0f,manualSpeedFactor=1f;
                     void ApplyManualAntiRoll(WheelCollider left,WheelCollider right,float stiffness)
                     {
@@ -769,7 +780,7 @@ namespace DeliveryDriver.EditorTools
                             .Append(" km/h; roll/pitch ").Append((Mathf.Atan2(right.y,up.y)*Mathf.Rad2Deg).ToString("F3"))
                             .Append("/").Append((Mathf.Asin(Mathf.Clamp(bodyForward.y,-1f,1f))*Mathf.Rad2Deg).ToString("F3"))
                             .Append(" deg; gas/steer/brake ").Append(throttle.ToString("F2")).Append("/").Append(steerInput.ToString("F2")).Append("/").Append(braking)
-                            .Append("; steering profile ").Append(diagnostic?"historical 0.25g diagnostic":"prefab speed-sensitive")
+                            .Append("; steering profile ").Append(balancedKeyboard?"V9.1q balanced keyboard 0.55g":diagnostic?"historical 0.25g diagnostic":"small pilot")
                             .Append("; speed steering factor ").Append(manualSpeedFactor.ToString("F4"))
                             .Append("; requested steering cap ").Append(manualSteerCap.ToString("F3")).Append(" deg")
                             .Append("; actual FL/FR steer ").Append(wheels[0].steerAngle.ToString("F3")).Append("/").Append(wheels[1].steerAngle.ToString("F3"))
@@ -821,27 +832,37 @@ namespace DeliveryDriver.EditorTools
                             float target=Mathf.Clamp(steerInput,-1f,1f);
                             lastManualSteerInput=target;
                             float rate=Mathf.Abs(target)>Mathf.Abs(smoothedSteer)?steerRate:steerFall;
+                            if(balancedKeyboard)
+                            {
+                                // Neutral is responsive; a held or reversed
+                                // digital command ramps instead of snapping.
+                                rate=Mathf.Abs(target)<.001f?Mathf.Max(steerFall,9f):Mathf.Min(steerRate,3f);
+                            }
                             smoothedSteer=Mathf.MoveTowards(smoothedSteer,target,rate*Step);
                             float t=sensitive?Mathf.InverseLerp(reduceStart,reduceFull,rb.linearVelocity.magnitude*3.6f):0f;
                             float factor=Mathf.Lerp(1f,highFactor,t*t*(3f-2f*t));
                             manualSpeedFactor=factor;
                             currentSteer=steerLimit*smoothedSteer*factor;
-                            if(diagnostic)
+                            float planarSpeedSquared=XZ(rb.linearVelocity).sqrMagnitude;
+                            float lateralFraction=balancedKeyboard?keyboardLateralGravityFraction:diagnosticLateralGravityFraction;
+                            manualSteerCap=planarSpeedSquared>.01f
+                                ?Mathf.Min(steerLimit,Mathf.Atan(car.wheelbase*Mathf.Abs(Physics.gravity.y)*lateralFraction/planarSpeedSquared)*Mathf.Rad2Deg)
+                                :steerLimit;
+                            if(balancedKeyboard)
                             {
-                                float planarSpeedSquared=XZ(rb.linearVelocity).sqrMagnitude;
-                                manualSteerCap=planarSpeedSquared>.01f
-                                    ?Mathf.Min(steerLimit,Mathf.Atan(car.wheelbase*Mathf.Abs(Physics.gravity.y)*diagnosticLateralGravityFraction/planarSpeedSquared)*Mathf.Rad2Deg)
-                                    :steerLimit;
-                                currentSteer=Mathf.Clamp(currentSteer,-manualSteerCap,manualSteerCap);
+                                // Full smoothed input maps to the speed-based
+                                // range; include Ackermann inside-wheel factor.
+                                float baseLimit=Mathf.Min(steerLimit*factor,manualSteerCap/Mathf.Max(1f,ackermann));
+                                currentSteer=baseLimit*smoothedSteer;
                             }
-                            else manualSteerCap=steerLimit;
+                            else currentSteer=Mathf.Clamp(currentSteer,-manualSteerCap,manualSteerCap);
                         }
                         else
                             currentSteer=Mathf.MoveTowards(currentSteer,Mathf.Clamp(steerInput,-1f,1f)*steerLimit,
                                 steerRate*steerLimit*Step);
                         wheels[0].steerAngle=currentSteer<0f?Mathf.Max(-steerLimit,currentSteer*ackermann):currentSteer;
                         wheels[1].steerAngle=currentSteer>0f?Mathf.Min(steerLimit,currentSteer*ackermann):currentSteer;
-                        if(wide&&diagnostic)
+                        if(wide)
                         {
                             wheels[0].steerAngle=Mathf.Clamp(wheels[0].steerAngle,-manualSteerCap,manualSteerCap);
                             wheels[1].steerAngle=Mathf.Clamp(wheels[1].steerAngle,-manualSteerCap,manualSteerCap);
@@ -868,10 +889,12 @@ namespace DeliveryDriver.EditorTools
                     }
                     if(diagnostic)
                     {
-                        float targetKmh=diagnosticCase<2?40f:65f;
-                        bool slalom=diagnosticCase%2==1;
-                        string label=(slalom?"SLALOM_BRAKE":"STRAIGHT_BRAKE")+"_"+targetKmh.ToString("F0");
-                        string diagnosticVersion=candidateCom?"V9.1k":"V9.1l";
+                        bool keyboardTurn=keyboardDiagnostic&&diagnosticCase<2;
+                        float targetKmh=keyboardDiagnostic?(keyboardTurn?20f:diagnosticCase==2?40f:65f):diagnosticCase<2?40f:65f;
+                        bool slalom=keyboardDiagnostic?!keyboardTurn:diagnosticCase%2==1;
+                        string label=keyboardDiagnostic?(keyboardTurn?(diagnosticCase==0?"TURN_LEFT_20":"TURN_RIGHT_20"):
+                            "POWERED_SLALOM_BRAKE_"+targetKmh.ToString("F0")):(slalom?"SLALOM_BRAKE":"STRAIGHT_BRAKE")+"_"+targetKmh.ToString("F0");
+                        string diagnosticVersion=keyboardDiagnostic?"V9.1q":candidateCom?"V9.1k":"V9.1l";
                         string comReport="; prefab COM "+centerOfMass.vector3Value.ToString("F4")+
                             "; applied COM "+rb.centerOfMass.ToString("F4")+
                             "; settled world COM "+rb.worldCenterOfMass.ToString("F4")+
@@ -880,6 +903,7 @@ namespace DeliveryDriver.EditorTools
                         float stageMin=float.PositiveInfinity,stageStart=stats.distance,diagnosticBrakingStart=-1f;
                         var stageReports=new List<string>();
                         int diagnosticSteps=0;
+                        float keyboardYawDelta=0f,keyboardReleaseAngle=0f;
                         float lastGas=0f,lastSteer=0f;bool lastBrake=false;
                         void MeasureStep(float gas,float steer,bool braking)
                         {
@@ -906,17 +930,39 @@ namespace DeliveryDriver.EditorTools
                             for(int i=0;i<750&&rb.linearVelocity.magnitude*3.6f<targetKmh;i++)MeasureStep(1f,0f,false);
                             if(rb.linearVelocity.magnitude*3.6f<targetKmh)
                                 throw new InvalidOperationException("Target speed not reached within 15 simulated seconds.");
-                            BeginStage(slalom?"slalom coast":"straight coast");
-                            for(int i=0;i<60;i++)
+                            if(keyboardDiagnostic)
                             {
-                                float steer=slalom?(i<15||i>=45?1f:-1f):0f;
-                                MeasureStep(0f,steer,false);
+                                BeginStage(keyboardTurn?"low speed turn":"powered slalom");
+                                float initialHeading=rb.rotation.eulerAngles.y;
+                                float direction=diagnosticCase==0?-1f:1f;
+                                for(int i=0;i<60;i++)
+                                {
+                                    float steer=keyboardTurn?direction:(i<15||i>=45?1f:-1f);
+                                    MeasureStep(keyboardTurn?0f:1f,steer,false);
+                                }
+                                keyboardYawDelta=Mathf.DeltaAngle(initialHeading,rb.rotation.eulerAngles.y);
+                                if(keyboardTurn&&keyboardYawDelta*direction<15f)
+                                    throw new InvalidOperationException("Low-speed turn did not achieve 15 degrees of requested heading change.");
+                                BeginStage("steering release");
+                                for(int i=0;i<16;i++)MeasureStep(0f,0f,false);
+                                keyboardReleaseAngle=Mathf.Max(Mathf.Abs(wheels[0].steerAngle),Mathf.Abs(wheels[1].steerAngle));
+                                if(keyboardReleaseAngle>.1f)
+                                    throw new InvalidOperationException("Front steering did not return within 0.1 degrees of center after 0.32s release.");
+                            }
+                            else
+                            {
+                                BeginStage(slalom?"slalom coast":"straight coast");
+                                for(int i=0;i<60;i++)
+                                {
+                                    float steer=slalom?(i<15||i>=45?1f:-1f):0f;
+                                    MeasureStep(0f,steer,false);
+                                }
                             }
                             BeginStage("braking");diagnosticBrakingStart=stats.distance;
                             int stable=0;
                             for(int i=0;i<600;i++)
                             {
-                                MeasureStep(0f,slalom&&i<10?1f:0f,true);
+                                MeasureStep(0f,!keyboardDiagnostic&&slalom&&i<10?1f:0f,true);
                                 stable=rb.linearVelocity.magnitude<.15f&&rb.angularVelocity.magnitude<.1f?stable+1:0;
                                 if(stable>=25)break;
                             }
@@ -928,6 +974,7 @@ namespace DeliveryDriver.EditorTools
                             outcome="STOPPED";reason="; failed phase "+stage+"; "+ex.Message;
                         }
                         Debug.Log("[ProceduralWorld] "+diagnosticVersion+" FLAT DYNAMICS CASE "+outcome+": "+label+"; "+stats.Summary()+comReport+
+                            (keyboardDiagnostic?"; signed maneuver heading change "+keyboardYawDelta.ToString("F3")+" deg; post-release front angle "+keyboardReleaseAngle.ToString("F3")+" deg":"")+
                             "; settled clearance "+stats.settledClearance.ToString("F6")+" m; braking distance "+
                             (diagnosticBrakingStart<0f?"not reached":(stats.distance-diagnosticBrakingStart).ToString("F3")+" m")+
                             "; completed phase snapshots: "+string.Join(" | ",stageReports)+
@@ -939,8 +986,8 @@ namespace DeliveryDriver.EditorTools
                         "distance "+stats.distance.ToString("F1")+" m | clearance "+sampledClearance.ToString("F3")+
                         " m | last sampled asphalt wheels "+stats.lastGrounded+"/4\n"+stats.Summary()+
                         ", peak steering "+stats.maxSteer.ToString("F1")+" deg"+
-                        (wide?"\nV9.1p prefab speed-sensitive steering; no pilot curvature or speed governor. Input "+lastManualSteerInput.ToString("F2")+
-                            " | front L/R "+wheels[0].steerAngle.ToString("F1")+"/"+wheels[1].steerAngle.ToString("F1")+" deg | factor "+manualSpeedFactor.ToString("F2"):"");
+                        (wide?"\nV9.1q balanced keyboard; no speed governor. Input "+lastManualSteerInput.ToString("F2")+
+                            " | front L/R "+wheels[0].steerAngle.ToString("F1")+"/"+wheels[1].steerAngle.ToString("F1")+" deg | cap "+manualSteerCap.ToString("F1")+" deg":"");
                     void CloseManual()
                     {
                         if(local.IsValid()&&!EditorSceneManager.ClosePreviewScene(local))
@@ -957,7 +1004,7 @@ namespace DeliveryDriver.EditorTools
                     Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE READY: ":"[ProceduralWorld] V7.8 MANUAL DRIVE READY: ")+source.path+
                         "; settled native 1500kg rig, clearance "+stats.settledClearance.ToString("F3")+
                         " m; temporary local physics; manual W/A/D, S/Space brake."+
-                        (wide?" V9.1p responsive free-speed exploration: serialized local COM "+rb.centerOfMass.ToString("F4")+"; center-aware anti-roll, prefab speed-sensitive steering, no extra 0.25g curvature cap or speed governor; all physical guards active.":"")+
+                        (wide?" V9.1q balanced keyboard exploration: serialized local COM "+rb.centerOfMass.ToString("F4")+"; center-aware anti-roll, nominal 0.55g curvature-scaled full input and fast centering, no speed governor; all physical guards active.":"")+
                         " No Play Mode, no CarController or save initialization.");
                     return;
                 }
