@@ -72,6 +72,8 @@ namespace TrafficSystem
         private bool isWaitingInTraffic = false;
         private bool isWaitingForTurnaround;
         public bool IsWaitingForTurnaround => isWaitingForTurnaround;
+        private uint turnaroundPlanningLifetime;
+        public float TurnaroundPlanningMaxSteer => maxSteerAngle;
         private RoadIntersection currentIntersectionReserved = null;
         private RoadIntersection queuedIntersection;
         private SplineRoad reservationExitRoad;
@@ -93,6 +95,36 @@ namespace TrafficSystem
         public float CurrentSpeedKmh => rb != null ? rb.linearVelocity.magnitude * 3.6f : 0f;
         public bool IsWaitingAtIntersection => isWaitingAtIntersection;
         public bool IsWaitingInTraffic => isWaitingInTraffic;
+
+        // Read-only guard for a held turnaround planning session. Captures
+        // route occurrences, not a deduplicated set. Never grants drive ownership.
+        public System.Func<bool> CaptureTurnaroundPlanningGuard()
+        {
+            if(rb==null||currentRoad==null)throw new System.InvalidOperationException("No active turnaround planning vehicle.");
+            var heldRb=rb;var heldRoad=currentRoad;var heldForward=isDrivingForwardOnRoad;
+            var heldPosition=rb.position;var heldRotation=rb.rotation;
+            var heldRoute=plannedRoute.ToArray();var heldSteer=maxSteerAngle;
+            var lifetime=turnaroundPlanningLifetime;
+            bool IsValid()
+            {
+                if(this==null||!isActiveAndEnabled||rb==null||rb!=heldRb||heldRoad==null||
+                    currentRoad!=heldRoad||!heldRoad.isActiveAndEnabled||!heldRoad.IsUsable||
+                    turnaroundPlanningLifetime!=lifetime||isDrivingForwardOnRoad!=heldForward||
+                    !isWaitingForTurnaround||IsControlledExternally||currentIntersectionReserved!=null||
+                    queuedIntersection!=null||reservationExitRoad!=null||
+                    heldRoute.Length<2||heldRoute[0]!=heldRoad||heldRoute[1]!=heldRoad||
+                    plannedRoute.Count!=heldRoute.Length||maxSteerAngle!=heldSteer||
+                    !(Vector3.Distance(rb.position,heldPosition)<=.02f)||
+                    !(Quaternion.Angle(rb.rotation,heldRotation)<=.5f)||
+                    !(rb.linearVelocity.magnitude<.15f)||!(rb.angularVelocity.magnitude<.1f))
+                    return false;
+                for(int i=0;i<heldRoute.Length;i++)
+                    if(heldRoute[i]==null||plannedRoute[i]!=heldRoute[i]||!heldRoute[i].isActiveAndEnabled)return false;
+                return true;
+            }
+            if(!IsValid())throw new System.InvalidOperationException("Turnaround planning requires a settled unreserved repeated road leg.");
+            return IsValid;
+        }
 
         private static readonly Collider[] obstacleOverlapBuffer = new Collider[24];
 
@@ -448,6 +480,7 @@ namespace TrafficSystem
                 return;
             }
 
+            unchecked { turnaroundPlanningLifetime++; }
             ClearIntersectionState();
 #if UNITY_EDITOR
             editorTurnaround = null;
@@ -1529,6 +1562,7 @@ namespace TrafficSystem
         // Recovery.OnDisable still cancels its own coroutine and ownership.
         public void ResetForPoolReturn()
         {
+            unchecked { turnaroundPlanningLifetime++; }
             ClearIntersectionState();
             currentMotorTorque = 0f;
             currentBrakeTorque = 0f;
@@ -1558,6 +1592,7 @@ namespace TrafficSystem
 
         private void OnDisable()
         {
+            unchecked { turnaroundPlanningLifetime++; }
 #if UNITY_EDITOR
             editorTurnaround = null;
 #endif
