@@ -919,12 +919,12 @@ namespace DeliveryDriver.EditorTools
                 Debug.Log(geometryResult);
                 var settledRotation=rb.rotation;var settledVelocity=rb.linearVelocity;var settledAngular=rb.angularVelocity;
                 var endRear=initialRear;float endYaw=0f;
-                float curvature=Mathf.Tan(bestSteer*Mathf.Deg2Rad)/wheelbase;
+                float endpointCurvature=Mathf.Tan(bestSteer*Mathf.Deg2Rad)/wheelbase;
                 for(int i=0;i<3;i++)
                 {
                     float sign=i==1?-1f:1f;
-                    Pose(endRear,endYaw,bestAngles[i]*Mathf.Deg2Rad/curvature*sign,
-                        curvature*bestSide*sign,out Vector3 nr,out float ny);
+                    Pose(endRear,endYaw,bestAngles[i]*Mathf.Deg2Rad/endpointCurvature*sign,
+                        endpointCurvature*bestSide*sign,out Vector3 nr,out float ny);
                     endRear=nr;endYaw=ny;
                 }
                 if(CheckPose(endRear,endYaw)!=0)throw new InvalidOperationException("Selected candidate endpoint not clear.");
