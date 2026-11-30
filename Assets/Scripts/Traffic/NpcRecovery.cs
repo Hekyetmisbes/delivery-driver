@@ -1,4 +1,5 @@
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using TrafficSystem.Spline;
 using System.Collections;
 
@@ -56,21 +57,74 @@ namespace TrafficSystem
         public void Initialize()
         {
             networkManager = RoadNetworkManager.Instance;
+            ResetRecoveryState();
         }
 
         public void ConfigureForRuntime(bool enableDebug) { }
 
-        private void Update()
+        private bool RecoveryProtected => carAgent != null &&
+            (carAgent.IsWaitingForTurnaround ||
+             (carAgent.IsControlledExternally && currentState != RecoveryState.Maneuvering));
+
+        private void ResetDetectionHistory()
         {
+            stuckTimer = 0f;
+            donutAnchorPos = transform.position;
+            lastYawAngle = transform.eulerAngles.y;
+            cumulativeYaw = 0f;
+            donutTimer = 0f;
+        }
+
+        private void ResetRecoveryState()
+        {
+            // Only release external control when this component owns it.
+            if (currentState == RecoveryState.Maneuvering)
+            {
+                StopAllCoroutines();
+                if (carAgent != null)
+                {
+                    carAgent.SetDriveInputs(0f, 0f, 0f);
+                    carAgent.IsControlledExternally = false;
+                }
+            }
+            currentState = RecoveryState.Idle;
+            maneuverAttempts = 0;
+            lastRecoveryTime = Time.time;
+            ResetDetectionHistory();
+        }
+
+        private void OnDisable()
+        {
+            ResetRecoveryState();
+        }
+
+        private void Update() => TickRecovery(Time.deltaTime);
+
+        private void TickRecovery(float deltaTime)
+        {
+            if (carAgent == null || rb == null) return;
+            // Terminal hold and the current agent-owned turn both retain
+            // IsWaitingForTurnaround until the physical route commit.
+            if (RecoveryProtected)
+            {
+                if (currentState == RecoveryState.Maneuvering) ResetRecoveryState();
+                ResetDetectionHistory();
+                return;
+            }
             if (currentState == RecoveryState.Maneuvering) return;
 
-            UpdateStuckDetection();
+            if (AccumulateStuckTime(deltaTime))
+            {
+                stuckTimer = 0f;
+                StartCoroutine(PerformRecoveryManeuver());
+                return;
+            }
             UpdateFlippedDetection();
-            UpdateDonutDetection();
+            UpdateDonutDetection(deltaTime);
             UpdateSubsurfaceDetection();
         }
 
-        private void UpdateDonutDetection()
+        private void UpdateDonutDetection(float deltaTime)
         {
             float currentYaw = transform.eulerAngles.y;
             float deltaYaw = Mathf.DeltaAngle(lastYawAngle, currentYaw);
@@ -89,7 +143,7 @@ namespace TrafficSystem
             if (Mathf.Abs(deltaYaw) > 1.2f)
             {
                 cumulativeYaw += deltaYaw;
-                donutTimer += Time.deltaTime;
+                donutTimer += deltaTime;
 
                 if (Mathf.Abs(cumulativeYaw) >= 330f && donutTimer >= 2.5f)
                 {
@@ -100,27 +154,74 @@ namespace TrafficSystem
             }
             else
             {
-                cumulativeYaw = Mathf.MoveTowards(cumulativeYaw, 0f, 60f * Time.deltaTime);
-                donutTimer = Mathf.MoveTowards(donutTimer, 0f, Time.deltaTime);
+                cumulativeYaw = Mathf.MoveTowards(cumulativeYaw, 0f, 60f * deltaTime);
+                donutTimer = Mathf.MoveTowards(donutTimer, 0f, deltaTime);
             }
         }
 
-        private void UpdateStuckDetection()
+        private bool AccumulateStuckTime(float deltaTime)
         {
-            if (carAgent.CurrentSpeedKmh < stuckSpeedThreshold && !carAgent.IsWaitingAtIntersection && !carAgent.IsWaitingInTraffic)
+            if (!RecoveryProtected && carAgent.CurrentSpeedKmh < stuckSpeedThreshold &&
+                !carAgent.IsWaitingAtIntersection && !carAgent.IsWaitingInTraffic)
             {
-                stuckTimer += Time.deltaTime;
-                if (stuckTimer >= stuckTimeSeconds)
-                {
-                    StartCoroutine(PerformRecoveryManeuver());
-                    stuckTimer = 0f;
-                }
+                stuckTimer += deltaTime;
+                return stuckTimer >= stuckTimeSeconds;
             }
-            else
-            {
-                stuckTimer = 0f;
-            }
+            stuckTimer = 0f;
+            return false;
         }
+
+#if UNITY_EDITOR
+        // Read-only physical isolation gate; the editor harness manually calls
+        // the same recovery policy, not Unity's runtime coroutine scheduler.
+        private void RequireLocalRecoveryPilot()
+        {
+            var physics = gameObject.scene.GetPhysicsScene();
+            if (Application.isPlaying || !physics.IsValid() || physics.Equals(Physics.defaultPhysicsScene))
+                throw new System.InvalidOperationException("Recovery pilot requires isolated Edit Mode physics.");
+        }
+
+        public float EditorPilotStuckTimeout => stuckTimeSeconds;
+
+        public void VerifyEditorPilotRecoveryReset()
+        {
+            RequireLocalRecoveryPilot();
+            Awake();
+            if (carAgent == null || rb == null || RecoveryProtected || currentState != RecoveryState.Idle ||
+                !(stuckTimeSeconds > 0f && stuckTimeSeconds < 120f) ||
+                !(stuckSpeedThreshold > 0f) || carAgent.CurrentSpeedKmh >= stuckSpeedThreshold)
+                throw new System.InvalidOperationException("Expected stationary ordinary NPC before recovery policy probe.");
+            // Positive control: genuine stationary, unprotected NPC reaches the
+            // same production threshold. No coroutine or teleport is started.
+            ResetRecoveryState();
+            if (AccumulateStuckTime(stuckTimeSeconds * .75f))
+                throw new System.InvalidOperationException("Stuck threshold reached early.");
+            Initialize();
+            if (stuckTimer != 0f || AccumulateStuckTime(stuckTimeSeconds * .75f))
+                throw new System.InvalidOperationException("Initialize retained previous stuck history.");
+            OnDisable(); // explicit lifecycle method probe, not Play Mode pool proof
+            if (stuckTimer != 0f || AccumulateStuckTime(stuckTimeSeconds * .75f) ||
+                !AccumulateStuckTime(stuckTimeSeconds * .5f))
+                throw new System.InvalidOperationException("Disable reset or ordinary stuck positive control failed.");
+            Initialize();
+            if (currentState != RecoveryState.Idle || stuckTimer != 0f || maneuverAttempts != 0 ||
+                cumulativeYaw != 0f || donutTimer != 0f || carAgent.IsControlledExternally)
+                throw new System.InvalidOperationException("Recovery reset left stale state.");
+        }
+
+        public void StepEditorProtectedRecovery(float deltaTime)
+        {
+            RequireLocalRecoveryPilot();
+            if (carAgent == null || rb == null || !carAgent.IsWaitingForTurnaround ||
+                carAgent.IsControlledExternally || currentState != RecoveryState.Idle ||
+                !(deltaTime > 0f && deltaTime <= .025f))
+                throw new System.InvalidOperationException("Expected agent-owned terminal hold.");
+            TickRecovery(deltaTime);
+            if (currentState != RecoveryState.Idle || stuckTimer != 0f || maneuverAttempts != 0 ||
+                cumulativeYaw != 0f || donutTimer != 0f || carAgent.IsControlledExternally)
+                throw new System.InvalidOperationException("Protected recovery tick altered recovery ownership/history.");
+        }
+#endif
 
         private void UpdateFlippedDetection()
         {
@@ -188,7 +289,7 @@ namespace TrafficSystem
 
         private void TriggerTeleportRecovery(string reason)
         {
-            if (Time.time - lastRecoveryTime < recoveryCooldownSeconds) return;
+            if (RecoveryProtected || Time.time - lastRecoveryTime < recoveryCooldownSeconds) return;
             lastRecoveryTime = Time.time;
 
             Debug.Log($"[NpcRecovery] Teleporting {name} (Reason: {reason})");
