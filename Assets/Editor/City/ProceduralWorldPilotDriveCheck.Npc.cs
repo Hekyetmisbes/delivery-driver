@@ -513,9 +513,21 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundGuardedMenu,true)]
         private static bool CanRunWideNpcGuardedTurnaround()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundRecheckMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Revalidation Pilot";
+        [MenuItem(NpcTurnaroundRecheckMenu,false,44)]
+        private static void RunWideNpcTurnaroundRecheck()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundRecheck:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e4h REVALIDATION CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e4h REVALIDATION STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundRecheckMenu,true)]
+        private static bool CanRunWideNpcTurnaroundRecheck()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
             bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false,bool terminalRecovery=false,
-            bool turnaroundClearance=false,bool turnaroundBudget=false,bool turnaroundGuarded=false)
+            bool turnaroundClearance=false,bool turnaroundBudget=false,bool turnaroundGuarded=false,bool turnaroundRecheck=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -927,7 +939,7 @@ namespace DeliveryDriver.EditorTools
                             minClearance.ToString("F6")+" m, maximum tilt "+tilt.ToString("F2")+
                             " deg; isolated manual recovery policy ticks, no Play Mode coroutine/pool certification.";
                     }
-                    if(turnaroundGuarded)
+                    if(turnaroundGuarded||turnaroundRecheck)
                     {
                         Debug.Log(result);
                         // The driving fixture uses flat clone names for obstacle
@@ -940,7 +952,9 @@ namespace DeliveryDriver.EditorTools
                             planningAsphaltCollider.name="Asphalt";
                         }
                         Physics.SyncTransforms();
-                        result=VerifyGuardedTurnaroundPlanning(source,agent,rb,body,wheels,a,forward,planningRoot.transform,asphalt);
+                        result=turnaroundRecheck?
+                            VerifyTurnaroundRecheck(source,agent,rb,body,wheels,a,forward,planningRoot.transform,asphalt):
+                            VerifyGuardedTurnaroundPlanning(source,agent,rb,body,wheels,a,forward,planningRoot.transform,asphalt);
                     }
                     if(turnaroundGeometry)
                     {
@@ -992,6 +1006,134 @@ namespace DeliveryDriver.EditorTools
                 verify();
             }
             if(result!=null)Debug.Log(result+" Temporary scenes closed; source unchanged. Full Generate locked.");
+        }
+
+        private static string VerifyTurnaroundRecheck(Scene source,NpcCarAgent agent,Rigidbody rb,BoxCollider body,
+            WheelCollider[] wheels,SplineRoad road,bool forward,Transform surfaceRoot,List<MeshCollider> asphalt)
+        {
+            var start=rb.position;var rotation=rb.rotation;var linear=rb.linearVelocity;var angular=rb.angularVelocity;
+            var heading=Vector3.ProjectOnPlane(rotation*Vector3.forward,Vector3.up).normalized;
+            var right=Vector3.Cross(Vector3.up,heading);
+            var surfaces=NpcTurnaroundSurfaceSource.Capture(surfaceRoot);
+            if(!new HashSet<MeshCollider>(asphalt).SetEquals(surfaces.GetCurrentSurfaces()))
+                throw new InvalidOperationException("Missing exact copied asphalt source.");
+            var clearance=new NpcTurnaroundClearance(rb.gameObject.scene.GetPhysicsScene(),rb,body,wheels,asphalt,start,heading);
+
+            void Complete(NpcTurnaroundPlanningSession session,out NpcTurnaroundGeometry.SearchResult plan)
+            {
+                int slices=0;
+                while(!session.TryGetResult(out plan))
+                {
+                    if(session.IsInvalidated||++slices>100000)
+                        throw new InvalidOperationException("Revalidation fixture planning failed.");
+                    session.Advance(32,2.0);
+                    if(slices%25==0&&EditorUtility.DisplayCancelableProgressBar("V9.2e4h planning",
+                        "Work "+session.WorkUnits,Mathf.Clamp01(session.WorkUnits/4507f)))
+                        throw new OperationCanceledException();
+                }
+                if(plan==null||plan.Total!=1782||plan.GoalRejected!=1661||plan.AsphaltRejected!=114||
+                    plan.OverlapRejected!=0||plan.Passed!=7||plan.Steer!=35f||plan.Side!=-1||
+                    plan.Angles==null||!plan.Angles.SequenceEqual(new[]{50f,30f,100f})||
+                    Mathf.Abs(plan.Length-11.404f)>.002f||session.WorkUnits!=4507)
+                    throw new InvalidOperationException("Revalidation fixture plan differs from reference.");
+            }
+            void RequireHeld()
+            {
+                if(Vector3.Distance(start,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f||
+                    Vector3.Distance(linear,rb.linearVelocity)>.001f||Vector3.Distance(angular,rb.angularVelocity)>.001f||
+                    agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward||!agent.IsWaitingForTurnaround||
+                    agent.IsControlledExternally||agent.EditorPilotRouteCount!=2)
+                    throw new InvalidOperationException("Revalidation changed held NPC state.");
+            }
+
+            int clearSamples,blockedSamples,restoredSamples;
+            double clearMs,blockedMs,restoredMs;
+            using(var completed=NpcTurnaroundPlanningSession.Begin(agent,surfaces,body,wheels))
+            {
+                Complete(completed,out var plan);
+                // Mutating a consumer's returned array must not change the
+                // internally retained candidate used for safety rechecks.
+                float originalAngle=plan.Angles[0];plan.Angles[0]=0f;
+                if(!completed.TryGetResult(out plan)||plan.Angles[0]!=originalAngle)
+                    throw new InvalidOperationException("Consumer modified internal selected angles.");
+                var clock=System.Diagnostics.Stopwatch.StartNew();
+                if(!completed.TryRevalidateSelected(out clearSamples,out int clearReason)||clearReason!=0||clearSamples<=0)
+                    throw new InvalidOperationException("Clear completed candidate did not revalidate.");
+                clearMs=clock.Elapsed.TotalMilliseconds;
+                Debug.Log("[ProceduralWorld] V9.2e4h SELECTED PLAN REVALIDATION PASS: "+clearSamples+
+                    " pose samples, "+clearMs.ToString("F3")+" ms; defensive result copy.");
+
+                var endpointRear=start+right*clearance.RearX+heading*clearance.RearZ;float endpointYaw=0f;
+                float recheckCurvature=Mathf.Tan(plan.Steer*Mathf.Deg2Rad)/clearance.Wheelbase;
+                for(int i=0;i<3;i++)
+                {
+                    float sign=i==1?-1f:1f;
+                    NpcTurnaroundGeometry.AdvanceRearAxle(heading,right,endpointRear,endpointYaw,
+                        plan.Angles[i]*Mathf.Deg2Rad/recheckCurvature*sign,recheckCurvature*plan.Side*sign,
+                        out Vector3 nr,out float ny);
+                    endpointRear=nr;endpointYaw=ny;
+                }
+                var endRoot=clearance.RootAt(endpointRear,endpointYaw);
+                if(!clearance.TryAsphaltHeight(endRoot,out float endHeight)||
+                    !clearance.TryAsphaltHeight(start,out float startHeight))
+                    throw new InvalidOperationException("Missing endpoint asphalt.");
+                endRoot.y=endHeight+start.y-startHeight;
+                var endRotation=Quaternion.LookRotation(heading*Mathf.Cos(endpointYaw)+right*Mathf.Sin(endpointYaw),Vector3.up);
+                GameObject lateBlocker=null;
+                long completedUnits=completed.WorkUnits;
+                try
+                {
+                    lateBlocker=new GameObject("PW late occupancy blocker");
+                    SceneManager.MoveGameObjectToScene(lateBlocker,rb.gameObject.scene);
+                    lateBlocker.transform.SetPositionAndRotation(endRoot+endRotation*body.center+Vector3.up*20f,endRotation);
+                    lateBlocker.AddComponent<BoxCollider>().size=Vector3.one*.5f;
+                    var foreignBody=lateBlocker.AddComponent<Rigidbody>();foreignBody.isKinematic=true;foreignBody.useGravity=false;
+                    Physics.SyncTransforms();
+                    if(!completed.TryRevalidateSelected(out int outsideSamples,out _)||outsideSamples!=clearSamples)
+                        throw new InvalidOperationException("Unrelated foreign body prevented revalidation.");
+                    // Only the isolated obstacle is repositioned as a test
+                    // stimulus. The NPC never moves and no simulation occurs.
+                    foreignBody.position=endRoot+endRotation*body.center;
+                    Physics.SyncTransforms();
+                    var initialRear=start+right*clearance.RearX+heading*clearance.RearZ;
+                    if(clearance.CheckPose(initialRear,0f)!=0||clearance.CheckPose(endpointRear,endpointYaw)!=2)
+                        throw new InvalidOperationException("Late blocker did not isolate candidate occupancy.");
+                    if(!completed.TryGetResult(out _))
+                        throw new InvalidOperationException("Expected advisory geometry before occupancy recheck.");
+                    clock.Restart();
+                    if(completed.TryRevalidateSelected(out blockedSamples,out int blockedReason)||blockedReason!=2||
+                        blockedSamples<=0||blockedSamples>clearSamples||!completed.IsInvalidated||
+                        completed.TryGetResult(out _)||completed.Advance(32,2.0)!=0||completed.WorkUnits!=completedUnits)
+                        throw new InvalidOperationException("Late occupancy failed to revoke completed plan.");
+                    blockedMs=clock.Elapsed.TotalMilliseconds;
+                    Debug.Log("[ProceduralWorld] V9.2e4h LATE OCCUPANCY REJECTED: "+blockedSamples+
+                        " samples, "+blockedMs.ToString("F3")+" ms; overlap reason 2; stale plan revoked.");
+                }
+                finally
+                {
+                    if(lateBlocker!=null)UnityEngine.Object.DestroyImmediate(lateBlocker);
+                    Physics.SyncTransforms();
+                }
+                if(completed.TryGetResult(out _)||completed.TryRevalidateSelected(out _,out _)||!completed.IsInvalidated)
+                    throw new InvalidOperationException("Blocked plan revived after obstacle removal.");
+                RequireHeld();
+            }
+
+            using(var fresh=NpcTurnaroundPlanningSession.Begin(agent,surfaces,body,wheels))
+            {
+                Complete(fresh,out _);
+                var restoredClock=System.Diagnostics.Stopwatch.StartNew();
+                if(!fresh.TryRevalidateSelected(out restoredSamples,out int restoredReason)||restoredReason!=0||
+                    restoredSamples!=clearSamples)
+                    throw new InvalidOperationException("Fresh search failed after obstruction removal.");
+                restoredMs=restoredClock.Elapsed.TotalMilliseconds;
+                RequireHeld();
+            }
+            return "[ProceduralWorld] V9.2e4h NPC TURNAROUND REVALIDATION PILOT PASS: "+source.path+
+                "; clear "+clearSamples+" samples/"+clearMs.ToString("F3")+" ms, blocked "+blockedSamples+
+                " samples/"+blockedMs.ToString("F3")+" ms, fresh "+restoredSamples+" samples/"+restoredMs.ToString("F3")+
+                " ms; advisory angle copy, late foreign body overlap and sticky revocation passed; fresh reference geometry restored; "+
+                "no NPC motion, route or control change; sampled occupancy snapshot only, no dynamic prediction, reservation or runtime activation.";
         }
 
         private static string VerifyGuardedTurnaroundPlanning(Scene source,NpcCarAgent agent,Rigidbody rb,BoxCollider body,
