@@ -2,6 +2,9 @@ using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using TrafficSystem.Spline;
+#if UNITY_EDITOR
+using UnityEngine.SceneManagement;
+#endif
 
 namespace TrafficSystem
 {
@@ -163,6 +166,42 @@ namespace TrafficSystem
             rearRightWheelVisual = wheelVisuals.RearRight;
         }
 
+#if UNITY_EDITOR
+        // Editor-only test seam: exercise the real agent on an owned local
+        // physics scene, without Start, global network discovery or recovery.
+        private bool editorPilotRoute;
+        private PhysicsScene editorPilotPhysics;
+
+        public void InitializeEditorPilot(SplineRoad start, float t, bool forward, SplineRoad next)
+        {
+            var physics = gameObject.scene.GetPhysicsScene();
+            if (Application.isPlaying || editorPilotRoute || !physics.IsValid() ||
+                physics.Equals(Physics.defaultPhysicsScene) || start == null || next == null ||
+                start == next || start.gameObject.scene != gameObject.scene ||
+                next.gameObject.scene != gameObject.scene || !start.IsUsable || !next.IsUsable)
+                throw new System.InvalidOperationException("An owned local editor physics scene and two distinct local roads are required.");
+            var exit = forward ? start.endIntersection : start.startIntersection;
+            if (exit == null || (next.startIntersection != exit && next.endIntersection != exit))
+                throw new System.InvalidOperationException("Pilot route is not directionally connected.");
+            editorPilotRoute = true;
+            editorPilotPhysics = physics;
+            Awake();
+            if (!HasRequiredWheelColliders() || allWheelColliders.Length != 4 || IsControlledExternally)
+                throw new System.InvalidOperationException("Expected four native NPC wheels and normal agent control.");
+            InitializeOnRoad(start, t, forward, false);
+            plannedRoute.Add(next);
+        }
+
+        public void StepEditorPilot()
+        {
+            if (Application.isPlaying || !editorPilotRoute || currentRoad == null ||
+                !editorPilotPhysics.IsValid() || !editorPilotPhysics.Equals(gameObject.scene.GetPhysicsScene()) ||
+                editorPilotPhysics.Equals(Physics.defaultPhysicsScene))
+                throw new System.InvalidOperationException("Invalid isolated NPC pilot step.");
+            FixedUpdate();
+        }
+#endif
+
         private void Start()
         {
             InitializeOnNetwork();
@@ -214,6 +253,9 @@ namespace TrafficSystem
 
         private void PlanRouteToRandomDestination()
         {
+#if UNITY_EDITOR
+            if (editorPilotRoute) return;
+#endif
             if (Time.time < nextPlanTime) return;
             if (RoadNetworkManager.Instance == null || RoadNetworkManager.Instance.roads.Count == 0) return;
 
@@ -334,6 +376,9 @@ namespace TrafficSystem
             }
 
             // 2. Fallback to connected roads of intersection
+#if UNITY_EDITOR
+            if (editorPilotRoute) return null;
+#endif
             if (intersection.connectedRoads != null && intersection.connectedRoads.Count > 0)
             {
                 List<SplineRoad> options = new List<SplineRoad>(intersection.connectedRoads.Count);
@@ -426,6 +471,10 @@ namespace TrafficSystem
             Vector3 expectedLanePos = currentRoad.GetLanePosition(currentT, isDrivingForwardOnRoad);
             if (transform.position.y < expectedLanePos.y - 1.4f || transform.position.y < -15f)
             {
+                #if UNITY_EDITOR
+                if (editorPilotRoute)
+                    throw new System.InvalidOperationException("NPC requested subsurface teleport recovery in isolated pilot.");
+                #endif
                 transform.position = expectedLanePos + Vector3.up * (GetGroundClearanceOffset() + 0.35f);
                 if (rb != null)
                 {
@@ -743,7 +792,11 @@ namespace TrafficSystem
             CheckRay(origin, rightWhisker, 12f, 0.6f, ref closestDistance, ref leadVehicleRb);
 
             // 5. Flank / Lateral Proximity Detection (Yielding for Side-by-Side & Merging Traffic)
-            int overlapCount = Physics.OverlapSphereNonAlloc(origin, 4.2f, obstacleOverlapBuffer, obstacleLayerMask, QueryTriggerInteraction.Ignore);
+            int overlapCount =
+#if UNITY_EDITOR
+                editorPilotRoute ? editorPilotPhysics.OverlapSphere(origin, 4.2f, obstacleOverlapBuffer, obstacleLayerMask, QueryTriggerInteraction.Ignore) :
+#endif
+                Physics.OverlapSphereNonAlloc(origin, 4.2f, obstacleOverlapBuffer, obstacleLayerMask, QueryTriggerInteraction.Ignore);
             for (int i = 0; i < overlapCount; i++)
             {
                 Collider col = obstacleOverlapBuffer[i];
@@ -779,7 +832,13 @@ namespace TrafficSystem
 
         private void CheckRay(Vector3 origin, Vector3 dir, float distance, float radius, ref float closestDist, ref Rigidbody closestRb)
         {
-            if (Physics.SphereCast(origin, radius, dir, out RaycastHit hit, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore))
+            RaycastHit hit;
+            bool found =
+#if UNITY_EDITOR
+                editorPilotRoute ? editorPilotPhysics.SphereCast(origin, radius, dir, out hit, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore) :
+#endif
+                Physics.SphereCast(origin, radius, dir, out hit, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore);
+            if (found)
             {
                 if (IsBlockingObstacle(hit.collider))
                 {
