@@ -111,8 +111,20 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundJunctionMenu,true)]
         private static bool CanRunWideNpcTurnaroundJunction()=>CanRunWideSingleNpc();
 
+        private const string NpcTerminalRecoveryMenu="Tools/Delivery Driver/City/Run Wide District NPC Terminal Recovery Guard Pilot";
+        [MenuItem(NpcTerminalRecoveryMenu,false,37)]
+        private static void RunWideNpcTerminalRecovery()
+        {
+            try{CheckWideSingleNpc(terminal:true,terminalRecovery:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e3a TERMINAL RECOVERY CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e3a TERMINAL RECOVERY STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTerminalRecoveryMenu,true)]
+        private static bool CanRunWideNpcTerminalRecovery()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
-            bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false)
+            bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false,bool terminalRecovery=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -170,7 +182,7 @@ namespace DeliveryDriver.EditorTools
             if(first==null)throw new InvalidOperationException("No bounded supported adjacent turn found on the six proven roads.");
             if(terminal)
             {
-                if(!turnaroundGeometry)
+                if(!turnaroundGeometry&&!terminalRecovery)
                 {
                 int queries=0,repeated=0,immediate=0,truncated=0;
                 foreach(var start in allRoads.OrderBy(r=>r.name,StringComparer.Ordinal))
@@ -430,6 +442,16 @@ namespace DeliveryDriver.EditorTools
                     if(stable*dt>=1f)break;
                 }
                 if(stable*dt<1f)throw new InvalidOperationException("NPC did not settle within six seconds.");
+                NpcRecovery recovery=null;
+                if(terminalRecovery)
+                {
+                    recovery=npc.GetComponent<NpcRecovery>();
+                    if(recovery==null)throw new InvalidOperationException("NPC prefab lacks NpcRecovery.");
+                    recovery.VerifyEditorPilotRecoveryReset();
+                    Debug.Log("[ProceduralWorld] V9.2e3a RECOVERY RESET AND STUCK POSITIVE CONTROL PASS: "+
+                        "ordinary stationary NPC reaches configured "+recovery.EditorPilotStuckTimeout.ToString("F3")+
+                        "s threshold; Initialize and explicit OnDisable method reset history; no recovery coroutine started.");
+                }
                 distance=0f;previous=rb.position;
                 bool reached=false;
                 if(terminal)stable=0;
@@ -473,6 +495,47 @@ namespace DeliveryDriver.EditorTools
                         " m, stable native stop "+stable+" samples, 0 road transitions, no direction flip or terminal reservation, asphalt wheels "+minGrounded+
                         "/4 ("+groundSamples+" samples), minimum clearance "+minClearance.ToString("F6")+" m, tilt "+tilt.ToString("F2")+
                         " deg; physical turnaround NOT certified.";
+                    if(terminalRecovery)
+                    {
+                        Debug.Log(result);
+                        var held=rb.position;
+                        var heldRotation=rb.rotation;
+                        float timeout=recovery.EditorPilotStuckTimeout;
+                        int holdSteps=Mathf.CeilToInt((timeout+2f)/dt);
+                        float maxDrift=0f,maxHoldSpeed=0f;
+                        Debug.Log("[ProceduralWorld] V9.2e3a TERMINAL RECOVERY GUARD READY: "+a.name+
+                            "; recovery threshold "+timeout.ToString("F3")+" s, protected duration "+
+                            (holdSteps*dt).ToString("F3")+" s.");
+                        for(int i=0;i<holdSteps;i++)
+                        {
+                            var pose=rb.position;var rotation=rb.rotation;
+                            agent.StepEditorPilot();
+                            if(Vector3.Distance(pose,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f||
+                                !agent.IsWaitingForTurnaround||agent.IsControlledExternally||
+                                agent.CurrentRoad!=a||agent.IsDrivingForwardOnRoad!=forward||
+                                agent.EditorPilotRouteCount!=2||nodeCopies[junction].HasEditorPilotEntry(agent))
+                                throw new InvalidOperationException("Protected terminal lost native route/hold ownership.");
+                            recovery.StepEditorProtectedRecovery(dt);
+                            if(Vector3.Distance(pose,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f)
+                                throw new InvalidOperationException("Protected recovery changed Rigidbody pose outside physics.");
+                            Tick(true);
+                            maxDrift=Mathf.Max(maxDrift,Vector3.Distance(held,rb.position));
+                            maxHoldSpeed=Mathf.Max(maxHoldSpeed,rb.linearVelocity.magnitude);
+                            if(maxDrift>.25f||Quaternion.Angle(heldRotation,rb.rotation)>2f||
+                                maxHoldSpeed>=.15f||rb.angularVelocity.magnitude>=.1f)
+                                throw new InvalidOperationException("Protected terminal drift/speed exceeded settled hold bounds: "+
+                                    maxDrift.ToString("F3")+" m, "+maxHoldSpeed.ToString("F3")+" m/s.");
+                        }
+                        result="[ProceduralWorld] V9.2e3a NPC TERMINAL RECOVERY GUARD PILOT PASS: "+source.path+
+                            "; "+holdSteps+" protected recovery ticks, "+(holdSteps*dt).ToString("F3")+" s vs "+
+                            timeout.ToString("F3")+" s configured threshold; maximum hold drift "+maxDrift.ToString("F3")+
+                            " m, peak hold speed "+maxHoldSpeed.ToString("F3")+" m/s; no recovery ownership or timer accumulation, "+
+                            "same road/direction, route occurrences 2 retained, no terminal reservation or teleport; "+
+                            "ordinary stuck positive control and reset method checks passed; total "+stepsTaken+
+                            " physics steps, asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum clearance "+
+                            minClearance.ToString("F6")+" m, maximum tilt "+tilt.ToString("F2")+
+                            " deg; isolated manual recovery policy ticks, no Play Mode coroutine/pool certification.";
+                    }
                     if(turnaroundGeometry)
                     {
                         Debug.Log(result);
