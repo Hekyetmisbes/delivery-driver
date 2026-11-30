@@ -76,6 +76,8 @@ namespace TrafficSystem
         private SplineRoad reservationApproachRoad;
         private Collider[] obstacleBodyColliders;
         private bool crossApproachSensorFiltered;
+        private float crossApproachSpeedLimit;
+        private const float JunctionFootprintMargin = .5f;
         private const float JunctionCreepSpeed = 10f;
         private static readonly RaycastHit[] obstacleCastBuffer = new RaycastHit[32];
         // Keep the reservation beyond the logical road handover. Short
@@ -193,6 +195,9 @@ namespace TrafficSystem
         private string editorObstacleClassification;
         private string editorTrafficStopClassification;
         private int editorWhiskerCreepHits;
+        private float editorLowestWhiskerSpeed = JunctionCreepSpeed;
+        private float editorWhiskerHorizon;
+        private float editorWhiskerSeparation;
         public string EditorPilotObstacleSummary => "last sensor " + (editorObstacleSensor ?? "none") +
             ", collider " + (editorObstacleCollider != null ? editorObstacleCollider.name : "none") +
             ", body " + (editorObstacleCollider != null && editorObstacleCollider.attachedRigidbody != null ? editorObstacleCollider.attachedRigidbody.name : "none") +
@@ -203,7 +208,10 @@ namespace TrafficSystem
             ", traffic-stop distance " + (editorTrafficStopCollider != null ? editorTrafficStopDistance.ToString("F3") : "n/a") +
             ", traffic-stop classification " + (editorTrafficStopClassification ?? "none") +
             ", clear cross-approach sensor hits filtered " + editorCrossApproachFiltered +
-            ", whisker creep hits " + editorWhiskerCreepHits;
+            ", whisker creep hits " + editorWhiskerCreepHits +
+            ", lowest whisker cap km/h " + editorLowestWhiskerSpeed.ToString("F1") +
+            ", last footprint horizon m " + editorWhiskerHorizon.ToString("F3") +
+            ", last footprint SAT separation m " + editorWhiskerSeparation.ToString("F3");
 
         public void InitializeEditorPilot(SplineRoad start, float t, bool forward, SplineRoad next)
         {
@@ -776,7 +784,7 @@ namespace TrafficSystem
             // A non-conflicting cross-approach hit is not a following lead.
             // Continue only at low speed while the narrow exception is active.
             if (crossApproachSensorFiltered)
-                commandedSpeed = Mathf.Min(commandedSpeed, JunctionCreepSpeed);
+                commandedSpeed = Mathf.Min(commandedSpeed, crossApproachSpeedLimit);
 
             // 7. Steering (Pure Pursuit with Anti-Donut Safeguard)
             Vector3 localTarget = transform.InverseTransformPoint(targetPosition);
@@ -859,6 +867,7 @@ namespace TrafficSystem
             closestDistance = float.MaxValue;
             leadVehicleRb = null;
             crossApproachSensorFiltered = false;
+            crossApproachSpeedLimit = JunctionCreepSpeed;
 #if UNITY_EDITOR
             editorObstacleSensor = null;
             editorObstacleCollider = null;
@@ -1007,7 +1016,11 @@ namespace TrafficSystem
             if (editorPilotRoute)
             {
                 editorCrossApproachFiltered++;
-                if (whisker) editorWhiskerCreepHits++;
+                if (whisker)
+                {
+                    editorWhiskerCreepHits++;
+                    editorLowestWhiskerSpeed = Mathf.Min(editorLowestWhiskerSpeed, crossApproachSpeedLimit);
+                }
             }
 #endif
         }
@@ -1048,6 +1061,11 @@ namespace TrafficSystem
             classification = "other inside 5m stop buffer";
             if (remaining < JunctionStopBuffer - 1f) return false;
 
+            // Side whiskers are not following paths. Evaluate a bounded, oriented
+            // footprint prediction instead of expanding world AABBs by a circle.
+            if (whisker)
+                return CheckWhiskerFootprint(other, targetPosition, out classification);
+
             // Conservative planar envelope: actual collider bounds and a
             // circumscribed radius about our root, rechecked on every step.
             classification = "missing physical body envelope";
@@ -1067,20 +1085,13 @@ namespace TrafficSystem
             if (!hasBody || radius <= 0f) return false;
             radius += .5f;
 
-            // Whiskers warn of cut-ins on a long diagonal ray, not a path.
-            // Only for a genuinely stopped cross-arm waiter, check a finite
-            // receding braking horizon rather than demand the entire remote
-            // pursuit chord be clear. Forward, curve and flank checks retain
-            // the full target segment. Use at least the commanded creep speed
-            // for the horizon even when the owner is stationary.
+            // Forward, curve and flank retain the previous full-target guard.
             float speed = rb.linearVelocity.magnitude;
-            if (whisker) speed = Mathf.Max(speed, JunctionCreepSpeed / 3.6f);
             // Design margin, not a measured braking-distance guarantee.
             float brakeTravel = .5f + speed * .25f + speed * speed / 4f;
             Vector3 heading = Vector3.ProjectOnPlane(transform.forward, Vector3.up).normalized;
             Vector3 velocity = Vector3.ProjectOnPlane(rb.linearVelocity, Vector3.up);
-            Vector3 toTarget = Vector3.ProjectOnPlane(targetPosition - root, Vector3.up);
-            Vector3 corridorTarget = whisker ? root + Vector3.ClampMagnitude(toTarget, brakeTravel) : targetPosition;
+            Vector3 corridorTarget = targetPosition;
             bool otherHasBody = false;
             foreach (Collider col in other.obstacleBodyColliders)
             {
@@ -1089,7 +1100,7 @@ namespace TrafficSystem
                 Bounds bounds = col.bounds;
                 bounds.center = new Vector3(bounds.center.x, 0f, bounds.center.z);
                 bounds.extents = new Vector3(bounds.extents.x + radius, 1f, bounds.extents.z + radius);
-                classification = whisker ? "whisker pursuit braking corridor blocked" : "full pursuit corridor blocked";
+                classification = "full pursuit corridor blocked";
                 if (!PlanarSegmentClear(bounds, root, corridorTarget)) return false;
                 classification = "forward braking corridor blocked";
                 if (!PlanarSegmentClear(bounds, root, root + heading * brakeTravel)) return false;
@@ -1098,6 +1109,214 @@ namespace TrafficSystem
             }
             classification = otherHasBody ? "clear stopped cross approach" : "missing other physical body";
             return otherHasBody;
+        }
+
+        // A planar rectangle expressed in a vehicle's horizontal heading frame.
+        // Local offsets account for a body collider not centered on the root.
+        private struct JunctionFootprint
+        {
+            public Vector2 center;
+            public Vector2 half;
+            public float Radius => center.magnitude + half.magnitude;
+        }
+
+        private static Vector2 Planar(Vector3 v) => new Vector2(v.x, v.z);
+        private static Vector2 RightOf(Vector2 forward) => new Vector2(forward.y, -forward.x);
+
+        private static void IncludeFootprintProjection(Vector2 center, Vector2 half,
+            ref Vector2 min, ref Vector2 max)
+        {
+            min = Vector2.Min(min, center - half);
+            max = Vector2.Max(max, center + half);
+        }
+
+        private bool TryGetJunctionFootprint(out JunctionFootprint footprint, out Vector2 forward)
+        {
+            footprint = default;
+            forward = Planar(transform.forward).normalized;
+            if (forward.sqrMagnitude < .99f || obstacleBodyColliders == null || rb == null) return false;
+            Vector2 right = RightOf(forward);
+            Vector2 root = Planar(transform.position);
+            Vector2 min = new Vector2(float.PositiveInfinity, float.PositiveInfinity);
+            Vector2 max = new Vector2(float.NegativeInfinity, float.NegativeInfinity);
+            bool hasBody = false;
+            foreach (Collider col in obstacleBodyColliders)
+            {
+                if (col == null || !col.enabled || col.isTrigger || col.attachedRigidbody != rb ||
+                    !col.gameObject.activeInHierarchy) continue;
+                if (col is BoxCollider box)
+                {
+                    // Project the actual three oriented half-axes, including tilt
+                    // and object scale, rather than a world-aligned bounds box.
+                    Vector2 center = Planar(box.transform.TransformPoint(box.center)) - root;
+                    Vector2 x = Planar(box.transform.TransformVector(Vector3.right * (box.size.x * .5f)));
+                    Vector2 y = Planar(box.transform.TransformVector(Vector3.up * (box.size.y * .5f)));
+                    Vector2 z = Planar(box.transform.TransformVector(Vector3.forward * (box.size.z * .5f)));
+                    Vector2 half = new Vector2(
+                        Mathf.Abs(Vector2.Dot(x, right)) + Mathf.Abs(Vector2.Dot(y, right)) + Mathf.Abs(Vector2.Dot(z, right)),
+                        Mathf.Abs(Vector2.Dot(x, forward)) + Mathf.Abs(Vector2.Dot(y, forward)) + Mathf.Abs(Vector2.Dot(z, forward)));
+                    IncludeFootprintProjection(new Vector2(Vector2.Dot(center, right), Vector2.Dot(center, forward)), half, ref min, ref max);
+                    hasBody = true;
+                }
+                else if (col is WheelCollider wheel)
+                {
+                    // WheelCollider is a suspension ray; also enclose the
+                    // physical wheel radius throughout its suspension travel.
+                    Vector3 scale = wheel.transform.lossyScale;
+                    float maxScale = Mathf.Max(Mathf.Abs(scale.x), Mathf.Max(Mathf.Abs(scale.y), Mathf.Abs(scale.z)));
+                    float radius = wheel.radius * maxScale;
+                    Vector2 center = Planar(wheel.transform.TransformPoint(wheel.center)) - root;
+                    Vector2 travel = Planar(wheel.transform.TransformVector(Vector3.down * wheel.suspensionDistance));
+                    center += travel * .5f;
+                    Vector2 half = new Vector2(radius + Mathf.Abs(Vector2.Dot(travel, right)) * .5f,
+                        radius + Mathf.Abs(Vector2.Dot(travel, forward)) * .5f);
+                    IncludeFootprintProjection(new Vector2(Vector2.Dot(center, right), Vector2.Dot(center, forward)), half, ref min, ref max);
+                }
+                else
+                {
+                    // Unknown shape: keep its full world bounds, projected
+                    // conservatively into the heading frame.
+                    Bounds bounds = col.bounds;
+                    if (bounds.size.sqrMagnitude <= .000001f) return false;
+                    Vector2 center = Planar(bounds.center) - root;
+                    Vector2 e = Planar(bounds.extents);
+                    Vector2 half = new Vector2(Mathf.Abs(right.x) * e.x + Mathf.Abs(right.y) * e.y,
+                        Mathf.Abs(forward.x) * e.x + Mathf.Abs(forward.y) * e.y);
+                    IncludeFootprintProjection(new Vector2(Vector2.Dot(center, right), Vector2.Dot(center, forward)), half, ref min, ref max);
+                    hasBody = true;
+                }
+            }
+            if (!hasBody || !(max.x > min.x && max.y > min.y)) return false;
+            footprint.center = (min + max) * .5f;
+            footprint.half = (max - min) * .5f;
+            return true;
+        }
+
+        private static float AxisSeparation(Vector2 delta, Vector2 axis, Vector2 aRight, Vector2 aForward,
+            Vector2 aHalf, Vector2 bRight, Vector2 bForward, Vector2 bHalf)
+        {
+            return Mathf.Abs(Vector2.Dot(delta, axis)) -
+                (Mathf.Abs(Vector2.Dot(aRight, axis)) * aHalf.x + Mathf.Abs(Vector2.Dot(aForward, axis)) * aHalf.y +
+                 Mathf.Abs(Vector2.Dot(bRight, axis)) * bHalf.x + Mathf.Abs(Vector2.Dot(bForward, axis)) * bHalf.y);
+        }
+
+        private static float FootprintSeparation(JunctionFootprint a, Vector2 aRoot, Vector2 aForward, float padding,
+            JunctionFootprint b, Vector2 bRoot, Vector2 bForward)
+        {
+            Vector2 ar = RightOf(aForward), br = RightOf(bForward);
+            Vector2 ac = aRoot + ar * a.center.x + aForward * a.center.y;
+            Vector2 bc = bRoot + br * b.center.x + bForward * b.center.y;
+            Vector2 delta = bc - ac;
+            Vector2 ah = a.half + Vector2.one * padding;
+            Vector2 bh = b.half;
+            // A positive separating-axis gap proves the padded rectangles do
+            // not overlap; this is not Euclidean bumper distance.
+            return Mathf.Max(
+                Mathf.Max(AxisSeparation(delta, ar, ar, aForward, ah, br, bForward, bh),
+                          AxisSeparation(delta, aForward, ar, aForward, ah, br, bForward, bh)),
+                Mathf.Max(AxisSeparation(delta, br, ar, aForward, ah, br, bForward, bh),
+                          AxisSeparation(delta, bForward, ar, aForward, ah, br, bForward, bh)));
+        }
+
+        private static Vector2 RotatePlanar(Vector2 forward, float radians)
+        {
+            float c = Mathf.Cos(radians), sin = Mathf.Sin(radians);
+            return forward * c + RightOf(forward) * sin;
+        }
+
+        private bool CheckWhiskerFootprint(NpcCarAgent other, Vector3 targetPosition, out string classification)
+        {
+            classification = "missing oriented body footprint";
+            if (!TryGetJunctionFootprint(out JunctionFootprint own, out Vector2 heading) ||
+                !other.TryGetJunctionFootprint(out JunctionFootprint stopped, out Vector2 otherHeading)) return false;
+
+            Vector2 root = Planar(transform.position), otherRoot = Planar(other.transform.position);
+            Vector2 front = Planar((frontLeftCollider.transform.position + frontRightCollider.transform.position) * .5f);
+            Vector2 rear = Planar((rearLeftCollider.transform.position + rearRightCollider.transform.position) * .5f);
+            float wheelbase = Vector2.Dot(front - rear, heading);
+            classification = "invalid wheelbase for oriented sweep";
+            if (!(wheelbase > .5f)) return false;
+
+            Vector3 localTarget = transform.InverseTransformPoint(targetPosition);
+            // Same steering command as the real controller; earlier gate
+            // requires z >= .5, so its anti-donut alternate target is inactive.
+            float steer = Mathf.Clamp(Mathf.Atan2(localTarget.x, Mathf.Max(.1f, localTarget.z)) * Mathf.Rad2Deg,
+                -maxSteerAngle, maxSteerAngle) * Mathf.Deg2Rad;
+            float curvature = Mathf.Tan(steer) / wheelbase;
+            Vector2 rearOffset = root - rear;
+            Vector2 velocity = Planar(rb.linearVelocity);
+            Vector2 travelDirection = velocity.sqrMagnitude > .01f ? velocity.normalized : heading;
+
+            // Prefer the existing 10 km/h cap. If only a shorter stopping
+            // horizon fits, try 6 then 4 km/h. Never ignore actual speed.
+            for (int i = 0; i < 3; i++)
+            {
+                float cap = i == 0 ? JunctionCreepSpeed : i == 1 ? 6f : 4f;
+                float speed = Mathf.Max(rb.linearVelocity.magnitude, cap / 3.6f);
+                float horizon = .5f + speed * .25f + speed * speed / 4f;
+                // Include limited motion of the stopped car over our design
+                // reaction/braking interval, in addition to the .5m margin.
+                float otherMotion = (other.rb.linearVelocity.magnitude + other.rb.angularVelocity.magnitude * stopped.Radius) *
+                    (.25f + speed / 2f);
+                float margin = JunctionFootprintMargin + otherMotion;
+                float separation;
+                if (WhiskerSweepClear(own, root, heading, rearOffset, curvature, travelDirection, horizon, margin,
+                    stopped, otherRoot, otherHeading, out separation))
+                {
+                    crossApproachSpeedLimit = Mathf.Min(crossApproachSpeedLimit, cap);
+                    RecordWhiskerGeometry(horizon, separation);
+                    classification = "clear oriented whisker braking sweep";
+                    return true;
+                }
+                RecordWhiskerGeometry(horizon, separation);
+            }
+            classification = "oriented whisker braking sweep blocked";
+            return false;
+        }
+
+        private static bool WhiskerSweepClear(JunctionFootprint own, Vector2 root, Vector2 heading, Vector2 rearOffset,
+            float curvature, Vector2 velocityDirection, float horizon, float margin,
+            JunctionFootprint other, Vector2 otherRoot, Vector2 otherHeading, out float minSeparation)
+        {
+            minSeparation = float.PositiveInfinity;
+            // Midpoint samples enclose the continuous constant-steer arc:
+            // pad by half the rear-axle translation plus a bound on corner
+            // rotation, and also check straight/velocity braking alternatives.
+            int count = Mathf.Max(1, Mathf.CeilToInt(horizon / .25f));
+            float step = horizon / count;
+            float rotationPadding = (own.Radius + rearOffset.magnitude) * Mathf.Abs(curvature) * step * .5f;
+            float arcPadding = margin + step * .5f + rotationPadding;
+            float straightPadding = margin + step * .5f;
+            Vector2 rear = root - rearOffset;
+            Vector2 right = RightOf(heading);
+            for (int i = 0; i < count; i++)
+            {
+                float distance = (i + .5f) * step;
+                float yaw = curvature * distance;
+                Vector2 turned = RotatePlanar(heading, yaw);
+                Vector2 rearAt = Mathf.Abs(curvature) < .0001f
+                    ? rear + heading * distance
+                    : rear + heading * (Mathf.Sin(yaw) / curvature) + right * ((1f - Mathf.Cos(yaw)) / curvature);
+                Vector2 rootAt = rearAt + turned * Vector2.Dot(rearOffset, heading) +
+                    RightOf(turned) * Vector2.Dot(rearOffset, right);
+                float arc = FootprintSeparation(own, rootAt, turned, arcPadding, other, otherRoot, otherHeading);
+                float straight = FootprintSeparation(own, root + heading * distance, heading, straightPadding, other, otherRoot, otherHeading);
+                float velocity = FootprintSeparation(own, root + velocityDirection * distance, heading, straightPadding, other, otherRoot, otherHeading);
+                minSeparation = Mathf.Min(minSeparation, Mathf.Min(arc, Mathf.Min(straight, velocity)));
+                if (!(minSeparation > 0f)) return false;
+            }
+            return true;
+        }
+
+        private void RecordWhiskerGeometry(float horizon, float separation)
+        {
+#if UNITY_EDITOR
+            if (editorPilotRoute)
+            {
+                editorWhiskerHorizon = horizon;
+                editorWhiskerSeparation = separation;
+            }
+#endif
         }
 
         private bool IsObstacleAgentActive(NpcCarAgent other)
