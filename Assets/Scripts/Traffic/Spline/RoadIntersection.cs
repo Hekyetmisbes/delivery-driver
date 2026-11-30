@@ -63,6 +63,11 @@ namespace TrafficSystem.Spline
             }
         }
 
+#if UNITY_EDITOR
+        // Read-only evidence for the isolated NPC pilot; no reservation mutation.
+        public bool HasEditorPilotEntry(NpcCarAgent vehicle) => vehicle != null && vehiclesInIntersection.Contains(vehicle);
+#endif
+
         public bool RequestEntry(NpcCarAgent vehicle)
         {
             if (vehicle == null) return true;

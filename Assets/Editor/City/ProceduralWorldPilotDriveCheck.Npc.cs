@@ -39,7 +39,19 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcPairMenu,true)]
         private static bool CanRunWideNpcPair()=>CanRunWideSingleNpc();
 
-        private static void CheckWideSingleNpc(bool pair=false)
+        private const string NpcJunctionMenu="Tools/Delivery Driver/City/Run Wide District NPC Junction Priority Pilot";
+        [MenuItem(NpcJunctionMenu,false,31)]
+        private static void RunWideNpcJunction()
+        {
+            try{CheckWideSingleNpc(pair:true,crossTraffic:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2d NPC JUNCTION CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2d NPC JUNCTION STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcJunctionMenu,true)]
+        private static bool CanRunWideNpcJunction()=>CanRunWideSingleNpc();
+
+        private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -95,6 +107,60 @@ namespace DeliveryDriver.EditorTools
                 first=a;second=b;junction=j;forward=f;departForward=d;startT=a.DistanceToT(start);chosenAngle=angle;break;
             }
             if(first==null)throw new InvalidOperationException("No bounded supported adjacent turn found on the six proven roads.");
+            SplineRoad side=null;bool sideForward=false;float sideAngle=0f,sideStartT=0f;
+            if(crossTraffic)
+            {
+                // Prefer the proven V9.2b/c junction and approach, then
+                // other audited stop-controlled junctions. No source edits.
+                var preferredFirst=first;var preferredSecond=second;var preferredJunction=junction;
+                var nodes=allRoads.SelectMany(r=>new[]{r.startIntersection,r.endIntersection}).Distinct()
+                    .Where(n=>n!=null&&n.isStopSignControlled&&n.connectedRoads!=null&&n.connectedRoads.Count>=3)
+                    .OrderBy(n=>n==preferredJunction?0:1).ThenBy(n=>n.name,StringComparer.Ordinal);
+                bool supported=false;
+                foreach(var n in nodes)
+                {
+                    var incident=n.connectedRoads.Where(r=>r!=null&&allRoads.Contains(r)&&r.IsUsable&&
+                        !r.name.Contains("piece_-")&&!r.name.EndsWith("_-2",StringComparison.Ordinal)&&
+                        r.startIntersection.connectedRoads.Count>1&&r.endIntersection.connectedRoads.Count>1)
+                        .OrderBy(r=>r.name,StringComparer.Ordinal).ToArray();
+                    bool Approach(SplineRoad r,out bool f,out float t,out Vector3 heading)
+                    {
+                        f=r.endIntersection==n;float len=r.GetTotalLength();
+                        t=r.DistanceToT(f?len-9f:9f);heading=r.GetTangent(f?1f:0f)*(f?1f:-1f);
+                        return len>=18f&&LaneSupported(r,f,f?len-12f:12f,f?len:0f)&&
+                            TrafficFinite(heading)&&XZ(heading).sqrMagnitude>.5f;
+                    }
+                    foreach(var incoming in incident.OrderBy(r=>r==preferredFirst?0:1))
+                    {
+                        if(!Approach(incoming,out bool f,out float t,out Vector3 heading))continue;
+                        foreach(var outgoing in incident.OrderBy(r=>r==preferredSecond?0:1))
+                        {
+                            if(outgoing==incoming||outgoing.GetTotalLength()<35f)continue;
+                            bool d=outgoing.startIntersection==n;float len=outgoing.GetTotalLength();
+                            Vector3 depart=outgoing.GetTangent(d?0f:1f)*(d?1f:-1f);
+                            float turn=Vector2.Angle(XZ(heading),XZ(depart));
+                            if(turn>105f||!LaneSupported(outgoing,d,d?0f:len,d?30f:len-30f))continue;
+                            var p=SplinePathfinder.FindRoadPath(incoming,n,outgoing);
+                            if(p==null||p.Count!=2||p[0]!=incoming||p[1]!=outgoing)continue;
+                            foreach(var other in incident)
+                            {
+                                if(other==incoming||other==outgoing||!Approach(other,out bool sf,out float st,out Vector3 sh))continue;
+                                float separation=Vector2.Angle(XZ(heading),XZ(sh)),otherTurn=Vector2.Angle(XZ(sh),XZ(depart));
+                                if(separation<65f||separation>155f||otherTurn>105f)continue;
+                                if(Vector2.Distance(XZ(incoming.GetLanePosition(t,f)),XZ(other.GetLanePosition(st,sf)))<8f)continue;
+                                var q=SplinePathfinder.FindRoadPath(other,n,outgoing);
+                                if(q==null||q.Count!=2||q[0]!=other||q[1]!=outgoing)continue;
+                                first=incoming;second=outgoing;side=other;junction=n;forward=f;departForward=d;
+                                startT=t;chosenAngle=turn;sideForward=sf;sideStartT=st;sideAngle=otherTurn;supported=true;break;
+                            }
+                            if(supported)break;
+                        }
+                        if(supported)break;
+                    }
+                    if(supported)break;
+                }
+                if(!supported)throw new InvalidOperationException("No supported three-arm interior junction for priority pilot.");
+            }
             var prefab=AssetDatabase.LoadAssetAtPath<GameObject>(NpcPilotPrefab);
             if(prefab==null||prefab.GetComponent<NpcCarAgent>()==null||prefab.GetComponent<Rigidbody>()==null||
                 prefab.GetComponentsInChildren<WheelCollider>(true).Length!=4||
@@ -133,7 +199,8 @@ namespace DeliveryDriver.EditorTools
                 var asphalt=originalAsphalt.Select(c=>(MeshCollider)copies[c]).ToList();
                 var asphaltSet=new HashSet<Collider>(asphalt);
                 var nodeCopies=new Dictionary<RoadIntersection,RoadIntersection>();
-                foreach(var node in new[]{first.startIntersection,first.endIntersection,second.startIntersection,second.endIntersection}.Distinct())
+                var localRoadSources=crossTraffic?new[]{first,second,side}:new[]{first,second};
+                foreach(var node in localRoadSources.SelectMany(r=>new[]{r.startIntersection,r.endIntersection}).Distinct())
                 {
                     var obj=LocalObject(staging,local,node.name);obj.transform.position=node.transform.position;
                     var copy=obj.AddComponent<RoadIntersection>();copy.sectorTag=node.sectorTag;
@@ -153,7 +220,8 @@ namespace DeliveryDriver.EditorTools
                 var a=CopyRoad(first);var b=CopyRoad(second);
                 if(pair)
                     result=CheckNpcFollowingPair(source,staging,local,physics,prefab,a,b,nodeCopies[junction],
-                        forward,departForward,startT,chosenAngle,dt,asphalt,asphaltSet);
+                        forward,departForward,startT,chosenAngle,dt,asphalt,asphaltSet,
+                        crossTraffic?CopyRoad(side):null,sideForward,sideStartT,sideAngle);
                 else
                 {
                 var npc=UnityEngine.Object.Instantiate(prefab);
@@ -299,6 +367,7 @@ namespace DeliveryDriver.EditorTools
             public string name;
             public NpcCarAgent agent;
             public Rigidbody rb;
+            public SplineRoad approach;
             public WheelCollider[] wheels;
             public BoxCollider body;
             public float brake, distance, peak, tilt, clearance=float.PositiveInfinity;
@@ -310,9 +379,11 @@ namespace DeliveryDriver.EditorTools
         // are test stimuli, not a change to autonomous driving parameters.
         private static string CheckNpcFollowingPair(Scene source,Scene staging,Scene local,PhysicsScene physics,
             GameObject prefab,SplineRoad a,SplineRoad b,RoadIntersection junction,bool forward,bool departForward,
-            float startT,float angle,float dt,List<MeshCollider> asphalt,HashSet<Collider> asphaltSet)
+            float startT,float angle,float dt,List<MeshCollider> asphalt,HashSet<Collider> asphaltSet,
+            SplineRoad side=null,bool sideForward=false,float sideStartT=0f,float sideAngle=0f)
         {
             const float initialGap=18f,leadGoal=23f,followGoal=12f;
+            bool cross=side!=null;string version=cross?"V9.2d":"V9.2c";
             string phase="setup";int steps=0,holdSamples=0;
             float minGap=float.PositiveInfinity,releaseDistance=0f,heldGap=0f;
             NpcPairState lead=null,follow=null;
@@ -323,42 +394,53 @@ namespace DeliveryDriver.EditorTools
                 car.trafficWait+", junction wait steps "+car.junctionWait;
             try
             {
-                NpcPairState Spawn(string name,float t)
+                NpcPairState Spawn(string name,SplineRoad approach,float t,bool direction)
                 {
                     var obj=UnityEngine.Object.Instantiate(prefab);
                     if(obj.scene!=staging)throw new InvalidOperationException("NPC pair clone must originate in staging.");
                     SceneManager.MoveGameObjectToScene(obj,local);obj.name=name;
                     obj.transform.SetPositionAndRotation(Vector3.zero,Quaternion.identity);
                     var agent=obj.GetComponent<NpcCarAgent>();var rb=obj.GetComponent<Rigidbody>();
-                    agent.InitializeEditorPilot(a,t,forward,b);
+                    agent.InitializeEditorPilot(approach,t,direction,b);
                     var wheels=obj.GetComponentsInChildren<WheelCollider>(false);
                     var bodies=obj.GetComponentsInChildren<Collider>(false).Where(c=>c.enabled&&!c.isTrigger&&!(c is WheelCollider)).ToArray();
                     if(wheels.Length!=4||bodies.Length!=1||!(bodies[0] is BoxCollider box)||
                         box.attachedRigidbody!=rb||box.transform!=obj.transform||rb.isKinematic||
                         (obj.transform.lossyScale-Vector3.one).sqrMagnitude>.000001f)
                         throw new InvalidOperationException("Expected one root NPC body and four native wheels: "+name);
-                    var lane=a.GetLanePosition(t,forward);
+                    var lane=approach.GetLanePosition(t,direction);
                     if(!AsphaltHeight(asphalt,lane,out float surface))throw new InvalidOperationException("Missing pair spawn asphalt: "+name);
                     obj.transform.position=new Vector3(lane.x,surface+agent.GetGroundClearanceOffset(),lane.z);
                     rb.interpolation=RigidbodyInterpolation.None;
                     float brake=ReadFloat(new SerializedObject(agent),"braking");
                     if(brake<=0f)throw new InvalidOperationException("Invalid NPC brake setting.");
                     agent.SetDriveInputs(0f,brake,0f);
-                    return new NpcPairState{name=name,agent=agent,rb=rb,wheels=wheels,body=box,brake=brake,previous=obj.transform.position};
+                    return new NpcPairState{name=name,agent=agent,rb=rb,wheels=wheels,body=box,brake=brake,approach=approach,previous=obj.transform.position};
                 }
-                float followerStation=a.TToDistance(startT);
-                float leaderStation=followerStation+(forward?initialGap:-initialGap);
-                if(leaderStation<=0f||leaderStation>=a.GetTotalLength()||b.GetTotalLength()<35f)
-                    throw new InvalidOperationException("Pair route lacks bounded approach/departure distance.");
-                lead=Spawn("Pilot NPC Leader",a.DistanceToT(leaderStation));
-                follow=Spawn("Pilot NPC Follower",startT);
+                if(cross)
+                {
+                    lead=Spawn("Pilot NPC Priority",a,startT,forward);
+                    follow=Spawn("Pilot NPC Yielding",side,sideStartT,sideForward);
+                }
+                else
+                {
+                    float followerStation=a.TToDistance(startT);
+                    float leaderStation=followerStation+(forward?initialGap:-initialGap);
+                    if(leaderStation<=0f||leaderStation>=a.GetTotalLength()||b.GetTotalLength()<35f)
+                        throw new InvalidOperationException("Pair route lacks bounded approach/departure distance.");
+                    lead=Spawn("Pilot NPC Leader",a,a.DistanceToT(leaderStation),forward);
+                    follow=Spawn("Pilot NPC Follower",a,startT,forward);
+                }
                 var cars=new[]{lead,follow};
                 Physics.SyncTransforms();
                 foreach(var car in cars)car.previous=car.rb.position;
                 if(staging.rootCount!=0||source.isDirty||cars.Any(c=>c.agent.gameObject.scene!=local||
                     !physics.Equals(c.agent.gameObject.scene.GetPhysicsScene())))
                     throw new InvalidOperationException("NPC pair isolation check failed.");
-                Debug.Log("[ProceduralWorld] V9.2c NPC PAIR READY: "+a.name+" -> "+junction.name+" -> "+b.name+
+                if(cross)Debug.Log("[ProceduralWorld] V9.2d NPC JUNCTION READY: "+a.name+" and "+side.name+
+                    " -> "+junction.name+" -> "+b.name+"; turns "+angle.ToString("F1")+"/"+sideAngle.ToString("F1")+
+                    " deg; separate approaches, 9m station before junction; first actual reservation held as controlled stimulus.");
+                else Debug.Log("[ProceduralWorld] V9.2c NPC PAIR READY: "+a.name+" -> "+junction.name+" -> "+b.name+
                     "; reference turn "+angle.ToString("F1")+" deg; two existing Minivan_NPC agents, initial station gap "+
                     initialGap.ToString("F1")+" m; leader held then released, follower normal controller; no recovery or global physics.");
 
@@ -379,7 +461,7 @@ namespace DeliveryDriver.EditorTools
                     if(Vector3.Distance(pose,car.rb.position)>.001f)
                         throw new InvalidOperationException(car.name+" changed position outside physics.");
                     if(car.agent.CurrentRoad!=before)car.transitions++;
-                    if((car.agent.CurrentRoad!=a&&car.agent.CurrentRoad!=b)||car.transitions>1||
+                    if((car.agent.CurrentRoad!=car.approach&&car.agent.CurrentRoad!=b)||car.transitions>1||
                         (car.agent.CurrentRoad==b&&car.agent.IsDrivingForwardOnRoad!=departForward))
                         throw new InvalidOperationException(car.name+" left directed two-road corridor.");
                     if(car.agent.IsWaitingInTraffic)car.trafficWait++;
@@ -428,7 +510,7 @@ namespace DeliveryDriver.EditorTools
                     physics.Simulate(dt);steps++;
                     foreach(var car in cars)Sample(car,grounded);
                     minGap=Mathf.Min(minGap,Gap());
-                    if(steps%50==0&&EditorUtility.DisplayCancelableProgressBar("V9.2c isolated NPC following",
+                    if(steps%50==0&&EditorUtility.DisplayCancelableProgressBar(version+" isolated NPC pair",
                         phase+"; steps "+steps+", gap "+Gap().ToString("F2")+" m",Mathf.Clamp01(steps*dt/90f)))
                         throw new OperationCanceledException();
                 }
@@ -442,42 +524,67 @@ namespace DeliveryDriver.EditorTools
                 }
                 if(stable*dt<1f)throw new InvalidOperationException("Pair did not settle.");
                 foreach(var car in cars){car.distance=0f;car.previous=car.rb.position;}
+                if(cross)
+                {
+                    phase="acquire actual junction reservation";
+                    Step(lead);
+                    if(lead.transitions!=0||!junction.HasEditorPilotEntry(lead.agent)||junction.HasEditorPilotEntry(follow.agent))
+                        throw new InvalidOperationException("First agent did not acquire exclusive actual junction reservation.");
+                    Brake(lead);
+                }
                 Vector3 leadHeldPosition=lead.rb.position;
-                phase="approach stopped leader";
+                phase=cross?"yield to occupied junction":"approach stopped leader";
                 for(int i=0;i<Mathf.CeilToInt(25f/dt);i++)
                 {
                     Step(follow);Tick(true);
                     if(Vector3.Distance(leadHeldPosition,lead.rb.position)>.2f)
                         throw new InvalidOperationException("Held leader moved more than .20m.");
-                    if(follow.transitions!=0||follow.agent.CurrentRoad!=a)
-                        throw new InvalidOperationException("Follower passed the held leader or left its approach road.");
-                    // The wait must be from the real traffic sensor, not a
-                    // scripted follower brake or a coincidental halt.
-                    bool waiting=follow.agent.IsWaitingInTraffic&&Stopped(follow,.25f)&&
-                        follow.distance>=4f&&Gap()<initialGap-2f;
+                    if(follow.transitions!=0||follow.agent.CurrentRoad!=follow.approach)
+                        throw new InvalidOperationException("Second agent passed the held priority/lead vehicle or left its approach road.");
+                    // The wait must come from the real controller.
+                    if(cross&&(!junction.HasEditorPilotEntry(lead.agent)||junction.HasEditorPilotEntry(follow.agent)))
+                        throw new InvalidOperationException("Junction reservation exclusivity lost while priority vehicle held.");
+                    bool waiting=cross?
+                        follow.agent.IsWaitingAtIntersection&&Stopped(follow,.25f):
+                        follow.agent.IsWaitingInTraffic&&Stopped(follow,.25f)&&follow.distance>=4f&&Gap()<initialGap-2f;
                     holdSamples=waiting?holdSamples+1:0;
                     if(holdSamples*dt>=.5f){heldGap=Gap();break;}
                 }
                 if(holdSamples*dt<.5f)
-                    throw new InvalidOperationException("No sustained autonomous follower stop behind held leader.");
-                Debug.Log("[ProceduralWorld] V9.2c FOLLOWER WAIT OBSERVED: gap "+heldGap.ToString("F3")+
+                    throw new InvalidOperationException(cross?"No sustained autonomous junction yield.":"No sustained autonomous follower stop behind held leader.");
+                if(cross)Debug.Log("[ProceduralWorld] V9.2d JUNCTION YIELD OBSERVED: exclusive priority reservation, "+
+                    holdSamples+" consecutive stopped/junction-wait samples; root gap "+heldGap.ToString("F3")+" m.");
+                else Debug.Log("[ProceduralWorld] V9.2c FOLLOWER WAIT OBSERVED: gap "+heldGap.ToString("F3")+
                     " m (planar root-to-root), "+holdSamples+" consecutive stopped/traffic-wait samples; follower moved "+
                     follow.distance.ToString("F2")+" m, leader remains held.");
                 releaseDistance=follow.distance;
-                phase="release leader and traverse junction";bool leaderBraking=false,reached=false;
+                phase="release leader and traverse junction";bool leaderBraking=false,reached=false,secondAcquired=false;
                 for(int i=0;i<Mathf.CeilToInt(55f/dt);i++)
                 {
                     if(!leaderBraking)Step(lead);
-                    Step(follow);Tick(true);
+                    bool leadOwns=cross&&junction.HasEditorPilotEntry(lead.agent);
+                    bool followOwned=cross&&junction.HasEditorPilotEntry(follow.agent);
+                    int beforeFollow=follow.transitions;
+                    Step(follow);
+                    if(cross)
+                    {
+                        bool followOwns=junction.HasEditorPilotEntry(follow.agent);
+                        if(junction.HasEditorPilotEntry(lead.agent)&&followOwns)
+                            throw new InvalidOperationException("Both vehicles own the same junction.");
+                        if(followOwns)secondAcquired=true;
+                        if(follow.transitions!=beforeFollow&&(leadOwns||(!followOwned&&!followOwns)||Progress(lead)<6f))
+                            throw new InvalidOperationException("Yielding vehicle handed over without exclusive reservation or before priority vehicle cleared 6m.");
+                    }
+                    Tick(true);
                     if(!leaderBraking&&lead.transitions==1&&Progress(lead)>=leadGoal)
                     {Brake(lead);leaderBraking=true;}
                     if(follow.transitions>lead.transitions)
                         throw new InvalidOperationException("Follower transitioned before leader.");
                     if(leaderBraking&&follow.transitions==1&&Progress(follow)>=followGoal&&
-                        follow.distance-releaseDistance>=20f)
+                        follow.distance-releaseDistance>=(cross?12f:20f))
                     {reached=true;break;}
                 }
-                if(!reached||lead.transitions!=1||follow.transitions!=1)
+                if(!reached||lead.transitions!=1||follow.transitions!=1||(cross&&!secondAcquired))
                     throw new InvalidOperationException("Both agents did not reach their directed next-road targets after release.");
                 phase="native stop";foreach(var car in cars)Brake(car);stable=0;
                 for(int i=0;i<Mathf.CeilToInt(5f/dt);i++)
@@ -486,6 +593,11 @@ namespace DeliveryDriver.EditorTools
                     if(stable*dt>=.5f)break;
                 }
                 if(stable*dt<.5f)throw new InvalidOperationException("Both agents did not reach native stop.");
+                if(cross)return "[ProceduralWorld] V9.2d NPC JUNCTION PRIORITY PILOT PASS: "+source.path+
+                    "; "+steps+" steps; "+Describe(lead)+"; "+Describe(follow)+
+                    "; exclusive reservation, sustained yielding "+holdSamples+" samples, second reservation acquired after release, "+
+                    "min planar root gap "+minGap.ToString("F3")+" m, both directed transitions and native stop. "+
+                    "Controlled first reservation hold, real yielding controller; no full runtime clock/timeout, pooling, player or dead-end certification.";
                 return "[ProceduralWorld] V9.2c TWO NPC FOLLOWING PILOT PASS: "+source.path+
                     "; "+steps+" steps; "+Describe(lead)+"; "+Describe(follow)+
                     "; held gap "+heldGap.ToString("F3")+" m, min planar root gap "+minGap.ToString("F3")+
