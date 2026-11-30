@@ -215,6 +215,56 @@ namespace DeliveryDriver.EditorTools
                 throw new InvalidOperationException("Missing vehicle setting "+key);
             return p.floatValue;
         }
+        // Independent triangle/OBB separating-axis check. Positive gap is
+        // a lower bound on Euclidean separation, not exact closest distance.
+        // Includes zero-area triangles and point/edge touches; no area cutoff.
+        // Diagnostic only: never suppress a physics guard on this result.
+        private static string MeshBoxSeparationReport(MeshCollider meshCollider,Vector3 boxCenter,Vector3 half,Quaternion orientation)
+        {
+            if(meshCollider==null||meshCollider.sharedMesh==null)return "mesh unavailable";
+            var mesh=meshCollider.sharedMesh;
+            var vertices=mesh.vertices.Select(v=>Quaternion.Inverse(orientation)*(meshCollider.transform.TransformPoint(v)-boxCenter)).ToArray();
+            var indices=mesh.triangles;
+            float minimumGap=float.PositiveInfinity;
+            int nearest=-1,intersecting=0,near=0,degenerate=0,degenerateNear=0;
+            for(int i=0;i<indices.Length;i+=3)
+            {
+                Vector3 a=vertices[indices[i]],b=vertices[indices[i+1]],c=vertices[indices[i+2]];
+                Vector3 ab=b-a,bc=c-b,ca=a-c,normal=Vector3.Cross(ab,c-a);
+                bool deg=normal.sqrMagnitude<=1e-14f;
+                if(deg)degenerate++;
+                float gap=float.NegativeInfinity;
+                void Axis(Vector3 axis)
+                {
+                    float length=axis.magnitude;
+                    if(length<=1e-7f)return;
+                    axis/=length;
+                    float pa=Vector3.Dot(a,axis),pb=Vector3.Dot(b,axis),pc=Vector3.Dot(c,axis);
+                    float extent=Vector3.Dot(half,new Vector3(Mathf.Abs(axis.x),Mathf.Abs(axis.y),Mathf.Abs(axis.z)));
+                    gap=Mathf.Max(gap,Mathf.Max(Mathf.Min(pa,Mathf.Min(pb,pc))-extent,-extent-Mathf.Max(pa,Mathf.Max(pb,pc))));
+                }
+                Axis(Vector3.right);Axis(Vector3.up);Axis(Vector3.forward);Axis(normal);
+                foreach(var edge in new[]{ab,bc,ca})
+                {
+                    Axis(Vector3.Cross(edge,Vector3.right));
+                    Axis(Vector3.Cross(edge,Vector3.up));
+                    Axis(Vector3.Cross(edge,Vector3.forward));
+                }
+                if(gap<=0f)intersecting++;
+                if(gap<=.001f){near++;if(deg)degenerateNear++;}
+                if(gap<minimumGap){minimumGap=gap;nearest=i;}
+            }
+            string nearestText=nearest<0?"none":
+                (nearest/3)+" local box vertices "+vertices[indices[nearest]].ToString("F6")+"/"+
+                vertices[indices[nearest+1]].ToString("F6")+"/"+vertices[indices[nearest+2]].ToString("F6");
+            return "mesh "+mesh.name+", vertices "+vertices.Length+", triangles "+indices.Length/3+
+                ", cooking "+meshCollider.cookingOptions+", contactOffset "+meshCollider.contactOffset.ToString("F6")+
+                " m; SAT minimum max-axis signed gap "+minimumGap.ToString("F6")+
+                " m; triangles touching/intersecting "+intersecting+", within 1mm axis margin "+near+
+                ", degenerate total/near "+degenerate+"/"+degenerateNear+"; nearest "+nearestText+
+                ". Positive gap proves separation for raw triangles only; nonpositive is a candidate intersection.";
+        }
+
         // Replay the measured V9.1l collision pose without a vehicle, simulation,
         // mesh modification, or scene save. Rounded Console pose is diagnostic only.
         private const string CurbPoseDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Node 1793 Curb Contact";
@@ -319,6 +369,17 @@ namespace DeliveryDriver.EditorTools
                         triangles++;surfaceArea+=triangleArea;projectedArea+=triangleProjection;
                         if(details.Count<12)details.Add((i/3)+": "+triangleArea.ToString("F6")+" m2");
                     }
+                    var sweep=new List<string>();
+                    foreach(float margin in new[]{-.05f,-.02f,-.01f,-.005f,-.001f,0f,.001f,.005f,.01f,.02f,.05f})
+                    {
+                        Vector3 testHalf=half+Vector3.one*margin;
+                        bool overlap=Physics.OverlapBox(center,testHalf,orientation,~0,QueryTriggerInteraction.Ignore).Contains(curb);
+                        sweep.Add(margin.ToString("F3")+":"+overlap);
+                    }
+                    Debug.Log("[ProceduralWorld] V9.1n NODE 1793 CURB SEPARATION "+label+": "+
+                        MeshBoxSeparationReport(curb,center,half,orientation)+
+                        " OverlapBox half-extent margin sweep (m) "+string.Join(", ",sweep)+
+                        "; mesh bounds "+curb.bounds.ToString()+". No query margin changed in driving.");
                     Debug.Log("[ProceduralWorld] V9.1m NODE 1793 CURB POSE "+label+
                         ": root "+pose.ToString("F4")+"; rotation "+orientation.ToString("F6")+
                         "; target overlap query "+hits.Contains(curb)+"; total overlaps "+hits.Length+
@@ -614,9 +675,17 @@ namespace DeliveryDriver.EditorTools
                     if(count==contacts.Length)throw new InvalidOperationException("Body overlap query overflow.");
                     for(int i=0;i<count;i++)
                         if(contacts[i]!=body&&!wheels.Contains(contacts[i] as WheelCollider))
+                        {
+                            string detail="";
+                            if(wide&&manualTest&&stats.phase=="manual drive"&&contacts[i] is MeshCollider hitMesh)
+                            {
+                                try{detail="; V9.1n "+MeshBoxSeparationReport(hitMesh,rb.position+rb.rotation*car.center,car.size*.5f,rb.rotation);}
+                                catch(Exception ex){detail="; mesh separation diagnostic unavailable: "+ex.Message;}
+                            }
                             throw new InvalidOperationException("Body overlaps copied environment collider "+contacts[i].name+
                                 "; source "+OriginalPath(contacts[i])+"; vehicle "+rb.position.ToString("F3")+
-                                "; heading "+rb.rotation.eulerAngles.y.ToString("F2")+" deg; distance "+stats.distance.ToString("F2")+" m.");
+                                "; heading "+rb.rotation.eulerAngles.y.ToString("F2")+" deg; distance "+stats.distance.ToString("F2")+" m."+detail);
+                        }
                 }
                 void Tick(bool grounded)
                 {
@@ -694,6 +763,7 @@ namespace DeliveryDriver.EditorTools
                         Vector3 up=rb.rotation*Vector3.up,bodyForward=rb.rotation*Vector3.forward,right=rb.rotation*Vector3.right;
                         var detail=new System.Text.StringBuilder();
                         detail.Append("; V9.1i failure pose ").Append(rb.position.ToString("F4"))
+                            .Append("; exact recorded rotation ").Append(rb.rotation.ToString("F8"))
                             .Append("; heading ").Append(rb.rotation.eulerAngles.y.ToString("F2"))
                             .Append("; instantaneous speed ").Append((rb.linearVelocity.magnitude*3.6f).ToString("F3"))
                             .Append(" km/h; roll/pitch ").Append((Mathf.Atan2(right.y,up.y)*Mathf.Rad2Deg).ToString("F3"))
