@@ -21,6 +21,10 @@ namespace TrafficSystem
         public int LastFrameUnits { get; private set; }
         public double LastFrameMilliseconds { get; private set; }
         public int ProcessedFrames { get; private set; }
+        public int MaxFrameUnits { get; private set; }
+        public double MaxFrameMilliseconds { get; private set; }
+        public double CumulativeFrameMilliseconds { get; private set; }
+        public int OverSoftFrames { get; private set; }
         public int PendingCount=>pending.Count;
 
         public sealed class Ticket
@@ -106,7 +110,14 @@ namespace TrafficSystem
                 Cancel(ticket);
                 Debug.LogException(ex);
             }
-            finally{LastFrameMilliseconds=clock.Elapsed.TotalMilliseconds;}
+            finally
+            {
+                LastFrameMilliseconds=clock.Elapsed.TotalMilliseconds;
+                MaxFrameUnits=Math.Max(MaxFrameUnits,LastFrameUnits);
+                MaxFrameMilliseconds=Math.Max(MaxFrameMilliseconds,LastFrameMilliseconds);
+                CumulativeFrameMilliseconds+=LastFrameMilliseconds;
+                if(LastFrameMilliseconds>SoftMilliseconds)OverSoftFrames++;
+            }
         }
 
         private void OnDisable()
