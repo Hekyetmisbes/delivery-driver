@@ -720,6 +720,8 @@ namespace TrafficSystem
             if (enablePooling)
             {
                 ResetNpcPhysics(npc);
+                var agent = npc.GetComponent<NpcCarAgent>();
+                if (agent != null) agent.ResetForPoolReturn();
                 npc.SetActive(false);
                 npc.transform.position = GetHiddenPoolPosition();
                 npc.transform.rotation = Quaternion.identity;
