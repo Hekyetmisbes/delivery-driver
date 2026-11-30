@@ -16,7 +16,7 @@ namespace DeliveryDriver.EditorTools
         [Serializable] private sealed class SourceGapEdge
         {
             public string kind;
-            public int a,b;
+            public int a,b,sourceIndexA,sourceIndexB;
             public Vector3 opposite;
             public bool represented;
         }
@@ -24,7 +24,7 @@ namespace DeliveryDriver.EditorTools
         {
             public string node,road,targetRoad,classification;
             public Vector3 start,target;
-            public int sourceNodeId,sourceStoredDegree,connectedDegree,detachedDegree,authoredDegree;
+            public int sourceNodeId,sourceNodeIndex,sourceIdMatches,sourcePositionMatches,sourceStoredDegree,connectedDegree,detachedDegree,authoredDegree;
             public float distance,estimatedAsphaltGap,maxSampledGrade;
             public int terrainSamples,missingTerrainSamples,reservationHits,otherColliderHits,otherRoadHits;
             public List<string> obstacleNames=new List<string>();
@@ -33,7 +33,7 @@ namespace DeliveryDriver.EditorTools
         [Serializable] private sealed class SourceGapReport
         {
             public string scene,sceneSha256,repairReportSha256,checkpoint,checkpointSha256,fingerprint,limitation;
-            public int roads,findings,confirmedSourceDeadEnds,unresolved;
+            public int roads,findings,confirmedSourceDeadEnds,unresolved,sourceNodes,duplicateIdGroups,duplicateNegativeIdGroups;
             public List<SourceGapFinding> gaps=new List<SourceGapFinding>();
         }
 
@@ -109,20 +109,39 @@ namespace DeliveryDriver.EditorTools
         private static SourceGapReport AnalyzeSourceGaps(Scene scene,GameObject root,SplineRoad[] roads,RoadRepairReport repair,
             string repairPath,string checkpointPath,ProceduralWorldPlanner.PreviewSnapshot p)
         {
-            if(p.nodes==null||p.edges==null||p.detached==null||p.links==null||p.lots==null||p.parks==null||p.protectedAreas==null||
-                p.nodes.Any(n=>n==null)||p.nodes.Select(n=>n.id).Distinct().Count()!=p.nodes.Count)
-                throw new InvalidOperationException("Complete source topology required.");
+            // Capture/Restore use node-list indices as graph identity, not Node.id.
+            // Authored road proposals deliberately reuse id=-1 for distinct anchors.
+            if(p==null)throw new InvalidOperationException("Missing source checkpoint.");
+            var missing=new List<string>();
+            if(p.nodes==null)missing.Add("nodes");
+            if(p.edges==null)missing.Add("edges");
+            if(p.detached==null)missing.Add("detached");
+            if(p.links==null)missing.Add("links");
+            if(p.lots==null)missing.Add("lots");
+            if(p.parks==null)missing.Add("parks");
+            if(p.protectedAreas==null)missing.Add("protectedAreas");
+            if(missing.Count>0)throw new InvalidOperationException("Missing source topology lists: "+string.Join(", ",missing));
+            bool FinitePoint(Vector3 v)=>LandscapeFinite(v.x)&&LandscapeFinite(v.y)&&LandscapeFinite(v.z);
+            if(p.nodes.Count==0||p.edges.Count==0||p.nodes.Any(n=>n==null||!FinitePoint(n.position)||n.degree<0))
+                throw new InvalidOperationException("Invalid source node inventory.");
+            if(p.lots.Concat(p.parks).Any(x=>x==null||!InfillFinite(x.bounds))||p.protectedAreas.Any(x=>!InfillFinite(x)))
+                throw new InvalidOperationException("Invalid source reservation geometry.");
+            var duplicateIds=p.nodes.GroupBy(n=>n.id).Where(g=>g.Count()>1).ToArray();
             var groups=new[]{("connected",p.edges),("detached",p.detached),("authored",p.links)};
             var all=groups.SelectMany(g=>g.Item2.Select(e=>(kind:g.Item1,edge:e))).ToArray();
             if(all.Any(x=>x.edge==null||x.edge.a<0||x.edge.b<0||x.edge.a>=p.nodes.Count||x.edge.b>=p.nodes.Count||
-                x.edge.points==null||x.edge.points.Count<2||x.edge.points.Any(v=>!LandscapeFinite(v.x)||!LandscapeFinite(v.y)||!LandscapeFinite(v.z))))
-                throw new InvalidOperationException("Invalid source road topology.");
+                x.edge.a==x.edge.b||x.edge.points==null||x.edge.points.Count<2||x.edge.points.Any(v=>!FinitePoint(v))))
+                throw new InvalidOperationException("Invalid source road topology (edge indices or points).");
+            if(all.Any(x=>Vector3.Distance(x.edge.points[0],p.nodes[x.edge.a].position)>.001f||
+                Vector3.Distance(x.edge.points[x.edge.points.Count-1],p.nodes[x.edge.b].position)>.001f))
+                throw new InvalidOperationException("Source edge endpoint does not match its indexed node.");
             var names=roads.ToDictionary(r=>r.name,StringComparer.Ordinal);
             var roadRoot=root.transform.Find("Roads and junction visuals");
             if(roadRoot==null)throw new InvalidOperationException("Missing road root.");
             var terrain=root.GetComponentsInChildren<TerrainCollider>(false).Single();
             var report=new SourceGapReport{scene=scene.path,sceneSha256=InfillHash(scene.path),repairReportSha256=InfillHash(repairPath),
                 checkpoint=checkpointPath,checkpointSha256=InfillHash(checkpointPath),fingerprint=p.fingerprint,roads=roads.Length,
+                sourceNodes=p.nodes.Count,duplicateIdGroups=duplicateIds.Length,duplicateNegativeIdGroups=duplicateIds.Count(g=>g.Key<0),
                 limitation="Source topology comparison and hypothetical corridor screen only. No road built, no junction or traffic certification. Corridor uses conservative bounds and approximate samples."};
             var detected=FindRoadGaps(roads.OrderBy(x=>x.name,StringComparer.Ordinal).ToArray());
             if(detected.Count!=repair.gaps.Count||!detected.Select(x=>JsonUtility.ToJson(x)).SequenceEqual(repair.gaps.Select(x=>JsonUtility.ToJson(x))))
@@ -151,17 +170,23 @@ namespace DeliveryDriver.EditorTools
                 var road=names[g.road];var target=names[g.targetRoad];
                 var node=new[]{road.startIntersection,road.endIntersection}.Single(n=>n.name==g.node);
                 var finding=new SourceGapFinding{node=g.node,road=g.road,targetRoad=g.targetRoad,start=g.start,target=g.target,
-                    distance=g.centerlineDistance,estimatedAsphaltGap=g.estimatedAsphaltGap,sourceNodeId=-1,sourceStoredDegree=-1};
+                    distance=g.centerlineDistance,estimatedAsphaltGap=g.estimatedAsphaltGap,sourceNodeId=-1,sourceNodeIndex=-1,sourceStoredDegree=-1};
                 var m=Regex.Match(node.name,@"^Pilot_Node_(\d+)$");
                 if(!m.Success||g.boundaryTerminal)finding.classification="pilot_boundary_or_omitted_branch";
                 else
                 {
-                    int id=int.Parse(m.Groups[1].Value),index=p.nodes.FindIndex(n=>n.id==id);
+                    int id=int.Parse(m.Groups[1].Value);
                     finding.sourceNodeId=id;
-                    if(index<0||Vector3.Distance(p.nodes[index].position,g.start)>.05f)
+                    var idMatches=Enumerable.Range(0,p.nodes.Count).Where(i=>p.nodes[i].id==id).ToArray();
+                    var positionMatches=idMatches.Where(i=>Vector3.Distance(p.nodes[i].position,g.start)<=.05f&&
+                        Vector3.Distance(p.nodes[i].position,node.transform.position)<=.05f).ToArray();
+                    finding.sourceIdMatches=idMatches.Length;finding.sourcePositionMatches=positionMatches.Length;
+                    if(positionMatches.Length!=1)
                         finding.classification="source_node_identity_unresolved";
                     else
                     {
+                        int index=positionMatches[0];
+                        finding.sourceNodeIndex=index;
                         finding.sourceStoredDegree=p.nodes[index].degree;
                         var incident=all.Where(x=>x.edge.a==index||x.edge.b==index).ToArray();
                         finding.connectedDegree=incident.Count(x=>x.kind=="connected");
@@ -174,7 +199,7 @@ namespace DeliveryDriver.EditorTools
                                 var ids=RoadIds(r.name);
                                 return Pair(e,ids[0],ids[1])&&
                                     (r.startIntersection==node||r.endIntersection==node);});
-                            finding.incidentEdges.Add(new SourceGapEdge{kind=x.kind,a=a,b=b,
+                            finding.incidentEdges.Add(new SourceGapEdge{kind=x.kind,a=a,b=b,sourceIndexA=e.a,sourceIndexB=e.b,
                                 opposite=p.nodes[e.a==index?e.b:e.a].position,represented=represented});
                         }
                         var ids=RoadIds(road.name);var targetIds=RoadIds(target.name);
@@ -273,7 +298,9 @@ namespace DeliveryDriver.EditorTools
                     throw new InvalidOperationException("Source changed during road-gap review.");
                 File.WriteAllText(output,JsonUtility.ToJson(result,true));AssetDatabase.ImportAsset(output);
                 Debug.Log("[ProceduralWorld] V9.1b SOURCE ROAD GAP REVIEW "+(result.unresolved==0?"COMPLETE: ":"UNRESOLVED: ")+output+
-                    "; "+string.Join(" | ",result.gaps.Select(g=>g.node+" "+g.classification+" source degree "+g.connectedDegree+
+                    "; source nodes "+result.sourceNodes+", duplicate ID groups "+result.duplicateIdGroups+" (negative "+result.duplicateNegativeIdGroups+"); "+
+                    string.Join(" | ",result.gaps.Select(g=>g.node+" "+g.classification+" index "+g.sourceNodeIndex+" ID/position matches "+
+                    g.sourceIdMatches+"/"+g.sourcePositionMatches+" source degree "+g.connectedDegree+
                     "/"+g.detachedDegree+"/"+g.authoredDegree+", corridor reservation/collider/other road "+g.reservationHits+"/"+g.otherColliderHits+"/"+g.otherRoadHits+
                     ", sampled grade "+(g.maxSampledGrade*100).ToString("F2")+"%"))+
                     "; no road added, source unchanged. Full Generate locked.");
