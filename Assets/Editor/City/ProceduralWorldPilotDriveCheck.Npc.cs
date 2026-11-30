@@ -826,7 +826,7 @@ namespace DeliveryDriver.EditorTools
             List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick,
             bool executeAgent=false,SplineRoad continuation=null,bool traverseReturnJunction=false)
         {
-            const float margin=.20f;
+            const float margin=.20f, goalError=.60f, goalHeading=10f;
             var settings=new SerializedObject(agent);
             float maxSteer=ReadFloat(settings,"maxSteerAngle");
             if(!TrafficFinite(maxSteer)||maxSteer<10f||maxSteer>55f||wheels.Length!=4||
