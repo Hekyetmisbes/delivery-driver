@@ -1,0 +1,123 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace TrafficSystem
+{
+    /// <summary>
+    /// Opt-in main-thread scheduler for guarded turnaround geometry only.
+    /// One shared slice per Unity Update frame, round-robin across requests.
+    /// No runtime auto-installation, drive ownership or maneuver approval.
+    /// </summary>
+    public sealed class NpcTurnaroundPlanningScheduler : MonoBehaviour
+    {
+        public const int WorkBudget=32;
+        public const double SoftMilliseconds=2.0;
+        public const int Capacity=16;
+        private static NpcTurnaroundPlanningScheduler owner;
+        private readonly List<Ticket> pending=new List<Ticket>();
+        private readonly List<Ticket> owned=new List<Ticket>();
+        public int LastProcessedFrame { get; private set; }=-1;
+        public int LastFrameUnits { get; private set; }
+        public double LastFrameMilliseconds { get; private set; }
+        public int ProcessedFrames { get; private set; }
+        public int PendingCount=>pending.Count;
+
+        public sealed class Ticket
+        {
+            internal NpcCarAgent Agent;
+            internal NpcTurnaroundPlanningSession Session;
+            public bool Finished { get; internal set; }
+            public bool Cancelled { get; internal set; }
+            public int Slices { get; internal set; }
+            public int LastSliceFrame { get; internal set; }=-1;
+            public long WorkUnits=>Session.WorkUnits;
+
+            public bool TryGetResult(out NpcTurnaroundGeometry.SearchResult result)
+            {
+                result=null;
+                if(Cancelled||!Finished)return false;
+                if(Session.TryGetResult(out result))return true;
+                if(Session.IsInvalidated)Cancelled=true;
+                return false;
+            }
+        }
+
+        private void OnEnable()
+        {
+            if(owner!=null&&owner!=this)
+            {
+                Debug.LogError("Only one active NPC turnaround planning scheduler is supported.");
+                enabled=false;
+                return;
+            }
+            owner=this;
+        }
+
+        // Request creation is explicit. Caller owns provisioning the correct
+        // surface source; completed tickets must be released using Cancel.
+        public Ticket Enqueue(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
+            BoxCollider body,WheelCollider[] wheels)
+        {
+            if(!Application.isPlaying||!isActiveAndEnabled||owner!=this)
+                throw new InvalidOperationException("An active Play Mode planning scheduler is required.");
+            if(owned.Count>=Capacity||owned.Exists(t=>t.Agent==agent))
+                throw new InvalidOperationException("Planning queue full or duplicate vehicle request.");
+            var ticket=new Ticket{Agent=agent,Session=NpcTurnaroundPlanningSession.Begin(agent,source,body,wheels)};
+            owned.Add(ticket);pending.Add(ticket);
+            return ticket;
+        }
+
+        public void Cancel(Ticket ticket)
+        {
+            if(ticket==null||!owned.Remove(ticket))return;
+            pending.Remove(ticket);
+            ticket.Session.Dispose();
+            ticket.Cancelled=true;
+        }
+
+        private void Update()
+        {
+            if(owner!=this||pending.Count==0||LastProcessedFrame==Time.frameCount)return;
+            LastProcessedFrame=Time.frameCount;
+            ProcessedFrames++;
+            LastFrameUnits=0;
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            var ticket=pending[0];pending.RemoveAt(0);
+            try
+            {
+                LastFrameUnits=ticket.Session.Advance(WorkBudget,SoftMilliseconds);
+                ticket.Slices++;
+                ticket.LastSliceFrame=LastProcessedFrame;
+                if(ticket.Session.IsInvalidated)
+                {
+                    Cancel(ticket);
+                    return;
+                }
+                if(ticket.Session.TryGetResult(out _))
+                    ticket.Finished=true;
+                else if(ticket.Session.IsInvalidated)
+                    Cancel(ticket);
+                else
+                    pending.Add(ticket);
+            }
+            catch(Exception ex)
+            {
+                Cancel(ticket);
+                Debug.LogException(ex);
+            }
+            finally{LastFrameMilliseconds=clock.Elapsed.TotalMilliseconds;}
+        }
+
+        private void OnDisable()
+        {
+            foreach(var ticket in owned)
+            {
+                ticket.Session.Dispose();
+                ticket.Cancelled=true;
+            }
+            pending.Clear();owned.Clear();
+            if(owner==this)owner=null;
+        }
+    }
+}
