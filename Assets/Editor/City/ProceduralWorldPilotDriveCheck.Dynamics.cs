@@ -406,6 +406,11 @@ namespace DeliveryDriver.EditorTools
         private const string DynamicsDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan Dynamics";
         private const string ComDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan COM Candidate";
         private const string KeyboardDiagnosticMenu="Tools/Delivery Driver/City/Verify Wide Minivan Keyboard Handling";
+        private const string SuspensionDiagnosticMenu="Tools/Delivery Driver/City/Verify Wide Minivan Suspension Candidate";
+        [MenuItem(SuspensionDiagnosticMenu,false,27)]
+        private static void VerifyWideSuspensionCandidate()=>RunFlatDynamicsDiagnostic(false,true,true);
+        [MenuItem(SuspensionDiagnosticMenu,true)]
+        private static bool CanVerifyWideSuspensionCandidate()=>CanDiagnoseWideDynamics();
         [MenuItem(KeyboardDiagnosticMenu,false,26)]
         private static void VerifyWideKeyboardHandling()=>RunFlatDynamicsDiagnostic(false,true);
         [MenuItem(KeyboardDiagnosticMenu,true)]
@@ -417,9 +422,9 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(ComDiagnosticMenu,true)]
         private static bool CanDiagnoseWideComCandidate()=>CanDiagnoseWideDynamics();
 
-        private static void RunFlatDynamicsDiagnostic(bool candidateCom,bool keyboardProfile=false)
+        private static void RunFlatDynamicsDiagnostic(bool candidateCom,bool keyboardProfile=false,bool suspensionCandidate=false)
         {
-            string version=keyboardProfile?"V9.1r":candidateCom?"V9.1k":"V9.1l";
+            string version=suspensionCandidate?"V9.1s":keyboardProfile?"V9.1r":candidateCom?"V9.1k":"V9.1l";
             try
             {
                 var source=SceneManager.GetActiveScene();
@@ -439,9 +444,10 @@ namespace DeliveryDriver.EditorTools
                 Debug.Log("[ProceduralWorld] "+version+" FLAT DYNAMICS DIAGNOSTIC START: four fresh native-wheel rigs, "+
                     (keyboardProfile?"20 km/h left/right turns and 40/65 km/h assisted slalom with gas held, release and brake; same default optional turn assist as interactive wide driving. ":"40/65 km/h, straight/coast versus slalom, then brake. ")+
                     (candidateCom?"Explicit COM candidate override: local y=0.35m. ":"Current serialized prefab COM; historical V9.1j baseline recorded in DEV_LOG. ")+
+                    (suspensionCandidate?"Temporary native spring target .30 instead of serialized .50; no prefab or guard edits. ":"")+
                     "Synthetic flat surface only; no city driving certification.");
                 for(int caseIndex=0;caseIndex<4;caseIndex++)
-                    RunIsolatedDynamics(source,root,car,null,asphalt,false,true,true,verify,caseIndex,candidateCom,keyboardProfile);
+                    RunIsolatedDynamics(source,root,car,null,asphalt,false,true,true,verify,caseIndex,candidateCom,keyboardProfile,suspensionCandidate);
                 verify();
                 Debug.Log("[ProceduralWorld] "+version+" FLAT DYNAMICS DIAGNOSTIC COMPLETE: four cases reported; inspect individual outcomes. Temporary scenes closed; source unchanged; Full Generate locked. Not a blanket PASS.");
             }
@@ -452,9 +458,11 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(DynamicsDiagnosticMenu,true)]
         private static bool CanDiagnoseWideDynamics()=>CanRun()&&!PilotManualDriveWindow.HasLiveSession;
 
-        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null,int diagnosticCase=-1,bool candidateCom=false,bool keyboardDiagnostic=false)
+        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null,int diagnosticCase=-1,bool candidateCom=false,bool keyboardDiagnostic=false,bool suspensionCandidate=false)
         {
             bool diagnostic=diagnosticCase>=0;
+            if(suspensionCandidate&&(!keyboardDiagnostic||!diagnostic||candidateCom))
+                throw new InvalidOperationException("Suspension candidate is restricted to the current-COM keyboard flat diagnostic.");
             bool balancedKeyboard=wide&&manualTest&&(!diagnostic||keyboardDiagnostic);
             if(keyboardDiagnostic&&(!diagnostic||candidateCom))
                 throw new InvalidOperationException("Keyboard verification requires current prefab COM and flat diagnostic.");
@@ -504,6 +512,16 @@ namespace DeliveryDriver.EditorTools
                 throw new InvalidOperationException("Invalid native test drivetrain settings.");
             var originalWheels=new[]{controller.frontLeftCollider,controller.frontRightCollider,
                 controller.rearLeftCollider,controller.rearRightCollider};
+            // Physical spring equilibrium experiment, not an arbitrary
+            // upward pose offset or smaller collision envelope. Preserve the
+            // original target array and every other serialized wheel setting.
+            float[] appliedTargets=car.target;
+            if(suspensionCandidate)
+            {
+                if(car.target.Any(t=>Mathf.Abs(t-.5f)>.0001f)||car.travel.Any(t=>Mathf.Abs(t-.3f)>.0001f))
+                    throw new InvalidOperationException("Expected original .50 target and .30m travel on all four Minivan wheels.");
+                appliedTargets=Enumerable.Repeat(.30f,4).ToArray();
+            }
             var stats=new DynamicStats();Scene staging=default,local=default;
             string result=null;bool sessionTransferred=false;Mesh diagnosticMesh=null;
             try
@@ -559,7 +577,7 @@ namespace DeliveryDriver.EditorTools
                     if(!AsphaltHeight(asphalt,pos,out surface[i]))
                         throw new InvalidOperationException("Copied asphalt missing under starting wheel "+i);
                 }
-                if(!TryPilotSuspensionPose(surface,car.compressedContact,car.travel,car.target,out float nominal,out _,out _))
+                if(!TryPilotSuspensionPose(surface,car.compressedContact,car.travel,appliedTargets,out float nominal,out _,out _))
                     throw new InvalidOperationException("No nominal starting suspension pose.");
                 var vehicle=LocalObject(staging,local,"Minivan native physics test rig");
                 vehicle.layer=prefab.layer;
@@ -582,7 +600,10 @@ namespace DeliveryDriver.EditorTools
                     wheel.transform.localPosition=position;
                     var wc=wheel.AddComponent<WheelCollider>();
                     wc.center=original.center;wc.radius=original.radius;wc.mass=original.mass;
-                    wc.suspensionDistance=original.suspensionDistance;wc.suspensionSpring=original.suspensionSpring;
+                    wc.suspensionDistance=original.suspensionDistance;
+                    var spring=original.suspensionSpring;
+                    if(suspensionCandidate)spring.targetPosition=appliedTargets[i];
+                    wc.suspensionSpring=spring;
                     wc.forceAppPointDistance=original.forceAppPointDistance;wc.wheelDampingRate=original.wheelDampingRate;
                     wc.forwardFriction=original.forwardFriction;wc.sidewaysFriction=original.sidewaysFriction;
                     CopyCommon(original,wc);wheels[i]=wc;
@@ -922,16 +943,20 @@ namespace DeliveryDriver.EditorTools
                         bool slalom=keyboardDiagnostic?!keyboardTurn:diagnosticCase%2==1;
                         string label=keyboardDiagnostic?(keyboardTurn?(diagnosticCase==0?"TURN_LEFT_20":"TURN_RIGHT_20"):
                             "ASSISTED_SLALOM_BRAKE_"+targetKmh.ToString("F0")):(slalom?"SLALOM_BRAKE":"STRAIGHT_BRAKE")+"_"+targetKmh.ToString("F0");
-                        string diagnosticVersion=keyboardDiagnostic?"V9.1r":candidateCom?"V9.1k":"V9.1l";
+                        string diagnosticVersion=suspensionCandidate?"V9.1s":keyboardDiagnostic?"V9.1r":candidateCom?"V9.1k":"V9.1l";
                         string comReport="; prefab COM "+centerOfMass.vector3Value.ToString("F4")+
                             "; applied COM "+rb.centerOfMass.ToString("F4")+
                             "; settled world COM "+rb.worldCenterOfMass.ToString("F4")+
-                            "; settled COM above flat asphalt "+(rb.worldCenterOfMass.y-.15f).ToString("F6")+" m";
+                            "; settled COM above flat asphalt "+(rb.worldCenterOfMass.y-.15f).ToString("F6")+" m"+
+                            "; prefab suspension targets "+string.Join("/",car.target.Select(t=>t.ToString("F3")))+
+                            "; actual suspension targets "+string.Join("/",wheels.Select(w=>w.suspensionSpring.targetPosition.ToString("F3")))+
+                            "; settled raw extensions "+string.Join("/",wheels.Select(w=>w.GetGroundHit(out WheelHit hit)?
+                                CarController.GetRawSuspensionExtension(w,hit.point).ToString("F6"):"ungrounded"));
                         string stage="acceleration";
                         float stageMin=float.PositiveInfinity,stageStart=stats.distance,diagnosticBrakingStart=-1f;
                         var stageReports=new List<string>();
                         int diagnosticSteps=0;
-                        float keyboardYawDelta=0f,keyboardReleaseAngle=0f,keyboardSpeedBefore=0f,keyboardSpeedAfter=0f;
+                        float keyboardYawDelta=float.NaN,keyboardReleaseAngle=float.NaN,keyboardSpeedBefore=float.NaN,keyboardSpeedAfter=float.NaN;
                         float lastGas=0f,lastSteer=0f;bool lastBrake=false;
                         void MeasureStep(float gas,float steer,bool braking)
                         {
@@ -951,6 +976,7 @@ namespace DeliveryDriver.EditorTools
                         {
                             RecordStage();stage=name;stageMin=float.PositiveInfinity;stageStart=stats.distance;
                         }
+                        string Measurement(float value)=>float.IsNaN(value)?"unmeasured":value.ToString("F3");
                         string outcome="COMPLETE";
                         string reason="";
                         try
@@ -1006,9 +1032,9 @@ namespace DeliveryDriver.EditorTools
                             outcome="STOPPED";reason="; failed phase "+stage+"; "+ex.Message;
                         }
                         Debug.Log("[ProceduralWorld] "+diagnosticVersion+" FLAT DYNAMICS CASE "+outcome+": "+label+"; "+stats.Summary()+comReport+
-                            (keyboardDiagnostic?"; signed maneuver heading change "+keyboardYawDelta.ToString("F3")+
-                                " deg; maneuver speed before/after "+keyboardSpeedBefore.ToString("F3")+"/"+keyboardSpeedAfter.ToString("F3")+
-                                " km/h; assist brake steps "+assistBrakeSteps+"; post-release front angle "+keyboardReleaseAngle.ToString("F3")+" deg":"")+
+                            (keyboardDiagnostic?"; signed maneuver heading change "+Measurement(keyboardYawDelta)+
+                                " deg; maneuver speed before/after "+Measurement(keyboardSpeedBefore)+"/"+Measurement(keyboardSpeedAfter)+
+                                " km/h; assist brake steps "+assistBrakeSteps+"; post-release front angle "+Measurement(keyboardReleaseAngle)+" deg":"")+
                             "; settled clearance "+stats.settledClearance.ToString("F6")+" m; braking distance "+
                             (diagnosticBrakingStart<0f?"not reached":(stats.distance-diagnosticBrakingStart).ToString("F3")+" m")+
                             "; completed phase snapshots: "+string.Join(" | ",stageReports)+
