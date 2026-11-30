@@ -366,9 +366,21 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundClearanceMenu,true)]
         private static bool CanRunWideNpcTurnaroundClearance()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundBudgetMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Budget Pilot";
+        [MenuItem(NpcTurnaroundBudgetMenu,false,40)]
+        private static void RunWideNpcTurnaroundBudget()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true,turnaroundBudget:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e4c TURNAROUND BUDGET CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e4c TURNAROUND BUDGET STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundBudgetMenu,true)]
+        private static bool CanRunWideNpcTurnaroundBudget()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
             bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false,bool terminalRecovery=false,
-            bool turnaroundClearance=false)
+            bool turnaroundClearance=false,bool turnaroundBudget=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -784,7 +796,7 @@ namespace DeliveryDriver.EditorTools
                     {
                         Debug.Log(result);
                         result=AuditTerminalTurnaroundGeometry(source,physics,agent,rb,body,wheels,a,forward,asphalt,remaining,
-                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation,turnaroundJunction,turnaroundClearance);
+                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation,turnaroundJunction,turnaroundClearance,turnaroundBudget);
                         if(turnaroundPhysical)
                             result+="; total "+stepsTaken+" physics steps including approach, total traveled "+distance.ToString("F2")+
                                 " m, asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum clearance "+
@@ -832,12 +844,91 @@ namespace DeliveryDriver.EditorTools
             if(result!=null)Debug.Log(result+" Temporary scenes closed; source unchanged. Full Generate locked.");
         }
 
+        private static string VerifyTurnaroundBudget(Scene source,NpcCarAgent agent,Rigidbody rb,SplineRoad road,bool forward,
+            Vector3 start,Vector3 heading,float wheelbase,float rearX,float rearZ,float maxSteer,float remaining,
+            NpcTurnaroundClearance clearance,NpcTurnaroundGeometry.SearchResult baseline,int baselineCalls,double syncMilliseconds)
+        {
+            const int unitBudget=32;
+            const double timeBudget=2.0;
+            var heldRotation=rb.rotation;var heldVelocity=rb.linearVelocity;var heldAngular=rb.angularVelocity;
+            int cancelledCalls=0;
+            var cancelled=NpcTurnaroundGeometry.BeginSearch(road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
+                (rear,yaw)=>{cancelledCalls++;return clearance.CheckPose(rear,yaw);});
+            using(cancelled)
+            {
+                int cancelSlices=0;
+                while(cancelledCalls==0&&!cancelled.IsComplete&&cancelSlices++<10000)
+                {
+                    cancelled.Advance(unitBudget,timeBudget);
+                    if(cancelled.Result!=null)throw new InvalidOperationException("Partial search published a result.");
+                }
+                if(cancelledCalls==0||cancelled.IsComplete)
+                    throw new InvalidOperationException("Cancellation probe did not reach real clearance before completion.");
+            }
+            long cancelledUnits=cancelled.WorkUnits;int callsBeforeCancel=cancelledCalls;
+            bool advanceRejected=false;
+            try{cancelled.Advance(unitBudget,timeBudget);}
+            catch(InvalidOperationException){advanceRejected=true;}
+            if(!cancelled.IsCancelled||cancelled.IsComplete||cancelled.Result!=null||!advanceRejected||
+                cancelled.WorkUnits!=cancelledUnits||cancelledCalls!=callsBeforeCancel)
+                throw new InvalidOperationException("Cancelled search published a plan or continued work.");
+            Debug.Log("[ProceduralWorld] V9.2e4c SEARCH CANCELLATION PASS: "+cancelledUnits+
+                " work units, "+cancelledCalls+" real clearance calls; no partial result or further work.");
+
+            int slicedCalls=0,slices=0,maxUnits=0,overBudgetSlices=0;
+            double cumulativeMs=0,maxSliceMs=0;
+            long expectedUnits=(long)baseline.Total+baselineCalls;
+            using(var sliced=NpcTurnaroundGeometry.BeginSearch(road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
+                (rear,yaw)=>{slicedCalls++;return clearance.CheckPose(rear,yaw);}))
+            {
+                while(!sliced.IsComplete)
+                {
+                    if(++slices>100000)throw new InvalidOperationException("Budget search slice limit exceeded.");
+                    long before=sliced.WorkUnits;
+                    int units=sliced.Advance(unitBudget,timeBudget);
+                    if(units<0||units>unitBudget||sliced.WorkUnits-before!=units||
+                        (!sliced.IsComplete&&(units==0||sliced.Result!=null)))
+                        throw new InvalidOperationException("Search work budget or result publication invariant failed.");
+                    maxUnits=Mathf.Max(maxUnits,units);
+                    double sliceMs=sliced.LastSliceMilliseconds;
+                    cumulativeMs+=sliceMs;maxSliceMs=Math.Max(maxSliceMs,sliceMs);
+                    if(sliceMs>timeBudget)overBudgetSlices++;
+                    if(slices%25==0&&EditorUtility.DisplayCancelableProgressBar("V9.2e4c cooperative geometry",
+                        "Work "+sliced.WorkUnits+"/"+expectedUnits,Mathf.Clamp01(sliced.WorkUnits/(float)expectedUnits)))
+                        throw new OperationCanceledException();
+                }
+                var measured=sliced.Result;
+                if(slices<2||sliced.WorkUnits!=expectedUnits||slicedCalls!=baselineCalls||
+                    measured.Total!=baseline.Total||measured.GoalRejected!=baseline.GoalRejected||
+                    measured.AsphaltRejected!=baseline.AsphaltRejected||measured.OverlapRejected!=baseline.OverlapRejected||
+                    measured.Passed!=baseline.Passed||measured.Steer!=baseline.Steer||measured.Side!=baseline.Side||
+                    measured.Angles==null||!measured.Angles.SequenceEqual(baseline.Angles)||
+                    Mathf.Abs(measured.Length-baseline.Length)>.0001f||
+                    Mathf.Abs(measured.GoalError-baseline.GoalError)>.0001f||
+                    Mathf.Abs(measured.HeadingError-baseline.HeadingError)>.0001f)
+                    throw new InvalidOperationException("Sliced search differs from synchronous baseline.");
+                if(Vector3.Distance(start,rb.position)>.001f||Quaternion.Angle(heldRotation,rb.rotation)>.05f||
+                    Vector3.Distance(heldVelocity,rb.linearVelocity)>.001f||Vector3.Distance(heldAngular,rb.angularVelocity)>.001f||
+                    agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward||
+                    !agent.IsWaitingForTurnaround||agent.EditorPilotRouteCount!=2||agent.IsControlledExternally)
+                    throw new InvalidOperationException("Sliced search altered settled vehicle or route.");
+                return "[ProceduralWorld] V9.2e4c NPC TURNAROUND BUDGET PILOT PASS: "+source.path+
+                    "; "+measured.Total+" candidates/"+measured.Passed+" accepted, "+slicedCalls+" clearance calls, "+
+                    sliced.WorkUnits+" work units, "+slices+" slices, max "+maxUnits+"/"+unitBudget+
+                    " work units per slice; synchronous "+syncMilliseconds.ToString("F3")+" ms, sliced cumulative "+
+                    cumulativeMs.ToString("F3")+" ms, max slice "+maxSliceMs.ToString("F3")+
+                    " ms, "+overBudgetSlices+" slices above "+timeBudget.ToString("F1")+
+                    " ms soft target; identical selected geometry, cancellation passed, no partial result or vehicle/route mutation; "+
+                    "Edit Mode consecutive slices, not frame scheduling or runtime performance certification.";
+            }
+        }
+
         // Geometry only: do not move the settled Rigidbody, alter its route,
         // issue wheel inputs or interpret a sampled path as physical proof.
         private static string AuditTerminalTurnaroundGeometry(Scene source,PhysicsScene physics,NpcCarAgent agent,
             Rigidbody rb,BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,
             List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick,
-            bool executeAgent=false,SplineRoad continuation=null,bool traverseReturnJunction=false,bool testClearance=false)
+            bool executeAgent=false,SplineRoad continuation=null,bool traverseReturnJunction=false,bool testClearance=false,bool testBudget=false)
         {
             const float goalError=.60f, goalHeading=10f;
             var settings=new SerializedObject(agent);
@@ -885,14 +976,18 @@ namespace DeliveryDriver.EditorTools
             {
                 NpcTurnaroundGeometry.AdvanceRearAxle(heading,right,rear,yaw,signedDistance,curvature,out nextRear,out nextYaw);
             }
-            int CheckPose(Vector3 rear,float yaw)=>clearance.CheckPose(rear,yaw);
+            int clearanceCalls=0;
+            int CheckPose(Vector3 rear,float yaw){clearanceCalls++;return clearance.CheckPose(rear,yaw);}
+            var baselineClock=System.Diagnostics.Stopwatch.StartNew();
             var search=NpcTurnaroundGeometry.Search(road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
                 CheckPose,(totalSoFar,accepted)=>
                 {
-                    if(EditorUtility.DisplayCancelableProgressBar("V9.2e4a shared terminal geometry",
+                    if(!testBudget&&EditorUtility.DisplayCancelableProgressBar("V9.2e4a shared terminal geometry",
                         "Candidates "+totalSoFar+", accepted "+accepted,Mathf.Clamp01(totalSoFar/5000f)))
                         throw new OperationCanceledException();
                 });
+            baselineClock.Stop();
+            int baselineClearanceCalls=clearanceCalls;
             int total=search.Total,goalRejected=search.GoalRejected,asphaltRejected=search.AsphaltRejected,
                 overlapRejected=search.OverlapRejected,passed=search.Passed;
             float best=search.Length,bestGoal=search.GoalError,bestHeading=search.HeadingError,bestSteer=search.Steer;
@@ -912,6 +1007,14 @@ namespace DeliveryDriver.EditorTools
                     "CANDIDATE FOUND: "+bestDescription+", total length "+best.ToString("F3")+
                     " m, lane error "+bestGoal.ToString("F3")+" m, heading error "+bestHeading.ToString("F2")+" deg.")+
                 " Geometry only; no wheel-driven turnaround, no runtime enablement, no scene mutation.";
+            if(testBudget)
+            {
+                if(executePhysical||testClearance||search.Angles==null||search.Passed<=0)
+                    throw new InvalidOperationException("Expected valid stationary budget baseline.");
+                Debug.Log(geometryResult);
+                return VerifyTurnaroundBudget(source,agent,rb,road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
+                    clearance,search,baselineClearanceCalls,baselineClock.Elapsed.TotalMilliseconds);
+            }
             if(testClearance)
             {
                 if(executePhysical||bestAngles==null||passed<=0||CheckPose(initialRear,0f)!=0)
