@@ -31,6 +31,7 @@ namespace TrafficSystem
             public string Description { get; internal set; }
         }
 
+        private const float SampleStep=.20f;
         private static bool Finite(float value)=>!float.IsNaN(value)&&!float.IsInfinity(value);
         private static Vector2 XZ(Vector3 value)=>new Vector2(value.x,value.z);
 
@@ -43,6 +44,41 @@ namespace TrafficSystem
             else
                 nextRear=rear+heading*((Mathf.Sin(nextYaw)-Mathf.Sin(yaw))/curvature)+
                     right*((Mathf.Cos(yaw)-Mathf.Cos(nextYaw))/curvature);
+        }
+
+        // Recheck only the selected candidate, with the same arc math and
+        // sample density as search. Current occupancy snapshot, not prediction.
+        internal static bool RecheckSelected(SearchResult plan,Vector3 start,Vector3 heading,
+            float wheelbase,float rearX,float rearZ,Func<Vector3,float,int> checkPose,
+            out int samplesChecked,out int rejection)
+        {
+            samplesChecked=0;rejection=0;
+            if(plan==null||plan.Passed<=0||plan.Angles==null||plan.Angles.Length!=3||
+                !Finite(plan.Steer)||plan.Steer<=0f||(plan.Side!=1&&plan.Side!=-1))
+                return false;
+            Vector3 right=Vector3.Cross(Vector3.up,heading);
+            Vector3 rear=start+right*rearX+heading*rearZ;
+            float yaw=0f,k=Mathf.Tan(plan.Steer*Mathf.Deg2Rad)/wheelbase;
+            if(!Finite(k)||k<=0f)return false;
+            for(int i=0;i<3;i++)
+            {
+                float sign=i==1?-1f:1f;
+                float dist=plan.Angles[i]*Mathf.Deg2Rad/k*sign;
+                if(!Finite(dist)||plan.Angles[i]<0f||plan.Angles[i]>180f)return false;
+                int samples=Mathf.Max(1,Mathf.CeilToInt(Mathf.Abs(dist)/SampleStep));
+                for(int j=0;j<=samples;j++)
+                {
+                    AdvanceRearAxle(heading,right,rear,yaw,dist*j/samples,k*plan.Side*sign,
+                        out Vector3 sampleRear,out float sampleYaw);
+                    samplesChecked++;
+                    rejection=checkPose(sampleRear,sampleYaw);
+                    if(rejection!=0)return false;
+                }
+                AdvanceRearAxle(heading,right,rear,yaw,dist,k*plan.Side*sign,
+                    out Vector3 nr,out float ny);
+                rear=nr;yaw=ny;
+            }
+            return true;
         }
 
         // Cooperative, main-thread search. A work unit is one endpoint
@@ -144,7 +180,7 @@ namespace TrafficSystem
             float wheelbase,float rearX,float rearZ,float maxSteer,float remaining,
             Func<Vector3,float,int> CheckPose,Action<int,int> progress,Action<SearchResult> finish)
         {
-            const float sampleStep=.20f, goalError=.60f, goalHeading=10f;
+            const float goalError=.60f, goalHeading=10f;
             if(road==null||!road.IsUsable||CheckPose==null||!Finite(wheelbase)||wheelbase<=.5f||
                 !Finite(rearX)||Mathf.Abs(rearX)>.15f||!Finite(rearZ)||!Finite(maxSteer)||
                 maxSteer<10f||maxSteer>55f||!Finite(remaining)||remaining<0f||
@@ -199,7 +235,7 @@ namespace TrafficSystem
                 for(int i=0;i<3;i++)
                 {
                     float dist=angles[i]*Mathf.Deg2Rad/k*signed[i];
-                    int samples=Mathf.Max(1,Mathf.CeilToInt(Mathf.Abs(dist)/sampleStep));
+                    int samples=Mathf.Max(1,Mathf.CeilToInt(Mathf.Abs(dist)/SampleStep));
                     for(int j=0;j<=samples;j++)
                     {
                         Pose(rear,yaw,dist*j/samples,k*side*signed[i],out Vector3 sampleRear,out float sampleYaw);
@@ -334,14 +370,17 @@ namespace TrafficSystem
     {
         private readonly NpcTurnaroundGeometry.SearchSession search;
         private readonly Func<bool> valid;
+        private readonly NpcTurnaroundClearance clearance;
+        private readonly Vector3 start,heading;
         private bool disposed;
         public bool IsInvalidated { get; private set; }
         public long WorkUnits => search.WorkUnits;
         public double LastSliceMilliseconds { get; private set; }
 
-        private NpcTurnaroundPlanningSession(NpcTurnaroundGeometry.SearchSession search,Func<bool> valid)
+        private NpcTurnaroundPlanningSession(NpcTurnaroundGeometry.SearchSession search,Func<bool> valid,
+            NpcTurnaroundClearance clearance,Vector3 start,Vector3 heading)
         {
-            this.search=search;this.valid=valid;
+            this.search=search;this.valid=valid;this.clearance=clearance;this.start=start;this.heading=heading;
         }
 
         public static NpcTurnaroundPlanningSession Begin(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
@@ -394,7 +433,7 @@ namespace TrafficSystem
             if(!Valid())throw new InvalidOperationException("Turnaround planning input changed during capture.");
             var work=NpcTurnaroundGeometry.BeginSearch(road,forward,start,heading,clearance.Wheelbase,
                 clearance.RearX,clearance.RearZ,agent.TurnaroundPlanningMaxSteer,remaining,clearance.CheckPose);
-            return new NpcTurnaroundPlanningSession(work,Valid);
+            return new NpcTurnaroundPlanningSession(work,Valid,clearance,start,heading);
         }
 
         private bool CheckCurrent()
@@ -437,8 +476,40 @@ namespace TrafficSystem
         {
             result=null;
             if(!CheckCurrent()||!search.IsComplete)return false;
-            result=search.Result;
+            var original=search.Result;
+            // Do not let a consumer mutate the internal selected angle array.
+            result=new NpcTurnaroundGeometry.SearchResult
+            {
+                Total=original.Total,GoalRejected=original.GoalRejected,AsphaltRejected=original.AsphaltRejected,
+                OverlapRejected=original.OverlapRejected,Passed=original.Passed,Length=original.Length,
+                GoalError=original.GoalError,HeadingError=original.HeadingError,Steer=original.Steer,
+                Side=original.Side,Angles=original.Angles==null?null:(float[])original.Angles.Clone(),
+                Description=original.Description
+            };
             return true;
+        }
+
+        // Synchronous selected-path snapshot only; call immediately before
+        // any future authorization, after caller synchronizes physics poses.
+        // Failure permanently invalidates this session. Success does not
+        // reserve space or authorize movement; moving occupancy needs a guard.
+        public bool TryRevalidateSelected(out int samplesChecked,out int rejection)
+        {
+            samplesChecked=0;rejection=0;
+            try
+            {
+                if(!CheckCurrent()||!search.IsComplete)return false;
+                bool clear=NpcTurnaroundGeometry.RecheckSelected(search.Result,start,heading,
+                    clearance.Wheelbase,clearance.RearX,clearance.RearZ,clearance.CheckPose,
+                    out samplesChecked,out rejection);
+                if(!clear){Invalidate();return false;}
+                return CheckCurrent();
+            }
+            catch
+            {
+                Invalidate();
+                throw;
+            }
         }
 
         public void Invalidate()
