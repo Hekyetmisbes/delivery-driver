@@ -1063,3 +1063,8 @@ New Run Wide District NPC Guarded Turnaround Planning Pilot (2ed83c469a5d3db1d2d
 ### V9.2e4f compile correction — 2026-11-30
 
 User Unity compiler reported CS0136 in ProceduralWorldPilotDriveCheck.Npc.cs line937: the guarded pilot's foreach local surface conflicts with the enclosing spawn asphalt height local at line771. Commit c15bca989b05d7a7d4a7d1fd770bb533ef74977e renames only the three foreach references to planningAsphaltCollider; no change to planning, physics, guard criteria or fixture behavior. Unity compilation/execution not performed by assistant; guarded planning pilot remains pending. Full Generate locked.
+
+
+## 2026-11-30 — V9.2e4f measured guarded planning PASS
+
+User local Unity Console after CS0136 correction, remote implementation HEAD 081e8ab7711e3ea4751c1a0a740eec7f75b2320a reverified (local SHA not independently supplied). Directed append3784 queries/1672 repeated/immediate turnaround/0 limited; terminal hold359 steps,8.25m,6.706m remaining,51 stable samples,4/4 wheels,.302710m clearance,.48deg tilt. SURFACE/OWNERSHIP/ROAD/EXPLICIT INVALIDATION PASS; GUARDED PLAN READY1782 candidates/7 accepted/4507 units,175 slices,max32/32 units,344.133ms cumulative guarded Advance,max2.342ms. COMPLETED PLAN INVALIDATION PASS: actual ResetForPoolReturn revoked retrieval. Final NPC GUARDED TURNAROUND PLANNING PILOT PASS:61 surfaces, identical reference, no maneuver/route commit or NPC pose mutation, temporary scenes closed/source unchanged/Full Generate locked. Consecutive Edit Mode slices, not runtime scheduling or dynamic occupancy. No assistant Unity execution. Next shared Update scheduling pilot, not automatic actuation.
