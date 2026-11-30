@@ -371,8 +371,8 @@ namespace DeliveryDriver.EditorTools
         private static void RunWideNpcTurnaroundBudget()
         {
             try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true,turnaroundBudget:true);}
-            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e4c TURNAROUND BUDGET CANCELLED; cleanup attempted.");}
-            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e4c TURNAROUND BUDGET STOPPED: "+ex.Message);Debug.LogException(ex);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e4d TURNAROUND PERFORMANCE CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e4d TURNAROUND PERFORMANCE STOPPED: "+ex.Message);Debug.LogException(ex);}
             finally{EditorUtility.ClearProgressBar();}
         }
         [MenuItem(NpcTurnaroundBudgetMenu,true)]
@@ -846,7 +846,8 @@ namespace DeliveryDriver.EditorTools
 
         private static string VerifyTurnaroundBudget(Scene source,NpcCarAgent agent,Rigidbody rb,SplineRoad road,bool forward,
             Vector3 start,Vector3 heading,float wheelbase,float rearX,float rearZ,float maxSteer,float remaining,
-            NpcTurnaroundClearance clearance,NpcTurnaroundGeometry.SearchResult baseline,int baselineCalls,double syncMilliseconds)
+            NpcTurnaroundClearance clearance,NpcTurnaroundGeometry.SearchResult baseline,int baselineCalls,double syncMilliseconds,
+            List<int> baselineVerdicts,long referenceRays,long referenceSamples)
         {
             const int unitBudget=32;
             const double timeBudget=2.0;
@@ -876,10 +877,17 @@ namespace DeliveryDriver.EditorTools
                 " work units, "+cancelledCalls+" real clearance calls; no partial result or further work.");
 
             int slicedCalls=0,slices=0,maxUnits=0,overBudgetSlices=0;
+            long raysBefore=clearance.AsphaltRaycastCalls,samplesBefore=clearance.AsphaltHeightSamples;
             double cumulativeMs=0,maxSliceMs=0;
             long expectedUnits=(long)baseline.Total+baselineCalls;
             using(var sliced=NpcTurnaroundGeometry.BeginSearch(road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
-                (rear,yaw)=>{slicedCalls++;return clearance.CheckPose(rear,yaw);}))
+                (rear,yaw)=>
+                {
+                    int verdict=clearance.CheckPose(rear,yaw);
+                    if(slicedCalls>=baselineVerdicts.Count||verdict!=baselineVerdicts[slicedCalls])
+                        throw new InvalidOperationException("Optimized clearance verdict differs at sample "+slicedCalls+".");
+                    slicedCalls++;return verdict;
+                }))
             {
                 while(!sliced.IsComplete)
                 {
@@ -912,10 +920,19 @@ namespace DeliveryDriver.EditorTools
                     agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward||
                     !agent.IsWaitingForTurnaround||agent.EditorPilotRouteCount!=2||agent.IsControlledExternally)
                     throw new InvalidOperationException("Sliced search altered settled vehicle or route.");
-                return "[ProceduralWorld] V9.2e4c NPC TURNAROUND BUDGET PILOT PASS: "+source.path+
+                long optimizedRays=clearance.AsphaltRaycastCalls-raysBefore;
+                long optimizedSamples=clearance.AsphaltHeightSamples-samplesBefore;
+                if(referenceRays<=0||optimizedRays<=0||optimizedRays>=referenceRays||
+                    optimizedSamples!=referenceSamples||baselineVerdicts.Count!=slicedCalls)
+                    throw new InvalidOperationException("Asphalt broadphase did not reduce native rays with identical sample accounting.");
+                Debug.Log("[ProceduralWorld] V9.2e4d ASPHALT BROADPHASE PARITY PASS: "+slicedCalls+
+                    " identical pose verdicts, "+optimizedSamples+" height samples, native raycasts "+
+                    referenceRays+" -> "+optimizedRays+"; reduction "+
+                    (100.0*(1.0-(double)optimizedRays/referenceRays)).ToString("F2")+" percent.");
+                return "[ProceduralWorld] V9.2e4d NPC TURNAROUND PERFORMANCE PILOT PASS: "+source.path+
                     "; "+measured.Total+" candidates/"+measured.Passed+" accepted, "+slicedCalls+" clearance calls, "+
                     sliced.WorkUnits+" work units, "+slices+" slices, max "+maxUnits+"/"+unitBudget+
-                    " work units per slice; synchronous "+syncMilliseconds.ToString("F3")+" ms, sliced cumulative "+
+                    " work units per slice; exhaustive reference synchronous "+syncMilliseconds.ToString("F3")+" ms, optimized sliced cumulative "+
                     cumulativeMs.ToString("F3")+" ms, max slice "+maxSliceMs.ToString("F3")+
                     " ms, "+overBudgetSlices+" slices above "+timeBudget.ToString("F1")+
                     " ms soft target; identical selected geometry, cancellation passed, no partial result or vehicle/route mutation; "+
@@ -977,7 +994,16 @@ namespace DeliveryDriver.EditorTools
                 NpcTurnaroundGeometry.AdvanceRearAxle(heading,right,rear,yaw,signedDistance,curvature,out nextRear,out nextYaw);
             }
             int clearanceCalls=0;
-            int CheckPose(Vector3 rear,float yaw){clearanceCalls++;return clearance.CheckPose(rear,yaw);}
+            var referenceClearance=testBudget?new NpcTurnaroundClearance(physics,rb,body,wheels,asphalt,start,heading,false):clearance;
+            var referenceVerdicts=testBudget?new List<int>():null;
+            long referenceRaysBefore=referenceClearance.AsphaltRaycastCalls,referenceSamplesBefore=referenceClearance.AsphaltHeightSamples;
+            int CheckPose(Vector3 rear,float yaw)
+            {
+                clearanceCalls++;
+                int verdict=referenceClearance.CheckPose(rear,yaw);
+                referenceVerdicts?.Add(verdict);
+                return verdict;
+            }
             var baselineClock=System.Diagnostics.Stopwatch.StartNew();
             var search=NpcTurnaroundGeometry.Search(road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
                 CheckPose,(totalSoFar,accepted)=>
@@ -1013,7 +1039,8 @@ namespace DeliveryDriver.EditorTools
                     throw new InvalidOperationException("Expected valid stationary budget baseline.");
                 Debug.Log(geometryResult);
                 return VerifyTurnaroundBudget(source,agent,rb,road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
-                    clearance,search,baselineClearanceCalls,baselineClock.Elapsed.TotalMilliseconds);
+                    clearance,search,baselineClearanceCalls,baselineClock.Elapsed.TotalMilliseconds,referenceVerdicts,
+                    referenceClearance.AsphaltRaycastCalls-referenceRaysBefore,referenceClearance.AsphaltHeightSamples-referenceSamplesBefore);
             }
             if(testClearance)
             {
