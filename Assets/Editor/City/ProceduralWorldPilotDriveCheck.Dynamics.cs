@@ -468,14 +468,19 @@ namespace DeliveryDriver.EditorTools
                             steerFall<=0f||reduceStart<0f||reduceFull<=reduceStart||highFactor<=0f||highFactor>1f||frontRoll<0f||rearRoll<0f)
                             throw new InvalidOperationException("Invalid production steering/anti-roll settings.");
                     }
+                    // Binary keyboard steering at speed can demand an extreme
+                    // turning radius. Limit nominal requested curvature, not speed.
+                    // This is a pilot control profile, not a measured grip limit.
+                    const float manualLateralGravityFraction=.25f;
+                    float manualSteerCap=steerLimit;
                     void ApplyManualAntiRoll(WheelCollider left,WheelCollider right,float stiffness)
                     {
-                        // Same normalized contact travel and force directions as
-                        // CarController.ApplyAntiRollOnAxle; no spring retuning.
+                        // Shared center-aware extension with the runtime controller;
+                        // original axle stiffness and force directions, no retuning.
                         if(stiffness<=0f)return;
                         bool lg=left.GetGroundHit(out WheelHit lh),rg=right.GetGroundHit(out WheelHit rh);
-                        float lt=lg?Mathf.Clamp01((-left.transform.InverseTransformPoint(lh.point).y-left.radius)/Mathf.Max(.001f,left.suspensionDistance)):1f;
-                        float rt=rg?Mathf.Clamp01((-right.transform.InverseTransformPoint(rh.point).y-right.radius)/Mathf.Max(.001f,right.suspensionDistance)):1f;
+                        float lt=lg?Mathf.Clamp01(CarController.GetRawSuspensionExtension(left,lh.point)):1f;
+                        float rt=rg?Mathf.Clamp01(CarController.GetRawSuspensionExtension(right,rh.point)):1f;
                         float force=(lt-rt)*stiffness;
                         if(lg)rb.AddForceAtPosition(left.transform.up*-force,left.transform.position,ForceMode.Force);
                         if(rg)rb.AddForceAtPosition(right.transform.up*force,right.transform.position,ForceMode.Force);
@@ -484,20 +489,22 @@ namespace DeliveryDriver.EditorTools
                     {
                         Vector3 up=rb.rotation*Vector3.up,bodyForward=rb.rotation*Vector3.forward,right=rb.rotation*Vector3.right;
                         var detail=new System.Text.StringBuilder();
-                        detail.Append("; V9.1h failure pose ").Append(rb.position.ToString("F4"))
+                        detail.Append("; V9.1i failure pose ").Append(rb.position.ToString("F4"))
                             .Append("; heading ").Append(rb.rotation.eulerAngles.y.ToString("F2"))
                             .Append("; instantaneous speed ").Append((rb.linearVelocity.magnitude*3.6f).ToString("F3"))
                             .Append(" km/h; roll/pitch ").Append((Mathf.Atan2(right.y,up.y)*Mathf.Rad2Deg).ToString("F3"))
                             .Append("/").Append((Mathf.Asin(Mathf.Clamp(bodyForward.y,-1f,1f))*Mathf.Rad2Deg).ToString("F3"))
                             .Append(" deg; gas/steer/brake ").Append(throttle.ToString("F2")).Append("/").Append(steerInput.ToString("F2")).Append("/").Append(braking)
+                            .Append("; requested steering cap ").Append(manualSteerCap.ToString("F3")).Append(" deg")
+                            .Append("; actual FL/FR steer ").Append(wheels[0].steerAngle.ToString("F3")).Append("/").Append(wheels[1].steerAngle.ToString("F3"))
                             .Append("; distance ").Append(stats.distance.ToString("F3")).Append(" m");
                         for(int i=0;i<wheels.Length;i++)
                         {
                             var w=wheels[i];detail.Append("; ").Append(i==0?"FL":i==1?"FR":i==2?"RL":"RR");
                             if(w.GetGroundHit(out WheelHit hit))
                             {
-                                float travel=(-w.transform.InverseTransformPoint(hit.point).y-w.radius)/Mathf.Max(.001f,w.suspensionDistance);
-                                detail.Append(" travel(raw)=").Append(travel.ToString("F4"))
+                                float travel=CarController.GetRawSuspensionExtension(w,hit.point);
+                                detail.Append(" extension(raw,center-aware)=").Append(travel.ToString("F4"))
                                     .Append(" load=").Append(hit.force.ToString("F1")).Append(" N")
                                     .Append(" contact=").Append(hit.point.ToString("F4"))
                                     .Append(" road=").Append(hit.collider!=null?OriginalPath(hit.collider):"unknown");
@@ -541,12 +548,22 @@ namespace DeliveryDriver.EditorTools
                             float t=sensitive?Mathf.InverseLerp(reduceStart,reduceFull,rb.linearVelocity.magnitude*3.6f):0f;
                             float factor=Mathf.Lerp(1f,highFactor,t*t*(3f-2f*t));
                             currentSteer=steerLimit*smoothedSteer*factor;
+                            float planarSpeedSquared=XZ(rb.linearVelocity).sqrMagnitude;
+                            manualSteerCap=planarSpeedSquared>.01f
+                                ?Mathf.Min(steerLimit,Mathf.Atan(car.wheelbase*Mathf.Abs(Physics.gravity.y)*manualLateralGravityFraction/planarSpeedSquared)*Mathf.Rad2Deg)
+                                :steerLimit;
+                            currentSteer=Mathf.Clamp(currentSteer,-manualSteerCap,manualSteerCap);
                         }
                         else
                             currentSteer=Mathf.MoveTowards(currentSteer,Mathf.Clamp(steerInput,-1f,1f)*steerLimit,
                                 steerRate*steerLimit*Step);
                         wheels[0].steerAngle=currentSteer<0f?Mathf.Max(-steerLimit,currentSteer*ackermann):currentSteer;
                         wheels[1].steerAngle=currentSteer>0f?Mathf.Min(steerLimit,currentSteer*ackermann):currentSteer;
+                        if(wide)
+                        {
+                            wheels[0].steerAngle=Mathf.Clamp(wheels[0].steerAngle,-manualSteerCap,manualSteerCap);
+                            wheels[1].steerAngle=Mathf.Clamp(wheels[1].steerAngle,-manualSteerCap,manualSteerCap);
+                        }
                         stats.maxSteer=Mathf.Max(stats.maxSteer,Mathf.Max(Mathf.Abs(wheels[0].steerAngle),Mathf.Abs(wheels[1].steerAngle)));
                         for(int w=0;w<4;w++)
                         {
@@ -571,7 +588,7 @@ namespace DeliveryDriver.EditorTools
                         "distance "+stats.distance.ToString("F1")+" m | clearance "+sampledClearance.ToString("F3")+
                         " m | last sampled asphalt wheels "+stats.lastGrounded+"/4\n"+stats.Summary()+
                         ", peak steering "+stats.maxSteer.ToString("F1")+" deg"+
-                        (wide?"\nV9.1h stabilized free-speed exploration — no pilot speed governor.":"");
+                        (wide?"\nV9.1i center-aware anti-roll, curvature-limited keyboard steering; no speed governor. Cap "+manualSteerCap.ToString("F1")+" deg.":"");
                     void CloseManual()
                     {
                         if(local.IsValid()&&!EditorSceneManager.ClosePreviewScene(local))
@@ -588,7 +605,7 @@ namespace DeliveryDriver.EditorTools
                     Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE READY: ":"[ProceduralWorld] V7.8 MANUAL DRIVE READY: ")+source.path+
                         "; settled native 1500kg rig, clearance "+stats.settledClearance.ToString("F3")+
                         " m; temporary local physics; manual W/A/D, S/Space brake."+
-                        (wide?" V9.1h stabilized free-speed exploration: prefab AWD torque, speed-sensitive steering and axle anti-roll, no speed governor; all physical guards active.":"")+
+                        (wide?" V9.1i stabilized free-speed exploration: center-aware anti-roll, nominal 0.25g keyboard curvature cap, no speed governor; all physical guards active.":"")+
                         " No Play Mode, no CarController or save initialization.");
                     return;
                 }
