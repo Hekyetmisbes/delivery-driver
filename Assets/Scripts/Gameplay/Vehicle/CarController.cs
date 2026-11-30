@@ -554,6 +554,15 @@ public class CarController : MonoBehaviour
         ApplyAntiRollOnAxle(rearLeftCollider, rearRightCollider, rearAntiRollStiffness);
     }
 
+    // Shared by runtime and the isolated editor driving rig. Zero means
+    // fully compressed; one means fully extended, measured from the actual
+    // WheelCollider center rather than the transform origin.
+    public static float GetRawSuspensionExtension(WheelCollider wheel, Vector3 contactPoint)
+    {
+        return (wheel.center.y - wheel.transform.InverseTransformPoint(contactPoint).y - wheel.radius)
+            / Mathf.Max(0.001f, wheel.suspensionDistance);
+    }
+
     private void ApplyAntiRollOnAxle(WheelCollider left, WheelCollider right, float stiffness)
     {
         if (left == null || right == null || stiffness <= 0f)
@@ -565,22 +574,18 @@ public class CarController : MonoBehaviour
         float rightTravel = 1f;
         bool leftGrounded = false;
         bool rightGrounded = false;
-        float leftSuspension = Mathf.Max(0.001f, left.suspensionDistance);
-        float rightSuspension = Mathf.Max(0.001f, right.suspensionDistance);
 
         WheelHit hit;
         if (left.GetGroundHit(out hit))
         {
             leftGrounded = true;
-            leftTravel = (-left.transform.InverseTransformPoint(hit.point).y - left.radius) / leftSuspension;
-            leftTravel = Mathf.Clamp01(leftTravel);
+            leftTravel = Mathf.Clamp01(GetRawSuspensionExtension(left, hit.point));
         }
 
         if (right.GetGroundHit(out hit))
         {
             rightGrounded = true;
-            rightTravel = (-right.transform.InverseTransformPoint(hit.point).y - right.radius) / rightSuspension;
-            rightTravel = Mathf.Clamp01(rightTravel);
+            rightTravel = Mathf.Clamp01(GetRawSuspensionExtension(right, hit.point));
         }
 
         float antiRollForce = (leftTravel - rightTravel) * stiffness;
