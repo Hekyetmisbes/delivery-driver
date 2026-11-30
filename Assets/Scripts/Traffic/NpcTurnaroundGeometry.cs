@@ -324,6 +324,130 @@ namespace TrafficSystem
     }
 
     /// <summary>
+    /// Owns one cooperative plan, checking the held agent, current road
+    /// geometry and captured asphalt source before/after each slice and
+    /// before exposing a completed result. No actuation or reservation.
+    /// Caller must explicitly invalidate for in-place mesh or other world
+    /// revisions that the point-in-time surface snapshot cannot observe.
+    /// </summary>
+    public sealed class NpcTurnaroundPlanningSession : IDisposable
+    {
+        private readonly NpcTurnaroundGeometry.SearchSession search;
+        private readonly Func<bool> valid;
+        private bool disposed;
+        public bool IsInvalidated { get; private set; }
+        public long WorkUnits => search.WorkUnits;
+        public double LastSliceMilliseconds { get; private set; }
+
+        private NpcTurnaroundPlanningSession(NpcTurnaroundGeometry.SearchSession search,Func<bool> valid)
+        {
+            this.search=search;this.valid=valid;
+        }
+
+        public static NpcTurnaroundPlanningSession Begin(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
+            BoxCollider body,WheelCollider[] wheels)
+        {
+            if(agent==null||source==null||body==null||wheels==null)
+                throw new ArgumentException("Missing turnaround planning input.");
+            var held=agent.CaptureTurnaroundPlanningGuard();
+            var rb=agent.GetComponent<Rigidbody>();
+            var road=agent.CurrentRoad;
+            var forward=agent.IsDrivingForwardOnRoad;
+            var points=road.GetAllControlPoints();
+            float laneWidth=road.laneWidth;
+            var from=road.startIntersection;var to=road.endIntersection;
+            var roadScene=road.gameObject.scene;
+            var roadMatrix=road.transform.localToWorldMatrix;
+            var bodyCenter=body.center;var bodySize=body.size;
+            var wheelCopy=(WheelCollider[])wheels.Clone();
+            var surfaces=source.GetCurrentSurfaces();
+            if(roadScene!=agent.gameObject.scene||surfaces.Any(c=>c.gameObject.scene!=roadScene))
+                throw new InvalidOperationException("Planning requires one explicit road/vehicle surface scene.");
+            var start=rb.position;
+            var heading=Vector3.ProjectOnPlane(rb.rotation*Vector3.forward,Vector3.up).normalized;
+            float station=road.TToDistance(road.GetClosestT(start));
+            float remaining=forward?road.GetTotalLength()-station:station;
+            var clearance=new NpcTurnaroundClearance(roadScene.GetPhysicsScene(),rb,body,wheelCopy,surfaces,start,heading);
+            var wheelCenters=wheelCopy.Select(w=>rb.transform.InverseTransformPoint(w.transform.TransformPoint(w.center))).ToArray();
+            var wheelRadii=wheelCopy.Select(w=>w.radius).ToArray();
+            var wheelScales=wheelCopy.Select(w=>w.transform.lossyScale).ToArray();
+            bool Valid()
+            {
+                if(!held()||!source.IsCurrent()||road==null||road.gameObject.scene!=roadScene||
+                    road.laneWidth!=laneWidth||road.startIntersection!=from||road.endIntersection!=to||
+                    !road.transform.localToWorldMatrix.Equals(roadMatrix)||road.ControlPointCount!=points.Count||
+                    body==null||!body.enabled||body.isTrigger||body.attachedRigidbody!=rb||
+                    !body.center.Equals(bodyCenter)||!body.size.Equals(bodySize)||
+                    (body.transform.lossyScale-Vector3.one).sqrMagnitude>.000001f)return false;
+                for(int i=0;i<points.Count;i++)if(!road.GetControlPoint(i).Equals(points[i]))return false;
+                for(int i=0;i<wheelCopy.Length;i++)
+                {
+                    var w=wheelCopy[i];
+                    if(w==null||!w.enabled||!w.gameObject.activeInHierarchy||w.attachedRigidbody!=rb||
+                        w.radius!=wheelRadii[i]||!w.transform.lossyScale.Equals(wheelScales[i])||
+                        !(Vector3.Distance(rb.transform.InverseTransformPoint(w.transform.TransformPoint(w.center)),wheelCenters[i])<=.001f))
+                        return false;
+                }
+                return true;
+            }
+            if(!Valid())throw new InvalidOperationException("Turnaround planning input changed during capture.");
+            var work=NpcTurnaroundGeometry.BeginSearch(road,forward,start,heading,clearance.Wheelbase,
+                clearance.RearX,clearance.RearZ,agent.TurnaroundPlanningMaxSteer,remaining,clearance.CheckPose);
+            return new NpcTurnaroundPlanningSession(work,Valid);
+        }
+
+        private bool CheckCurrent()
+        {
+            if(disposed||IsInvalidated)return false;
+            if(valid())return true;
+            Invalidate();
+            return false;
+        }
+
+        public int Advance(int maxWorkUnits,double softMilliseconds)
+        {
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                if(!CheckCurrent())return 0;
+                int units=search.Advance(maxWorkUnits,softMilliseconds);
+                CheckCurrent();
+                return units;
+            }
+            catch
+            {
+                Invalidate();
+                throw;
+            }
+            finally{LastSliceMilliseconds=clock.Elapsed.TotalMilliseconds;}
+        }
+
+        // Result retrieval rechecks validity even after a completed search.
+        // Returned geometry is advisory only; it is not permission to move.
+        public bool TryGetResult(out NpcTurnaroundGeometry.SearchResult result)
+        {
+            result=null;
+            if(!CheckCurrent()||!search.IsComplete)return false;
+            result=search.Result;
+            return true;
+        }
+
+        public void Invalidate()
+        {
+            if(disposed||IsInvalidated)return;
+            IsInvalidated=true;
+            search.Dispose();
+        }
+
+        public void Dispose()
+        {
+            if(disposed)return;
+            search.Dispose();
+            disposed=true;
+        }
+    }
+
+    /// <summary>
     /// Scene-bound sampled clearance for the existing turnaround search.
     /// Explicit asphalt whitelist; callers must supply the audited active road
     /// surfaces. No global discovery, collider/pose writes or drive commands.
