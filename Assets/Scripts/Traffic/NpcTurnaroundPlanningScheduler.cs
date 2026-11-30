@@ -37,6 +37,25 @@ namespace TrafficSystem
             public int LastSliceFrame { get; internal set; }=-1;
             public long WorkUnits=>Session.WorkUnits;
 
+            // Optional final snapshot check, separate from the Update budget.
+            // Caller must release the ticket even on failure.
+            public bool TryRevalidateSelected(out int samplesChecked,out int rejection)
+            {
+                samplesChecked=0;rejection=0;
+                if(Cancelled||!Finished)return false;
+                try
+                {
+                    bool clear=Session.TryRevalidateSelected(out samplesChecked,out rejection);
+                    if(Session.IsInvalidated)Cancelled=true;
+                    return clear;
+                }
+                catch
+                {
+                    if(Session.IsInvalidated)Cancelled=true;
+                    throw;
+                }
+            }
+
             public bool TryGetResult(out NpcTurnaroundGeometry.SearchResult result)
             {
                 result=null;
