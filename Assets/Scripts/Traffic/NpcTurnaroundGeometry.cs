@@ -258,6 +258,11 @@ namespace TrafficSystem
         private readonly Rigidbody rb;
         private readonly BoxCollider body;
         private readonly MeshCollider[] asphalt;
+        private readonly Bounds[] asphaltBounds;
+        private readonly bool useBoundsBroadphase;
+        private const float BoundsPadding=.01f;
+        public long AsphaltRaycastCalls { get; private set; }
+        public long AsphaltHeightSamples { get; private set; }
         private readonly Collider[] hits=new Collider[128];
         private readonly Vector3 heading,right;
         private readonly float rootHeight,minX,maxX,minZ,maxZ;
@@ -273,9 +278,10 @@ namespace TrafficSystem
             c.gameObject.scene.GetPhysicsScene().Equals(physics);
 
         public NpcTurnaroundClearance(PhysicsScene physics,Rigidbody rb,BoxCollider body,
-            WheelCollider[] wheels,IEnumerable<MeshCollider> asphalt,Vector3 start,Vector3 heading)
+            WheelCollider[] wheels,IEnumerable<MeshCollider> asphalt,Vector3 start,Vector3 heading,bool useBoundsBroadphase=true)
         {
             this.physics=physics;this.rb=rb;this.body=body;this.heading=heading;
+            this.useBoundsBroadphase=useBoundsBroadphase;
             right=Vector3.Cross(Vector3.up,heading);
             if(!physics.IsValid()||rb==null||body==null||body.attachedRigidbody!=rb||
                 body.transform!=rb.transform||!InScene(body)||body.isTrigger||
@@ -288,6 +294,7 @@ namespace TrafficSystem
                 asphalt==null)
                 throw new ArgumentException("Unsupported turnaround clearance configuration.");
             this.asphalt=asphalt.Distinct().ToArray();
+            asphaltBounds=new Bounds[this.asphalt.Length];
             if(this.asphalt.Length==0||this.asphalt.Any(c=>!InScene(c)||c.isTrigger||
                 c.attachedRigidbody!=null||c.sharedMesh==null))
                 throw new ArgumentException("Expected active static asphalt colliders in the same physics scene.");
@@ -314,16 +321,50 @@ namespace TrafficSystem
             }
         }
 
+        // Refresh once per atomic pose check. No cached hit heights or stale
+        // bounds between calls/slices. Unity scene access remains main-thread.
+        private bool RefreshAsphaltBounds()
+        {
+            if(!physics.IsValid())return false;
+            for(int i=0;i<asphalt.Length;i++)
+            {
+                var c=asphalt[i];
+                if(!InScene(c)||c.isTrigger||c.sharedMesh==null||c.attachedRigidbody!=null)return false;
+                var bounds=c.bounds;
+                if(!Finite(bounds.min)||!Finite(bounds.max))return false;
+                asphaltBounds[i]=bounds;
+            }
+            return true;
+        }
+
         public bool TryAsphaltHeight(Vector3 point,out float height)
         {
             height=float.NegativeInfinity;
+            if(useBoundsBroadphase&&!RefreshAsphaltBounds())return false;
+            return SampleAsphaltHeight(point,out height);
+        }
+
+        private bool SampleAsphaltHeight(Vector3 point,out float height)
+        {
+            height=float.NegativeInfinity;
+            AsphaltHeightSamples++;
             if(!physics.IsValid()||!Finite(point))return false;
             var ray=new Ray(point+Vector3.up*5f,Vector3.down);
-            foreach(var c in asphalt)
+            for(int i=0;i<asphalt.Length;i++)
             {
-                // Reject stale whitelist instead of silently accepting a
-                // partial surface set after streaming/scene changes.
-                if(!InScene(c)||c.isTrigger||c.sharedMesh==null)return false;
+                var c=asphalt[i];
+                if(useBoundsBroadphase)
+                {
+                    // A vertical ray cannot hit a mesh outside its world AABB
+                    // in X/Z. Keep boundary padding; use exact native Raycast
+                    // for every remaining collider, including overlaps.
+                    var bounds=asphaltBounds[i];
+                    var lo=bounds.min;var hi=bounds.max;
+                    if(point.x<lo.x-BoundsPadding||point.x>hi.x+BoundsPadding||
+                        point.z<lo.z-BoundsPadding||point.z>hi.z+BoundsPadding)continue;
+                }
+                else if(!InScene(c)||c.isTrigger||c.sharedMesh==null||c.attachedRigidbody!=null)return false;
+                AsphaltRaycastCalls++;
                 if(c.Raycast(ray,out RaycastHit hit,10f))height=Mathf.Max(height,hit.point.y);
             }
             return Finite(height);
@@ -339,7 +380,8 @@ namespace TrafficSystem
         {
             if(rb==null||!InScene(body)||!Finite(rear)||!Finite(yaw))return 1;
             Vector3 root=RootAt(rear,yaw);
-            if(!TryAsphaltHeight(root,out float surface))return 1;
+            if(useBoundsBroadphase&&!RefreshAsphaltBounds())return 1;
+            if(!SampleAsphaltHeight(root,out float surface))return 1;
             root.y=surface+rootHeight;
             var rotation=Quaternion.LookRotation(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw),Vector3.up);
             int nx=Mathf.CeilToInt((maxX-minX+2*Margin)/.4f);
@@ -348,7 +390,7 @@ namespace TrafficSystem
             {
                 var point=root+rotation*new Vector3(Mathf.Lerp(minX-Margin,maxX+Margin,x/(float)nx),0f,
                     Mathf.Lerp(minZ-Margin,maxZ+Margin,z/(float)nz));
-                if(!TryAsphaltHeight(point,out float ground)||Mathf.Abs(ground-surface)>.10f)return 1;
+                if(!SampleAsphaltHeight(point,out float ground)||Mathf.Abs(ground-surface)>.10f)return 1;
             }
             Vector3 extents=body.size*.5f+new Vector3(Margin,0f,Margin);
             int count=physics.OverlapBox(root+rotation*body.center,extents,hits,rotation,~0,QueryTriggerInteraction.Ignore);
