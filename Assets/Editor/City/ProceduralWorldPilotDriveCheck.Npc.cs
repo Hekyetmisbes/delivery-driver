@@ -99,8 +99,20 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundAgentMenu,true)]
         private static bool CanRunWideNpcTurnaroundAgent()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundJunctionMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Junction Pilot";
+        [MenuItem(NpcTurnaroundJunctionMenu,false,36)]
+        private static void RunWideNpcTurnaroundJunction()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true,turnaroundPhysical:true,turnaroundAgent:true,turnaroundJunction:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e2d TURNAROUND JUNCTION CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e2d TURNAROUND JUNCTION STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundJunctionMenu,true)]
+        private static bool CanRunWideNpcTurnaroundJunction()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
-            bool turnaroundPhysical=false,bool turnaroundAgent=false)
+            bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -465,7 +477,7 @@ namespace DeliveryDriver.EditorTools
                     {
                         Debug.Log(result);
                         result=AuditTerminalTurnaroundGeometry(source,physics,agent,rb,body,wheels,a,forward,asphalt,remaining,
-                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation);
+                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation,turnaroundJunction);
                         if(turnaroundPhysical)
                             result+="; total "+stepsTaken+" physics steps including approach, total traveled "+distance.ToString("F2")+
                                 " m, asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum clearance "+
@@ -518,7 +530,7 @@ namespace DeliveryDriver.EditorTools
         private static string AuditTerminalTurnaroundGeometry(Scene source,PhysicsScene physics,NpcCarAgent agent,
             Rigidbody rb,BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,
             List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick,
-            bool executeAgent=false,SplineRoad continuation=null)
+            bool executeAgent=false,SplineRoad continuation=null,bool traverseReturnJunction=false)
         {
             const float margin=.20f, sampleStep=.20f, goalError=.60f, goalHeading=10f;
             var settings=new SerializedObject(agent);
@@ -751,6 +763,108 @@ namespace DeliveryDriver.EditorTools
                     if(returnProgress>=5f){resumed=true;break;}
                 }
                 if(!resumed)throw new InvalidOperationException("Normal NPC FixedUpdate did not resume 5m on return lane.");
+                if(traverseReturnJunction)
+                {
+                    // Continue the proven 5m return without stopping or resetting.
+                    var returnNode=forward?road.startIntersection:road.endIntersection;
+                    var abandonedNode=forward?road.endIntersection:road.startIntersection;
+                    bool nextForward=continuation.startIntersection==returnNode;
+                    float nextLength=continuation.GetTotalLength();
+                    if(returnNode==null||abandonedNode==null||returnNode==abandonedNode||
+                        nextForward==(continuation.endIntersection==returnNode)||nextLength<12f||
+                        abandonedNode.HasEditorPilotEntry(agent))
+                        throw new InvalidOperationException("Unsupported directed return junction or insufficient 12m suffix.");
+                    float releaseDistance=Mathf.Min(8f,nextLength*.5f);
+                    float OutgoingProgress()
+                    {
+                        if(agent.CurrentRoad!=continuation)return 0f;
+                        float s=continuation.TToDistance(continuation.GetClosestT(rb.position));
+                        return nextForward?s:nextLength-s;
+                    }
+                    Debug.Log("[ProceduralWorld] V9.2e2d RETURN JUNCTION READY: "+road.name+" -> "+returnNode.name+
+                        " -> "+continuation.name+"; 5m native return verified, outgoing length "+nextLength.ToString("F3")+
+                        " m, reservation release threshold "+releaseDistance.ToString("F3")+" m.");
+                    bool acquired=returnNode.HasEditorPilotEntry(agent),released=false,arrived=false;
+                    int junctionSteps=0,transitions=0;
+                    float progress=0f,releaseProgress=-1f,junctionPeak=0f;
+                    if(acquired)Debug.Log("[ProceduralWorld] V9.2e2d RETURN JUNCTION RESERVED: "+returnNode.name+" (during 5m return)");
+                    for(int i=0;i<Mathf.CeilToInt(55f/dt);i++)
+                    {
+                        var before=agent.CurrentRoad;
+                        bool ownedBefore=returnNode.HasEditorPilotEntry(agent);
+                        float beforeProgress=OutgoingProgress();
+                        var pose=rb.position;var rotation=rb.rotation;
+                        agent.StepEditorPilot();
+                        if(Vector3.Distance(pose,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f)
+                            throw new InvalidOperationException("Return junction tick changed pose outside physics.");
+                        bool ownedAfter=returnNode.HasEditorPilotEntry(agent);
+                        if(abandonedNode.HasEditorPilotEntry(agent))
+                            throw new InvalidOperationException("Return drive acquired abandoned terminal reservation.");
+                        if(ownedAfter&&!acquired)
+                        {
+                            acquired=true;
+                            Debug.Log("[ProceduralWorld] V9.2e2d RETURN JUNCTION RESERVED: "+returnNode.name);
+                        }
+                        if(agent.CurrentRoad!=before)
+                        {
+                            transitions++;
+                            if(before!=road||agent.CurrentRoad!=continuation||transitions!=1||
+                                !ownedAfter||!acquired||agent.EditorPilotRouteCount!=1)
+                                throw new InvalidOperationException("Return junction handover lacked reservation or exact suffix consumption.");
+                            Debug.Log("[ProceduralWorld] V9.2e2d RETURN JUNCTION HANDOVER: "+continuation.name+
+                                "; route occurrences 2 -> 1, reservation retained.");
+                        }
+                        if(agent.CurrentRoad==road)
+                        {
+                            if(agent.IsDrivingForwardOnRoad==forward||agent.EditorPilotRouteCount!=2||
+                                agent.IsWaitingForTurnaround||transitions!=0)
+                                throw new InvalidOperationException("Return approach lost directed route.");
+                        }
+                        else if(agent.CurrentRoad!=continuation||agent.IsDrivingForwardOnRoad!=nextForward||
+                            agent.EditorPilotRouteCount!=1||transitions!=1)
+                            throw new InvalidOperationException("Return junction left directed suffix.");
+                        if(ownedBefore&&!ownedAfter)
+                        {
+                            if(released||before!=continuation||beforeProgress<releaseDistance-.001f)
+                                throw new InvalidOperationException("Return junction reservation released before physical clearance.");
+                            released=true;releaseProgress=beforeProgress;
+                            Debug.Log("[ProceduralWorld] V9.2e2d RETURN JUNCTION RELEASED: "+returnNode.name+
+                                "; physical outgoing progress "+releaseProgress.ToString("F3")+" m.");
+                        }
+                        if(transitions==1&&(!released&&!ownedAfter||released&&ownedAfter))
+                            throw new InvalidOperationException("Unexpected return junction reservation state after handover.");
+                        tick(true);junctionSteps++;
+                        progress=OutgoingProgress();
+                        junctionPeak=Mathf.Max(junctionPeak,rb.linearVelocity.magnitude*3.6f);
+                        if(transitions==1&&released&&progress>=12f){arrived=true;break;}
+                    }
+                    if(!arrived||!acquired||!released||transitions!=1||returnNode.HasEditorPilotEntry(agent))
+                        throw new InvalidOperationException("Return junction did not reach 12m with verified reservation lifecycle: "+
+                            "steps "+junctionSteps+", transitions "+transitions+", acquired "+acquired+", released "+released+
+                            ", outgoing progress "+progress.ToString("F3")+" m; "+agent.EditorPilotObstacleSummary);
+                    agent.SetDriveInputs(0f,ReadFloat(settings,"braking"),0f);
+                    int stopped=0;
+                    for(int i=0;i<Mathf.CeilToInt(5f/dt);i++)
+                    {
+                        tick(true);
+                        stopped=rb.linearVelocity.magnitude<.15f&&rb.angularVelocity.magnitude<.1f?stopped+1:0;
+                        if(stopped*dt>=.5f)break;
+                    }
+                    if(stopped*dt<.5f||agent.CurrentRoad!=continuation||
+                        agent.IsDrivingForwardOnRoad!=nextForward||agent.EditorPilotRouteCount!=1||
+                        returnNode.HasEditorPilotEntry(agent)||abandonedNode.HasEditorPilotEntry(agent)||
+                        OutgoingProgress()<12f)
+                        throw new InvalidOperationException("Return junction final native test stop or route/reservation state rejected.");
+                    return "[ProceduralWorld] V9.2e2d NPC TURNAROUND JUNCTION PILOT PASS: "+source.path+
+                        "; "+agent.EditorPilotTurnaroundSummary+", "+turnSteps+" maneuver physics steps, return "+
+                        returnProgress.ToString("F3")+" m, "+resumeSteps+" autonomous return steps, "+junctionSteps+
+                        " additional junction steps, peak "+junctionPeak.ToString("F2")+" km/h, one directed transition "+
+                        road.name+" -> "+continuation.name+", route occurrences 3 -> 2 -> 1, release at "+
+                        releaseProgress.ToString("F3")+" m (threshold "+releaseDistance.ToString("F3")+
+                        " m), outgoing progress "+progress.ToString("F3")+" m, final stopped progress "+
+                        OutgoingProgress().ToString("F3")+" m, native test stop "+stopped+
+                        " samples; editor-checked plan, no runtime enablement or traffic contention certification";
+                }
                 // Final hold is a test stimulus, not an autonomous stop claim.
                 agent.SetDriveInputs(0f,ReadFloat(settings,"braking"),0f);
                 int stable=0;
