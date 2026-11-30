@@ -741,11 +741,11 @@ namespace DeliveryDriver.EditorTools
                             steerFall<=0f||reduceStart<0f||reduceFull<=reduceStart||highFactor<=0f||highFactor>1f||frontRoll<0f||rearRoll<0f)
                             throw new InvalidOperationException("Invalid production steering/anti-roll settings.");
                     }
-                    // Binary keyboard steering at speed can demand an extreme
-                    // turning radius. Limit nominal requested curvature, not speed.
-                    // This is a pilot control profile, not a measured grip limit.
-                    const float manualLateralGravityFraction=.25f;
-                    float manualSteerCap=steerLimit;
+                    // Preserve the measured V9.1j/k/l flat-pad diagnostic
+                    // profile. Interactive exploration now uses the prefab's
+                    // speed-sensitive steering without the extra 0.25g cap.
+                    const float diagnosticLateralGravityFraction=.25f;
+                    float manualSteerCap=steerLimit,lastManualSteerInput=0f,manualSpeedFactor=1f;
                     void ApplyManualAntiRoll(WheelCollider left,WheelCollider right,float stiffness)
                     {
                         // Shared center-aware extension with the runtime controller;
@@ -769,6 +769,8 @@ namespace DeliveryDriver.EditorTools
                             .Append(" km/h; roll/pitch ").Append((Mathf.Atan2(right.y,up.y)*Mathf.Rad2Deg).ToString("F3"))
                             .Append("/").Append((Mathf.Asin(Mathf.Clamp(bodyForward.y,-1f,1f))*Mathf.Rad2Deg).ToString("F3"))
                             .Append(" deg; gas/steer/brake ").Append(throttle.ToString("F2")).Append("/").Append(steerInput.ToString("F2")).Append("/").Append(braking)
+                            .Append("; steering profile ").Append(diagnostic?"historical 0.25g diagnostic":"prefab speed-sensitive")
+                            .Append("; speed steering factor ").Append(manualSpeedFactor.ToString("F4"))
                             .Append("; requested steering cap ").Append(manualSteerCap.ToString("F3")).Append(" deg")
                             .Append("; actual FL/FR steer ").Append(wheels[0].steerAngle.ToString("F3")).Append("/").Append(wheels[1].steerAngle.ToString("F3"))
                             .Append("; distance ").Append(stats.distance.ToString("F3")).Append(" m");
@@ -817,23 +819,29 @@ namespace DeliveryDriver.EditorTools
                         if(wide)
                         {
                             float target=Mathf.Clamp(steerInput,-1f,1f);
+                            lastManualSteerInput=target;
                             float rate=Mathf.Abs(target)>Mathf.Abs(smoothedSteer)?steerRate:steerFall;
                             smoothedSteer=Mathf.MoveTowards(smoothedSteer,target,rate*Step);
                             float t=sensitive?Mathf.InverseLerp(reduceStart,reduceFull,rb.linearVelocity.magnitude*3.6f):0f;
                             float factor=Mathf.Lerp(1f,highFactor,t*t*(3f-2f*t));
+                            manualSpeedFactor=factor;
                             currentSteer=steerLimit*smoothedSteer*factor;
-                            float planarSpeedSquared=XZ(rb.linearVelocity).sqrMagnitude;
-                            manualSteerCap=planarSpeedSquared>.01f
-                                ?Mathf.Min(steerLimit,Mathf.Atan(car.wheelbase*Mathf.Abs(Physics.gravity.y)*manualLateralGravityFraction/planarSpeedSquared)*Mathf.Rad2Deg)
-                                :steerLimit;
-                            currentSteer=Mathf.Clamp(currentSteer,-manualSteerCap,manualSteerCap);
+                            if(diagnostic)
+                            {
+                                float planarSpeedSquared=XZ(rb.linearVelocity).sqrMagnitude;
+                                manualSteerCap=planarSpeedSquared>.01f
+                                    ?Mathf.Min(steerLimit,Mathf.Atan(car.wheelbase*Mathf.Abs(Physics.gravity.y)*diagnosticLateralGravityFraction/planarSpeedSquared)*Mathf.Rad2Deg)
+                                    :steerLimit;
+                                currentSteer=Mathf.Clamp(currentSteer,-manualSteerCap,manualSteerCap);
+                            }
+                            else manualSteerCap=steerLimit;
                         }
                         else
                             currentSteer=Mathf.MoveTowards(currentSteer,Mathf.Clamp(steerInput,-1f,1f)*steerLimit,
                                 steerRate*steerLimit*Step);
                         wheels[0].steerAngle=currentSteer<0f?Mathf.Max(-steerLimit,currentSteer*ackermann):currentSteer;
                         wheels[1].steerAngle=currentSteer>0f?Mathf.Min(steerLimit,currentSteer*ackermann):currentSteer;
-                        if(wide)
+                        if(wide&&diagnostic)
                         {
                             wheels[0].steerAngle=Mathf.Clamp(wheels[0].steerAngle,-manualSteerCap,manualSteerCap);
                             wheels[1].steerAngle=Mathf.Clamp(wheels[1].steerAngle,-manualSteerCap,manualSteerCap);
@@ -931,7 +939,8 @@ namespace DeliveryDriver.EditorTools
                         "distance "+stats.distance.ToString("F1")+" m | clearance "+sampledClearance.ToString("F3")+
                         " m | last sampled asphalt wheels "+stats.lastGrounded+"/4\n"+stats.Summary()+
                         ", peak steering "+stats.maxSteer.ToString("F1")+" deg"+
-                        (wide?"\nV9.1i center-aware anti-roll, curvature-limited keyboard steering; no speed governor. Cap "+manualSteerCap.ToString("F1")+" deg.":"");
+                        (wide?"\nV9.1p prefab speed-sensitive steering; no pilot curvature or speed governor. Input "+lastManualSteerInput.ToString("F2")+
+                            " | front L/R "+wheels[0].steerAngle.ToString("F1")+"/"+wheels[1].steerAngle.ToString("F1")+" deg | factor "+manualSpeedFactor.ToString("F2"):"");
                     void CloseManual()
                     {
                         if(local.IsValid()&&!EditorSceneManager.ClosePreviewScene(local))
@@ -948,7 +957,7 @@ namespace DeliveryDriver.EditorTools
                     Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE READY: ":"[ProceduralWorld] V7.8 MANUAL DRIVE READY: ")+source.path+
                         "; settled native 1500kg rig, clearance "+stats.settledClearance.ToString("F3")+
                         " m; temporary local physics; manual W/A/D, S/Space brake."+
-                        (wide?" V9.1l stabilized free-speed exploration: serialized local COM "+rb.centerOfMass.ToString("F4")+"; center-aware anti-roll, nominal 0.25g keyboard curvature cap, no speed governor; all physical guards active.":"")+
+                        (wide?" V9.1p responsive free-speed exploration: serialized local COM "+rb.centerOfMass.ToString("F4")+"; center-aware anti-roll, prefab speed-sensitive steering, no extra 0.25g curvature cap or speed governor; all physical guards active.":"")+
                         " No Play Mode, no CarController or save initialization.");
                     return;
                 }
