@@ -595,6 +595,7 @@ namespace DeliveryDriver.EditorTools
                 if(stable*dt<.5f)throw new InvalidOperationException("Both agents did not reach native stop.");
                 if(cross)return "[ProceduralWorld] V9.2d NPC JUNCTION PRIORITY PILOT PASS: "+source.path+
                     "; "+steps+" steps; "+Describe(lead)+"; "+Describe(follow)+
+                    "; sensor evidence: priority "+lead.agent.EditorPilotObstacleSummary+"; yielding "+follow.agent.EditorPilotObstacleSummary+
                     "; exclusive reservation, sustained yielding "+holdSamples+" samples, second reservation acquired after release, "+
                     "min planar root gap "+minGap.ToString("F3")+" m, both directed transitions and native stop. "+
                     "Controlled first reservation hold, real yielding controller; no full runtime clock/timeout, pooling, player or dead-end certification.";
@@ -610,7 +611,9 @@ namespace DeliveryDriver.EditorTools
             {
                 throw new InvalidOperationException("phase "+phase+", steps "+steps+", held gap "+heldGap.ToString("F3")+
                     ", min planar root gap "+(float.IsPositiveInfinity(minGap)?"unmeasured":minGap.ToString("F3"))+
-                    "; "+Describe(lead)+"; "+Describe(follow)+"; "+ex.Message,ex);
+                    "; "+Describe(lead)+"; "+Describe(follow)+
+                    (cross&&lead!=null&&follow!=null?"; sensor evidence: priority "+lead.agent.EditorPilotObstacleSummary+
+                    "; yielding "+follow.agent.EditorPilotObstacleSummary:"")+"; "+ex.Message,ex);
             }
         }
     }

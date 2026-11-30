@@ -73,6 +73,11 @@ namespace TrafficSystem
         private RoadIntersection currentIntersectionReserved = null;
         private RoadIntersection queuedIntersection;
         private SplineRoad reservationExitRoad;
+        private SplineRoad reservationApproachRoad;
+        private Collider[] obstacleBodyColliders;
+        private bool crossApproachSensorFiltered;
+        private const float JunctionCreepSpeed = 10f;
+        private static readonly RaycastHit[] obstacleCastBuffer = new RaycastHit[32];
         // Keep the reservation beyond the logical road handover. Short
         // segments need a bounded release point to avoid locking both ends.
         private const float IntersectionExitClearance = 8f;
@@ -154,6 +159,7 @@ namespace TrafficSystem
             rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
 
             EnsureBodyCollider(avgWheelY);
+            obstacleBodyColliders = GetComponentsInChildren<Collider>();
 
             wheelVisualService = new NpcCarWheelVisualService(autoResolveWheelReferences, autoCreateWheelVisualsIfMissing);
             NpcCarWheelVisualSet wheelVisuals = wheelVisualService.ResolveWheelVisuals(
@@ -177,6 +183,22 @@ namespace TrafficSystem
         // physics scene, without Start, global network discovery or recovery.
         private bool editorPilotRoute;
         private PhysicsScene editorPilotPhysics;
+        private string editorObstacleSensor;
+        private Collider editorObstacleCollider;
+        private float editorObstacleDistance;
+        private int editorCrossApproachFiltered;
+        private string editorTrafficStopSensor;
+        private Collider editorTrafficStopCollider;
+        private float editorTrafficStopDistance;
+        public string EditorPilotObstacleSummary => "last sensor " + (editorObstacleSensor ?? "none") +
+            ", collider " + (editorObstacleCollider != null ? editorObstacleCollider.name : "none") +
+            ", body " + (editorObstacleCollider != null && editorObstacleCollider.attachedRigidbody != null ? editorObstacleCollider.attachedRigidbody.name : "none") +
+            ", effective distance " + (editorObstacleCollider != null ? editorObstacleDistance.ToString("F3") : "n/a") +
+            ", last traffic-stop sensor " + (editorTrafficStopSensor ?? "none") +
+            ", traffic-stop collider " + (editorTrafficStopCollider != null ? editorTrafficStopCollider.name : "none") +
+            ", traffic-stop body " + (editorTrafficStopCollider != null && editorTrafficStopCollider.attachedRigidbody != null ? editorTrafficStopCollider.attachedRigidbody.name : "none") +
+            ", traffic-stop distance " + (editorTrafficStopCollider != null ? editorTrafficStopDistance.ToString("F3") : "n/a") +
+            ", clear cross-approach sensor hits filtered " + editorCrossApproachFiltered;
 
         public void InitializeEditorPilot(SplineRoad start, float t, bool forward, SplineRoad next)
         {
@@ -507,6 +529,7 @@ namespace TrafficSystem
                         currentIntersectionReserved.ExitIntersection(this);
                     currentIntersectionReserved = null;
                     reservationExitRoad = null;
+                    reservationApproachRoad = null;
                 }
             }
 
@@ -515,6 +538,7 @@ namespace TrafficSystem
             float lookAheadDist = distanceOnRoad + (isDrivingForwardOnRoad ? lookAheadDistance : -lookAheadDistance);
             Vector3 targetPosition;
             RoadIntersection approachingIntersection = null;
+            SplineRoad junctionOutgoingRoad = reservationExitRoad;
 
             bool isApproachingEnd = (lookAheadDist > totalLength || lookAheadDist < 0f || distanceRemaining < lookAheadDistance);
             if (isApproachingEnd)
@@ -530,6 +554,7 @@ namespace TrafficSystem
             {
                 currentIntersectionReserved.ExitIntersection(this);
                 currentIntersectionReserved = null;
+                reservationApproachRoad = null;
             }
 
             bool yieldForIntersection = false;
@@ -540,6 +565,7 @@ namespace TrafficSystem
                 if (canEnter)
                 {
                     currentIntersectionReserved = approachingIntersection;
+                    reservationApproachRoad = currentRoad;
                     queuedIntersection = null;
                 }
                 else
@@ -547,6 +573,7 @@ namespace TrafficSystem
                     if (reservationExitRoad == null)
                     {
                         currentIntersectionReserved = null;
+                        reservationApproachRoad = null;
                         queuedIntersection = approachingIntersection;
                     }
                     yieldForIntersection = true;
@@ -569,6 +596,7 @@ namespace TrafficSystem
 
                     if (nextRoad != null)
                     {
+                        junctionOutgoingRoad = nextRoad;
                         bool enterNextForward = DetermineEnterForward(nextRoad, approachingIntersection);
                         Vector3 exitPoint = currentRoad.GetLanePosition(isDrivingForwardOnRoad ? 1f : 0f, isDrivingForwardOnRoad);
                         Vector3 entryPoint = nextRoad.GetLanePosition(enterNextForward ? 0f : 1f, enterNextForward);
@@ -680,7 +708,7 @@ namespace TrafficSystem
             bool emergencyStop = yieldForIntersection && distanceRemaining <= JunctionStopBuffer + 0.8f;
             isWaitingInTraffic = false;
 
-            if (CheckObstaclesAhead(targetPosition, out float closestDist, out Rigidbody leadVehicleRb))
+            if (CheckObstaclesAhead(targetPosition, junctionOutgoingRoad, out float closestDist, out Rigidbody leadVehicleRb))
             {
                 if (closestDist < followDistance * 0.45f)
                 {
@@ -730,6 +758,19 @@ namespace TrafficSystem
                     commandedSpeed = Mathf.Min(commandedSpeed, Mathf.Lerp(curveSpeed, targetSpeed, t_approach));
                 }
             }
+
+#if UNITY_EDITOR
+            if (editorPilotRoute && isWaitingInTraffic)
+            {
+                editorTrafficStopSensor = editorObstacleSensor;
+                editorTrafficStopCollider = editorObstacleCollider;
+                editorTrafficStopDistance = editorObstacleDistance;
+            }
+#endif
+            // A non-conflicting cross-approach hit is not a following lead.
+            // Continue only at low speed while the narrow exception is active.
+            if (crossApproachSensorFiltered)
+                commandedSpeed = Mathf.Min(commandedSpeed, JunctionCreepSpeed);
 
             // 7. Steering (Pure Pursuit with Anti-Donut Safeguard)
             Vector3 localTarget = transform.InverseTransformPoint(targetPosition);
@@ -807,10 +848,16 @@ namespace TrafficSystem
             UpdateWheelVisuals();
         }
 
-        private bool CheckObstaclesAhead(Vector3 targetPosition, out float closestDistance, out Rigidbody leadVehicleRb)
+        private bool CheckObstaclesAhead(Vector3 targetPosition, SplineRoad junctionOutgoingRoad, out float closestDistance, out Rigidbody leadVehicleRb)
         {
             closestDistance = float.MaxValue;
             leadVehicleRb = null;
+            crossApproachSensorFiltered = false;
+#if UNITY_EDITOR
+            editorObstacleSensor = null;
+            editorObstacleCollider = null;
+            editorObstacleDistance = 0f;
+#endif
 
             Vector3 origin = transform.position + Vector3.up * 0.6f;
             Vector3 forward = transform.forward;
@@ -820,19 +867,19 @@ namespace TrafficSystem
             else toTarget = forward;
 
             // 1. Direct Forward SphereCast
-            CheckRay(origin, forward, avoidanceRayDistance, 0.85f, ref closestDistance, ref leadVehicleRb);
+            CheckRay(origin, forward, avoidanceRayDistance, 0.85f, targetPosition, junctionOutgoingRoad, "forward", ref closestDistance, ref leadVehicleRb);
 
             // 2. Curve Lookahead Cast (follows the spline lane ahead!)
             if (Vector3.Angle(forward, toTarget) > 4f)
             {
-                CheckRay(origin, toTarget, avoidanceRayDistance * 0.85f, 0.75f, ref closestDistance, ref leadVehicleRb);
+                CheckRay(origin, toTarget, avoidanceRayDistance * 0.85f, 0.75f, targetPosition, junctionOutgoingRoad, "curve", ref closestDistance, ref leadVehicleRb);
             }
 
             // 3 & 4. Left and Right Whiskers (±12 degrees, 12m length) for cut-ins and merging
             Vector3 leftWhisker = Quaternion.Euler(0f, -12f, 0f) * forward;
             Vector3 rightWhisker = Quaternion.Euler(0f, 12f, 0f) * forward;
-            CheckRay(origin, leftWhisker, 12f, 0.6f, ref closestDistance, ref leadVehicleRb);
-            CheckRay(origin, rightWhisker, 12f, 0.6f, ref closestDistance, ref leadVehicleRb);
+            CheckRay(origin, leftWhisker, 12f, 0.6f, targetPosition, junctionOutgoingRoad, "left whisker", ref closestDistance, ref leadVehicleRb);
+            CheckRay(origin, rightWhisker, 12f, 0.6f, targetPosition, junctionOutgoingRoad, "right whisker", ref closestDistance, ref leadVehicleRb);
 
             // 5. Flank / Lateral Proximity Detection (Yielding for Side-by-Side & Merging Traffic)
             int overlapCount =
@@ -860,11 +907,18 @@ namespace TrafficSystem
 
                     if (shouldYield)
                     {
+                        if (overlapCount < obstacleOverlapBuffer.Length && !otherIsPlayer &&
+                            IsClearStoppedCrossApproach(otherRb, targetPosition, junctionOutgoingRoad))
+                        {
+                            RecordCrossApproachFilter();
+                            continue;
+                        }
                         float effectiveDist = Mathf.Max(1.0f, localOther.z + 1.2f);
                         if (effectiveDist < closestDistance)
                         {
                             closestDistance = effectiveDist;
                             leadVehicleRb = otherRb;
+                            RecordObstacle("flank", col, effectiveDist);
                         }
                     }
                 }
@@ -873,7 +927,9 @@ namespace TrafficSystem
             return closestDistance < float.MaxValue;
         }
 
-        private void CheckRay(Vector3 origin, Vector3 dir, float distance, float radius, ref float closestDist, ref Rigidbody closestRb)
+        private void CheckRay(Vector3 origin, Vector3 dir, float distance, float radius,
+            Vector3 targetPosition, SplineRoad junctionOutgoingRoad, string sensor,
+            ref float closestDist, ref Rigidbody closestRb)
         {
             RaycastHit hit;
             bool found =
@@ -881,17 +937,143 @@ namespace TrafficSystem
                 editorPilotRoute ? editorPilotPhysics.SphereCast(origin, radius, dir, out hit, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore) :
 #endif
                 Physics.SphereCast(origin, radius, dir, out hit, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore);
-            if (found)
+            if (!found || !IsBlockingObstacle(hit.collider)) return;
+
+            if (!IsClearStoppedCrossApproach(hit.rigidbody, targetPosition, junctionOutgoingRoad))
             {
-                if (IsBlockingObstacle(hit.collider))
-                {
-                    if (hit.distance < closestDist)
-                    {
-                        closestDist = hit.distance;
-                        closestRb = hit.rigidbody;
-                    }
-                }
+                AcceptObstacle(hit, sensor, ref closestDist, ref closestRb);
+                return;
             }
+
+            // Only rerun a multi-hit query when the original hit qualifies for
+            // the exception. Do not hide a real obstacle behind that vehicle.
+            int count =
+#if UNITY_EDITOR
+                editorPilotRoute ? editorPilotPhysics.SphereCast(origin, radius, dir, obstacleCastBuffer, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore) :
+#endif
+                Physics.SphereCastNonAlloc(origin, radius, dir, obstacleCastBuffer, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore);
+            if (count == 0 || count >= obstacleCastBuffer.Length)
+            {
+                AcceptObstacle(hit, sensor, ref closestDist, ref closestRb);
+                return;
+            }
+
+            RecordCrossApproachFilter();
+            for (int i = 0; i < count; i++)
+            {
+                RaycastHit candidate = obstacleCastBuffer[i];
+                if (!IsBlockingObstacle(candidate.collider)) continue;
+                if (candidate.rigidbody == hit.rigidbody) continue; // Whole body checked below.
+                if (IsClearStoppedCrossApproach(candidate.rigidbody, targetPosition, junctionOutgoingRoad))
+                {
+                    RecordCrossApproachFilter();
+                    continue;
+                }
+                AcceptObstacle(candidate, sensor, ref closestDist, ref closestRb);
+            }
+        }
+
+        private void AcceptObstacle(RaycastHit hit, string sensor, ref float closestDist, ref Rigidbody closestRb)
+        {
+            if (hit.distance >= closestDist) return;
+            closestDist = hit.distance;
+            closestRb = hit.rigidbody;
+            RecordObstacle(sensor, hit.collider, hit.distance);
+        }
+
+        private void RecordObstacle(string sensor, Collider collider, float distance)
+        {
+#if UNITY_EDITOR
+            if (!editorPilotRoute) return;
+            editorObstacleSensor = sensor;
+            editorObstacleCollider = collider;
+            editorObstacleDistance = distance;
+#endif
+        }
+
+        private void RecordCrossApproachFilter()
+        {
+            crossApproachSensorFiltered = true;
+#if UNITY_EDITOR
+            if (editorPilotRoute) editorCrossApproachFiltered++;
+#endif
+        }
+
+        private bool IsClearStoppedCrossApproach(Rigidbody otherRb, Vector3 targetPosition, SplineRoad outgoing)
+        {
+            // A reservation alone is never an obstacle exemption. Require a
+            // stationary, genuinely queued NPC on a distinct incoming arm.
+            RoadIntersection junction = currentIntersectionReserved;
+            if (junction == null || reservationApproachRoad == null || outgoing == null ||
+                outgoing == reservationApproachRoad || !junction.HasEntry(this) ||
+                otherRb == null || otherRb == rb || rb == null || CurrentSpeedKmh > 15f ||
+                otherRb.linearVelocity.sqrMagnitude >= .25f * .25f ||
+                otherRb.angularVelocity.sqrMagnitude >= .1f * .1f ||
+                transform.InverseTransformPoint(targetPosition).z < .5f)
+                return false;
+
+            NpcCarAgent other = otherRb.GetComponent<NpcCarAgent>();
+            if (other == null || !other.isActiveAndEnabled || other.IsControlledExternally ||
+                otherRb.GetComponent<CarController>() != null ||
+                other.queuedIntersection != junction || !other.isWaitingAtIntersection || !junction.HasQueuedEntry(other) ||
+                junction.HasEntry(other) || other.currentRoad == null ||
+                other.currentRoad == reservationApproachRoad || other.currentRoad == outgoing ||
+                (other.isDrivingForwardOnRoad ? other.currentRoad.endIntersection : other.currentRoad.startIntersection) != junction)
+                return false;
+
+            float station = other.currentRoad.TToDistance(other.currentRoad.GetClosestT(otherRb.position));
+            float remaining = other.isDrivingForwardOnRoad ? other.currentRoad.GetTotalLength() - station : station;
+            if (remaining < JunctionStopBuffer - 1f) return false;
+
+            // Conservative planar envelope: use actual collider bounds and
+            // a circumscribed radius about our root. Require both the finite
+            // pursuit target corridor and a short forward/velocity braking
+            // corridor to be clear. Re-evaluated every physics step.
+            if (obstacleBodyColliders == null || other.obstacleBodyColliders == null) return false;
+            Vector3 root = transform.position;
+            float radius = 0f;
+            bool hasBody = false;
+            foreach (Collider col in obstacleBodyColliders)
+            {
+                if (col == null || !col.enabled || col.isTrigger || col.attachedRigidbody != rb || !col.gameObject.activeInHierarchy) continue;
+                if (!(col is WheelCollider)) hasBody = true;
+                Bounds bounds = col.bounds;
+                float x = Mathf.Abs(bounds.center.x - root.x) + bounds.extents.x;
+                float z = Mathf.Abs(bounds.center.z - root.z) + bounds.extents.z;
+                radius = Mathf.Max(radius, Mathf.Sqrt(x * x + z * z));
+            }
+            if (!hasBody || radius <= 0f) return false;
+            radius += .5f;
+
+            float speed = rb.linearVelocity.magnitude;
+            // Design margin, not a measured braking-distance guarantee.
+            float brakeTravel = .5f + speed * .25f + speed * speed / 4f;
+            Vector3 heading = Vector3.ProjectOnPlane(transform.forward, Vector3.up).normalized;
+            Vector3 velocity = Vector3.ProjectOnPlane(rb.linearVelocity, Vector3.up);
+            bool otherHasBody = false;
+            foreach (Collider col in other.obstacleBodyColliders)
+            {
+                if (col == null || !col.enabled || col.isTrigger || col.attachedRigidbody != otherRb || !col.gameObject.activeInHierarchy) continue;
+                if (!(col is WheelCollider)) otherHasBody = true;
+                Bounds bounds = col.bounds;
+                bounds.center = new Vector3(bounds.center.x, 0f, bounds.center.z);
+                bounds.extents = new Vector3(bounds.extents.x + radius, 1f, bounds.extents.z + radius);
+                if (!PlanarSegmentClear(bounds, root, targetPosition) ||
+                    !PlanarSegmentClear(bounds, root, root + heading * brakeTravel) ||
+                    (velocity.sqrMagnitude > .01f && !PlanarSegmentClear(bounds, root, root + velocity.normalized * brakeTravel)))
+                    return false;
+            }
+            return otherHasBody;
+        }
+
+        private static bool PlanarSegmentClear(Bounds bounds, Vector3 from, Vector3 to)
+        {
+            from.y = 0f;
+            to.y = 0f;
+            if (bounds.Contains(from) || bounds.Contains(to)) return false;
+            Vector3 delta = to - from;
+            float length = delta.magnitude;
+            return length < .001f || !bounds.IntersectRay(new Ray(from, delta / length), out float enter) || enter > length;
         }
 
         private void ClearIntersectionState()
@@ -903,6 +1085,7 @@ namespace TrafficSystem
             queuedIntersection = null;
             currentIntersectionReserved = null;
             reservationExitRoad = null;
+            reservationApproachRoad = null;
             isWaitingAtIntersection = false;
         }
 
