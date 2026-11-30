@@ -392,16 +392,20 @@ namespace DeliveryDriver.EditorTools
                         (stats.distance<-.5f||stats.distance>35f))||stats.maxTilt>15f)
                         throw new InvalidOperationException("Vehicle left bounded test corridor or exceeded tilt limit.");
                     float clearance=float.PositiveInfinity;
+                    Vector3 minClearancePoint=default;
                     for(int z=-1;z<=1;z++)for(int x=-1;x<=1;x++)
                     {
                         Vector3 point=rb.position+rb.rotation*(car.center+new Vector3(x*car.size.x*.5f,-car.size.y*.5f,z*car.size.z*.5f));
                         if(!AsphaltHeight(asphalt,point,out float y))
                             throw new InvalidOperationException("Body footprint left copied asphalt at "+point.ToString("F3"));
-                        clearance=Mathf.Min(clearance,point.y-y);
+                        float gap=point.y-y;
+                        if(gap<clearance)minClearancePoint=point;
+                        clearance=Mathf.Min(clearance,gap);
                     }
                     sampledClearance=clearance;stats.clearance=Mathf.Min(stats.clearance,clearance);
                     if(clearance<.01f)
-                        throw new InvalidOperationException("Loaded body clearance below 0.010m: "+clearance.ToString("F3")+" m.");
+                        throw new InvalidOperationException("Loaded body clearance below 0.010m: "+clearance.ToString(wide&&manualTest?"F6":"F3")+" m."+
+                            (wide&&manualTest?" Lowest underside probe "+minClearancePoint.ToString("F4")+".":""));
                     int count=physics.OverlapBox(rb.position+rb.rotation*car.center,car.size*.5f,contacts,rb.rotation,~0,QueryTriggerInteraction.Ignore);
                     if(count==contacts.Length)throw new InvalidOperationException("Body overlap query overflow.");
                     for(int i=0;i<count;i++)
@@ -445,6 +449,63 @@ namespace DeliveryDriver.EditorTools
                     float coast=ReadFloat(settings,"coastBrakeTorque");
                     if(steerRate<=0f||coast<0f)
                         throw new InvalidOperationException("Invalid manual steering/coast settings.");
+                    // Read only the existing production steering/anti-roll parameters.
+                    // Never instantiate or execute CarController and its gameplay hooks.
+                    float steerFall=steerRate,reduceStart=0f,reduceFull=1f,highFactor=1f,frontRoll=0f,rearRoll=0f,smoothedSteer=0f;
+                    bool sensitive=false;
+                    if(wide)
+                    {
+                        var sensitiveProperty=settings.FindProperty("speedSensitiveSteering");
+                        if(sensitiveProperty==null)throw new InvalidOperationException("Missing production steering setting.");
+                        sensitive=sensitiveProperty.boolValue;
+                        steerFall=ReadFloat(settings,"steeringFallRate");
+                        reduceStart=ReadFloat(settings,"steeringReductionStartSpeedKmh");
+                        reduceFull=ReadFloat(settings,"steeringReductionFullSpeedKmh");
+                        highFactor=ReadFloat(settings,"steeringAtHighSpeedFactor");
+                        frontRoll=ReadFloat(settings,"frontAntiRollStiffness");
+                        rearRoll=ReadFloat(settings,"rearAntiRollStiffness");
+                        if(new[]{steerFall,reduceStart,reduceFull,highFactor,frontRoll,rearRoll}.Any(v=>float.IsNaN(v)||float.IsInfinity(v))||
+                            steerFall<=0f||reduceStart<0f||reduceFull<=reduceStart||highFactor<=0f||highFactor>1f||frontRoll<0f||rearRoll<0f)
+                            throw new InvalidOperationException("Invalid production steering/anti-roll settings.");
+                    }
+                    void ApplyManualAntiRoll(WheelCollider left,WheelCollider right,float stiffness)
+                    {
+                        // Same normalized contact travel and force directions as
+                        // CarController.ApplyAntiRollOnAxle; no spring retuning.
+                        if(stiffness<=0f)return;
+                        bool lg=left.GetGroundHit(out WheelHit lh),rg=right.GetGroundHit(out WheelHit rh);
+                        float lt=lg?Mathf.Clamp01((-left.transform.InverseTransformPoint(lh.point).y-left.radius)/Mathf.Max(.001f,left.suspensionDistance)):1f;
+                        float rt=rg?Mathf.Clamp01((-right.transform.InverseTransformPoint(rh.point).y-right.radius)/Mathf.Max(.001f,right.suspensionDistance)):1f;
+                        float force=(lt-rt)*stiffness;
+                        if(lg)rb.AddForceAtPosition(left.transform.up*-force,left.transform.position,ForceMode.Force);
+                        if(rg)rb.AddForceAtPosition(right.transform.up*force,right.transform.position,ForceMode.Force);
+                    }
+                    string ManualFailureState(float throttle,float steerInput,bool braking)
+                    {
+                        Vector3 up=rb.rotation*Vector3.up,forward=rb.rotation*Vector3.forward,right=rb.rotation*Vector3.right;
+                        var detail=new System.Text.StringBuilder();
+                        detail.Append("; V9.1h failure pose ").Append(rb.position.ToString("F4"))
+                            .Append("; heading ").Append(rb.rotation.eulerAngles.y.ToString("F2"))
+                            .Append("; instantaneous speed ").Append((rb.linearVelocity.magnitude*3.6f).ToString("F3"))
+                            .Append(" km/h; roll/pitch ").Append((Mathf.Atan2(right.y,up.y)*Mathf.Rad2Deg).ToString("F3"))
+                            .Append("/").Append((Mathf.Asin(Mathf.Clamp(forward.y,-1f,1f))*Mathf.Rad2Deg).ToString("F3"))
+                            .Append(" deg; gas/steer/brake ").Append(throttle.ToString("F2")).Append("/").Append(steerInput.ToString("F2")).Append("/").Append(braking)
+                            .Append("; distance ").Append(stats.distance.ToString("F3")).Append(" m");
+                        for(int i=0;i<wheels.Length;i++)
+                        {
+                            var w=wheels[i];detail.Append("; ").Append(i==0?"FL":i==1?"FR":i==2?"RL":"RR");
+                            if(w.GetGroundHit(out WheelHit hit))
+                            {
+                                float travel=(-w.transform.InverseTransformPoint(hit.point).y-w.radius)/Mathf.Max(.001f,w.suspensionDistance);
+                                detail.Append(" travel(raw)=").Append(travel.ToString("F4"))
+                                    .Append(" load=").Append(hit.force.ToString("F1")).Append(" N")
+                                    .Append(" contact=").Append(hit.point.ToString("F4"))
+                                    .Append(" road=").Append(hit.collider!=null?OriginalPath(hit.collider):"unknown");
+                            }
+                            else detail.Append(" ungrounded");
+                        }
+                        return detail.ToString();
+                    }
                     void ManualStep(float throttle,float steerInput,bool braking)
                     {
                         if(EditorApplication.isPlayingOrWillChangePlaymode||EditorApplication.isCompiling||
@@ -472,8 +533,18 @@ namespace DeliveryDriver.EditorTools
                             brakingTorque=braking?brake*.5f:
                                 throttle>.01f?Mathf.Clamp(-error*300f,0f,brake*.25f):coast;
                         }
-                        currentSteer=Mathf.MoveTowards(currentSteer,Mathf.Clamp(steerInput,-1f,1f)*steerLimit,
-                            steerRate*steerLimit*Step);
+                        if(wide)
+                        {
+                            float target=Mathf.Clamp(steerInput,-1f,1f);
+                            float rate=Mathf.Abs(target)>Mathf.Abs(smoothedSteer)?steerRate:steerFall;
+                            smoothedSteer=Mathf.MoveTowards(smoothedSteer,target,rate*Step);
+                            float t=sensitive?Mathf.InverseLerp(reduceStart,reduceFull,rb.linearVelocity.magnitude*3.6f):0f;
+                            float factor=Mathf.Lerp(1f,highFactor,t*t*(3f-2f*t));
+                            currentSteer=steerLimit*smoothedSteer*factor;
+                        }
+                        else
+                            currentSteer=Mathf.MoveTowards(currentSteer,Mathf.Clamp(steerInput,-1f,1f)*steerLimit,
+                                steerRate*steerLimit*Step);
                         wheels[0].steerAngle=currentSteer<0f?Mathf.Max(-steerLimit,currentSteer*ackermann):currentSteer;
                         wheels[1].steerAngle=currentSteer>0f?Mathf.Min(steerLimit,currentSteer*ackermann):currentSteer;
                         stats.maxSteer=Mathf.Max(stats.maxSteer,Mathf.Max(Mathf.Abs(wheels[0].steerAngle),Mathf.Abs(wheels[1].steerAngle)));
@@ -482,16 +553,25 @@ namespace DeliveryDriver.EditorTools
                             wheels[w].motorTorque=torque*(w<2?bias:1f-bias)*.5f;
                             wheels[w].brakeTorque=brakingTorque;
                         }
+                        if(wide)
+                        {
+                            ApplyManualAntiRoll(wheels[0],wheels[1],frontRoll);
+                            ApplyManualAntiRoll(wheels[2],wheels[3],rearRoll);
+                        }
                         physics.Simulate(Step);stats.steps++;
                         if(float.IsNaN(rb.position.y)||float.IsInfinity(rb.position.y))
                             throw new InvalidOperationException("Invalid manual physics pose.");
-                        Sample(true);
+                        try{Sample(true);}
+                        catch(InvalidOperationException ex) when(wide)
+                        {
+                            throw new InvalidOperationException(ex.Message+ManualFailureState(throttle,steerInput,braking),ex);
+                        }
                     }
                     string ManualReport()=>"Speed "+(rb.linearVelocity.magnitude*3.6f).ToString("F1")+" km/h | "+
                         "distance "+stats.distance.ToString("F1")+" m | clearance "+sampledClearance.ToString("F3")+
                         " m | last sampled asphalt wheels "+stats.lastGrounded+"/4\n"+stats.Summary()+
                         ", peak steering "+stats.maxSteer.ToString("F1")+" deg"+
-                        (wide?"\nV9.1g free-speed exploration — no pilot speed governor.":"");
+                        (wide?"\nV9.1h stabilized free-speed exploration — no pilot speed governor.":"");
                     void CloseManual()
                     {
                         if(local.IsValid()&&!EditorSceneManager.ClosePreviewScene(local))
@@ -508,7 +588,7 @@ namespace DeliveryDriver.EditorTools
                     Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE READY: ":"[ProceduralWorld] V7.8 MANUAL DRIVE READY: ")+source.path+
                         "; settled native 1500kg rig, clearance "+stats.settledClearance.ToString("F3")+
                         " m; temporary local physics; manual W/A/D, S/Space brake."+
-                        (wide?" V9.1g free-speed exploration: prefab AWD torque, no 10/5 km/h governor; all physical guards active.":"")+
+                        (wide?" V9.1h stabilized free-speed exploration: prefab AWD torque, speed-sensitive steering and axle anti-roll, no speed governor; all physical guards active.":"")+
                         " No Play Mode, no CarController or save initialization.");
                     return;
                 }
