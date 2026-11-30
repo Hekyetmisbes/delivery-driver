@@ -226,7 +226,7 @@ namespace DeliveryDriver.EditorTools
 
         private static void RunFlatDynamicsDiagnostic(bool candidateCom)
         {
-            string version=candidateCom?"V9.1k":"V9.1j";
+            string version=candidateCom?"V9.1k":"V9.1l";
             try
             {
                 var source=SceneManager.GetActiveScene();
@@ -244,7 +244,7 @@ namespace DeliveryDriver.EditorTools
                 if(asphalt.Count==0)throw new InvalidOperationException("Missing audited asphalt settings.");
                 var car=ReadVehicle();
                 Debug.Log("[ProceduralWorld] "+version+" FLAT DYNAMICS DIAGNOSTIC START: four fresh native-wheel rigs, 40/65 km/h, straight/coast versus slalom, then brake. "+
-                    (candidateCom?"COM candidate: local y=0.35m only, baseline V9.1j unchanged. ":"Serialized prefab COM baseline. ")+
+                    (candidateCom?"Explicit COM candidate override: local y=0.35m. ":"Current serialized prefab COM; historical V9.1j baseline recorded in DEV_LOG. ")+
                     "Synthetic flat surface only; no city driving certification.");
                 for(int caseIndex=0;caseIndex<4;caseIndex++)
                     RunIsolatedDynamics(source,root,car,null,asphalt,false,true,true,verify,caseIndex,candidateCom);
@@ -666,7 +666,7 @@ namespace DeliveryDriver.EditorTools
                         float targetKmh=diagnosticCase<2?40f:65f;
                         bool slalom=diagnosticCase%2==1;
                         string label=(slalom?"SLALOM_BRAKE":"STRAIGHT_BRAKE")+"_"+targetKmh.ToString("F0");
-                        string diagnosticVersion=candidateCom?"V9.1k":"V9.1j";
+                        string diagnosticVersion=candidateCom?"V9.1k":"V9.1l";
                         string comReport="; prefab COM "+centerOfMass.vector3Value.ToString("F4")+
                             "; applied COM "+rb.centerOfMass.ToString("F4")+
                             "; settled world COM "+rb.worldCenterOfMass.ToString("F4")+
@@ -751,7 +751,7 @@ namespace DeliveryDriver.EditorTools
                     Debug.Log((wide?"[ProceduralWorld] V9.1 WIDE MANUAL DRIVE READY: ":"[ProceduralWorld] V7.8 MANUAL DRIVE READY: ")+source.path+
                         "; settled native 1500kg rig, clearance "+stats.settledClearance.ToString("F3")+
                         " m; temporary local physics; manual W/A/D, S/Space brake."+
-                        (wide?" V9.1i stabilized free-speed exploration: center-aware anti-roll, nominal 0.25g keyboard curvature cap, no speed governor; all physical guards active.":"")+
+                        (wide?" V9.1l stabilized free-speed exploration: serialized local COM "+rb.centerOfMass.ToString("F4")+"; center-aware anti-roll, nominal 0.25g keyboard curvature cap, no speed governor; all physical guards active.":"")+
                         " No Play Mode, no CarController or save initialization.");
                     return;
                 }
@@ -823,7 +823,7 @@ namespace DeliveryDriver.EditorTools
                 if(source.isDirty||source.GetPhysicsScene().Equals(physics))throw new InvalidOperationException("Source isolation changed during test.");
                 result="[ProceduralWorld] "+(wide?"V9.1 WIDE MINIVAN ISOLATED CLOSED LOOP PHYSICS PASS: ":loopTest?"V7.7 MINIVAN ISOLATED CLOSED LOOP PHYSICS PASS: ":"V7.6 MINIVAN ISOLATED STRAIGHT PHYSICS PASS: ")+source.path+
                     "; native wheel rig "+TestMass.ToString("F0")+" kg, original spring/damper/friction, copied static colliders "+copies.Count+
-                    "; "+stats.Summary()+", forward speed peak "+(stats.maxForwardSpeed*3.6f).ToString("F2")+
+                    "; "+stats.Summary()+(wide?"; serialized local COM "+rb.centerOfMass.ToString("F4"):"")+", forward speed peak "+(stats.maxForwardSpeed*3.6f).ToString("F2")+
                     " km/h, settled clearance "+stats.settledClearance.ToString("F3")+" m, braking distance "+
                     stats.stopDistance.ToString("F2")+" m; "+(loopTest?
                     "Actual isolated native-wheel closed lap and stop; low-speed centerline test only. No CarController update, cargo, lane routing, user driving or traffic certification.":
