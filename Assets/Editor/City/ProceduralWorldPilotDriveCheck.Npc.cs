@@ -826,7 +826,7 @@ namespace DeliveryDriver.EditorTools
             List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick,
             bool executeAgent=false,SplineRoad continuation=null,bool traverseReturnJunction=false)
         {
-            const float margin=.20f, sampleStep=.20f, goalError=.60f, goalHeading=10f;
+            const float margin=.20f;
             var settings=new SerializedObject(agent);
             float maxSteer=ReadFloat(settings,"maxSteerAngle");
             if(!TrafficFinite(maxSteer)||maxSteer<10f||maxSteer>55f||wheels.Length!=4||
@@ -882,21 +882,12 @@ namespace DeliveryDriver.EditorTools
                 ", heading "+heading.ToString("F3")+".");
 
             var hits=new Collider[128];
-            int total=0,goalRejected=0,asphaltRejected=0,overlapRejected=0,passed=0;
-            float best=float.PositiveInfinity,bestGoal=0f,bestHeading=0f;
-            string bestDescription=null;
-            float bestSteer=0f;int bestSide=0;float[] bestAngles=null;
             Vector3 initialRear=start+right*rearX+heading*rearZ;
             // Kinematic constant curvature about rear axle, using signed
             // distance (reverse is negative), positive yaw toward right.
             void Pose(Vector3 rear,float yaw,float signedDistance,float curvature,out Vector3 nextRear,out float nextYaw)
             {
-                nextYaw=yaw+signedDistance*curvature;
-                if(Mathf.Abs(curvature)<.00001f)
-                    nextRear=rear+signedDistance*(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw));
-                else
-                    nextRear=rear+heading*((Mathf.Sin(nextYaw)-Mathf.Sin(yaw))/curvature)+
-                        right*((Mathf.Cos(yaw)-Mathf.Cos(nextYaw))/curvature);
+                NpcTurnaroundGeometry.AdvanceRearAxle(heading,right,rear,yaw,signedDistance,curvature,out nextRear,out nextYaw);
             }
             Vector3 RootAt(Vector3 rear,float yaw)
             {
@@ -925,70 +916,21 @@ namespace DeliveryDriver.EditorTools
                 for(int i=0;i<count;i++)if(hits[i].attachedRigidbody!=rb)return 2;
                 return 0;
             }
-            void Evaluate(float steer,int side,float a,float b,float c)
-            {
-                total++;
-                if(total%80==0&&EditorUtility.DisplayCancelableProgressBar("V9.2e2a terminal geometry",
-                    "Candidates "+total+", accepted "+passed,Mathf.Clamp01(total/5000f)))throw new OperationCanceledException();
-                float k=Mathf.Tan(steer*Mathf.Deg2Rad)/wheelbase;
-                float[] angles={a,b,c};
-                float[] signed={1f,-1f,1f};
-                Vector3 rear=initialRear;float yaw=0f;
-                for(int i=0;i<3;i++)
+            var search=NpcTurnaroundGeometry.Search(road,forward,start,heading,wheelbase,rearX,rearZ,maxSteer,remaining,
+                CheckPose,(totalSoFar,accepted)=>
                 {
-                    float dist=angles[i]*Mathf.Deg2Rad/k*signed[i];
-                    Pose(rear,yaw,dist,k*side*signed[i],out Vector3 nr,out float ny);
-                    rear=nr;yaw=ny;
-                }
-                Vector3 end=RootAt(rear,yaw);
-                float t=road.GetClosestT(end),station=road.TToDistance(t);
-                float rem=forward?length-station:station;
-                Vector3 target=road.GetLanePosition(t,!forward);
-                float error=Vector2.Distance(XZ(end),XZ(target));
-                Vector3 targetHeading=road.GetTangent(t)*(forward?-1f:1f);
-                float angle=Vector2.Angle(XZ(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw)),XZ(targetHeading));
-                if(rem<3f||rem>Mathf.Min(length-2f,remaining+12f)||error>goalError||angle>goalHeading)
-                {goalRejected++;return;}
-                rear=initialRear;yaw=0f;
-                float path=0f;
-                for(int i=0;i<3;i++)
-                {
-                    float dist=angles[i]*Mathf.Deg2Rad/k*signed[i];
-                    int samples=Mathf.Max(1,Mathf.CeilToInt(Mathf.Abs(dist)/sampleStep));
-                    for(int j=0;j<=samples;j++)
-                    {
-                        Pose(rear,yaw,dist*j/samples,k*side*signed[i],out Vector3 sampleRear,out float sampleYaw);
-                        int check=CheckPose(sampleRear,sampleYaw);
-                        if(check==1){asphaltRejected++;return;}
-                        if(check==2){overlapRejected++;return;}
-                    }
-                    Pose(rear,yaw,dist,k*side*signed[i],out Vector3 nr,out float ny);
-                    rear=nr;yaw=ny;path+=Mathf.Abs(dist);
-                }
-                passed++;
-                if(path<best)
-                {
-                    best=path;bestGoal=error;bestHeading=angle;
-                    bestSteer=steer;bestSide=side;bestAngles=new[]{a,b,c};
-                    bestDescription="steer "+steer.ToString("F1")+" deg, initial "+(side>0?"right":"left")+
-                        ", forward/reverse/forward yaw "+a.ToString("F0")+"/"+b.ToString("F0")+"/"+c.ToString("F0")+
-                        " deg, end remaining "+rem.ToString("F3")+" m";
-                }
-            }
-            foreach(float steer in new[]{maxSteer,maxSteer*.8f,maxSteer*.6f})
-            foreach(int side in new[]{-1,1})
-            {
-                Evaluate(steer,side,180f,0f,0f);
-                for(int a=15;a<=100;a+=5)
-                for(int c=15;c<=100;c+=5)
-                {
-                    int b=180-a-c;
-                    if(b<15||b>150)continue;
-                    Evaluate(steer,side,a,b,c);
-                }
-            }
-            if(total!=goalRejected+asphaltRejected+overlapRejected+passed)
-                throw new InvalidOperationException("Turnaround candidate accounting mismatch.");
+                    if(EditorUtility.DisplayCancelableProgressBar("V9.2e4a shared terminal geometry",
+                        "Candidates "+totalSoFar+", accepted "+accepted,Mathf.Clamp01(totalSoFar/5000f)))
+                        throw new OperationCanceledException();
+                });
+            int total=search.Total,goalRejected=search.GoalRejected,asphaltRejected=search.AsphaltRejected,
+                overlapRejected=search.OverlapRejected,passed=search.Passed;
+            float best=search.Length,bestGoal=search.GoalError,bestHeading=search.HeadingError,bestSteer=search.Steer;
+            int bestSide=search.Side;
+            float[] bestAngles=search.Angles;
+            string bestDescription=search.Description;
+            Debug.Log("[ProceduralWorld] V9.2e4a SHARED TURNAROUND SEARCH COMPLETE: "+total+
+                " candidates, "+passed+" accepted; runtime-capable search, editor clearance provider; no runtime activation.");
             if(Vector3.Distance(start,rb.position)>.001f||!agent.IsWaitingForTurnaround||
                 agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward)
                 throw new InvalidOperationException("Geometry audit changed settled NPC state.");
