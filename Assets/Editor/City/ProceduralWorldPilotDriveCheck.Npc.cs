@@ -934,10 +934,10 @@ namespace DeliveryDriver.EditorTools
                         // classification. Only after the physical hold, group
                         // asphalt copies under an explicit temporary surface root.
                         var planningRoot=LocalObject(staging,local,"PW guarded planning asphalt");
-                        foreach(var surface in asphalt)
+                        foreach(var planningAsphaltCollider in asphalt)
                         {
-                            surface.transform.SetParent(planningRoot.transform,true);
-                            surface.name="Asphalt";
+                            planningAsphaltCollider.transform.SetParent(planningRoot.transform,true);
+                            planningAsphaltCollider.name="Asphalt";
                         }
                         Physics.SyncTransforms();
                         result=VerifyGuardedTurnaroundPlanning(source,agent,rb,body,wheels,a,forward,planningRoot.transform,asphalt);
