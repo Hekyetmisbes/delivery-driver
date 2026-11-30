@@ -190,6 +190,9 @@ namespace TrafficSystem
         private string editorTrafficStopSensor;
         private Collider editorTrafficStopCollider;
         private float editorTrafficStopDistance;
+        private string editorObstacleClassification;
+        private string editorTrafficStopClassification;
+        private int editorWhiskerCreepHits;
         public string EditorPilotObstacleSummary => "last sensor " + (editorObstacleSensor ?? "none") +
             ", collider " + (editorObstacleCollider != null ? editorObstacleCollider.name : "none") +
             ", body " + (editorObstacleCollider != null && editorObstacleCollider.attachedRigidbody != null ? editorObstacleCollider.attachedRigidbody.name : "none") +
@@ -198,7 +201,9 @@ namespace TrafficSystem
             ", traffic-stop collider " + (editorTrafficStopCollider != null ? editorTrafficStopCollider.name : "none") +
             ", traffic-stop body " + (editorTrafficStopCollider != null && editorTrafficStopCollider.attachedRigidbody != null ? editorTrafficStopCollider.attachedRigidbody.name : "none") +
             ", traffic-stop distance " + (editorTrafficStopCollider != null ? editorTrafficStopDistance.ToString("F3") : "n/a") +
-            ", clear cross-approach sensor hits filtered " + editorCrossApproachFiltered;
+            ", traffic-stop classification " + (editorTrafficStopClassification ?? "none") +
+            ", clear cross-approach sensor hits filtered " + editorCrossApproachFiltered +
+            ", whisker creep hits " + editorWhiskerCreepHits;
 
         public void InitializeEditorPilot(SplineRoad start, float t, bool forward, SplineRoad next)
         {
@@ -765,6 +770,7 @@ namespace TrafficSystem
                 editorTrafficStopSensor = editorObstacleSensor;
                 editorTrafficStopCollider = editorObstacleCollider;
                 editorTrafficStopDistance = editorObstacleDistance;
+                editorTrafficStopClassification = editorObstacleClassification;
             }
 #endif
             // A non-conflicting cross-approach hit is not a following lead.
@@ -857,6 +863,7 @@ namespace TrafficSystem
             editorObstacleSensor = null;
             editorObstacleCollider = null;
             editorObstacleDistance = 0f;
+            editorObstacleClassification = null;
 #endif
 
             Vector3 origin = transform.position + Vector3.up * 0.6f;
@@ -867,19 +874,19 @@ namespace TrafficSystem
             else toTarget = forward;
 
             // 1. Direct Forward SphereCast
-            CheckRay(origin, forward, avoidanceRayDistance, 0.85f, targetPosition, junctionOutgoingRoad, "forward", ref closestDistance, ref leadVehicleRb);
+            CheckRay(origin, forward, avoidanceRayDistance, 0.85f, targetPosition, junctionOutgoingRoad, "forward", false, ref closestDistance, ref leadVehicleRb);
 
             // 2. Curve Lookahead Cast (follows the spline lane ahead!)
             if (Vector3.Angle(forward, toTarget) > 4f)
             {
-                CheckRay(origin, toTarget, avoidanceRayDistance * 0.85f, 0.75f, targetPosition, junctionOutgoingRoad, "curve", ref closestDistance, ref leadVehicleRb);
+                CheckRay(origin, toTarget, avoidanceRayDistance * 0.85f, 0.75f, targetPosition, junctionOutgoingRoad, "curve", false, ref closestDistance, ref leadVehicleRb);
             }
 
             // 3 & 4. Left and Right Whiskers (±12 degrees, 12m length) for cut-ins and merging
             Vector3 leftWhisker = Quaternion.Euler(0f, -12f, 0f) * forward;
             Vector3 rightWhisker = Quaternion.Euler(0f, 12f, 0f) * forward;
-            CheckRay(origin, leftWhisker, 12f, 0.6f, targetPosition, junctionOutgoingRoad, "left whisker", ref closestDistance, ref leadVehicleRb);
-            CheckRay(origin, rightWhisker, 12f, 0.6f, targetPosition, junctionOutgoingRoad, "right whisker", ref closestDistance, ref leadVehicleRb);
+            CheckRay(origin, leftWhisker, 12f, 0.6f, targetPosition, junctionOutgoingRoad, "left whisker", true, ref closestDistance, ref leadVehicleRb);
+            CheckRay(origin, rightWhisker, 12f, 0.6f, targetPosition, junctionOutgoingRoad, "right whisker", true, ref closestDistance, ref leadVehicleRb);
 
             // 5. Flank / Lateral Proximity Detection (Yielding for Side-by-Side & Merging Traffic)
             int overlapCount =
@@ -907,8 +914,9 @@ namespace TrafficSystem
 
                     if (shouldYield)
                     {
+                        string classification = otherIsPlayer ? "player" : "overlap buffer saturated";
                         if (overlapCount < obstacleOverlapBuffer.Length && !otherIsPlayer &&
-                            IsClearStoppedCrossApproach(otherRb, targetPosition, junctionOutgoingRoad))
+                            IsClearStoppedCrossApproach(otherRb, targetPosition, junctionOutgoingRoad, false, out classification))
                         {
                             RecordCrossApproachFilter();
                             continue;
@@ -918,7 +926,7 @@ namespace TrafficSystem
                         {
                             closestDistance = effectiveDist;
                             leadVehicleRb = otherRb;
-                            RecordObstacle("flank", col, effectiveDist);
+                            RecordObstacle("flank", col, effectiveDist, classification);
                         }
                     }
                 }
@@ -928,7 +936,7 @@ namespace TrafficSystem
         }
 
         private void CheckRay(Vector3 origin, Vector3 dir, float distance, float radius,
-            Vector3 targetPosition, SplineRoad junctionOutgoingRoad, string sensor,
+            Vector3 targetPosition, SplineRoad junctionOutgoingRoad, string sensor, bool whisker,
             ref float closestDist, ref Rigidbody closestRb)
         {
             RaycastHit hit;
@@ -939,9 +947,9 @@ namespace TrafficSystem
                 Physics.SphereCast(origin, radius, dir, out hit, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore);
             if (!found || !IsBlockingObstacle(hit.collider)) return;
 
-            if (!IsClearStoppedCrossApproach(hit.rigidbody, targetPosition, junctionOutgoingRoad))
+            if (!IsClearStoppedCrossApproach(hit.rigidbody, targetPosition, junctionOutgoingRoad, whisker, out string classification))
             {
-                AcceptObstacle(hit, sensor, ref closestDist, ref closestRb);
+                AcceptObstacle(hit, sensor, classification, ref closestDist, ref closestRb);
                 return;
             }
 
@@ -954,81 +962,95 @@ namespace TrafficSystem
                 Physics.SphereCastNonAlloc(origin, radius, dir, obstacleCastBuffer, distance, obstacleLayerMask, QueryTriggerInteraction.Ignore);
             if (count == 0 || count >= obstacleCastBuffer.Length)
             {
-                AcceptObstacle(hit, sensor, ref closestDist, ref closestRb);
+                AcceptObstacle(hit, sensor, "multi-hit buffer unavailable", ref closestDist, ref closestRb);
                 return;
             }
 
-            RecordCrossApproachFilter();
+            RecordCrossApproachFilter(whisker);
             for (int i = 0; i < count; i++)
             {
                 RaycastHit candidate = obstacleCastBuffer[i];
                 if (!IsBlockingObstacle(candidate.collider)) continue;
                 if (candidate.rigidbody == hit.rigidbody) continue; // Whole body checked below.
-                if (IsClearStoppedCrossApproach(candidate.rigidbody, targetPosition, junctionOutgoingRoad))
+                if (IsClearStoppedCrossApproach(candidate.rigidbody, targetPosition, junctionOutgoingRoad, whisker, out string candidateClassification))
                 {
-                    RecordCrossApproachFilter();
+                    RecordCrossApproachFilter(whisker);
                     continue;
                 }
-                AcceptObstacle(candidate, sensor, ref closestDist, ref closestRb);
+                AcceptObstacle(candidate, sensor, candidateClassification, ref closestDist, ref closestRb);
             }
         }
 
-        private void AcceptObstacle(RaycastHit hit, string sensor, ref float closestDist, ref Rigidbody closestRb)
+        private void AcceptObstacle(RaycastHit hit, string sensor, string classification, ref float closestDist, ref Rigidbody closestRb)
         {
             if (hit.distance >= closestDist) return;
             closestDist = hit.distance;
             closestRb = hit.rigidbody;
-            RecordObstacle(sensor, hit.collider, hit.distance);
+            RecordObstacle(sensor, hit.collider, hit.distance, classification);
         }
 
-        private void RecordObstacle(string sensor, Collider collider, float distance)
+        private void RecordObstacle(string sensor, Collider collider, float distance, string classification)
         {
 #if UNITY_EDITOR
             if (!editorPilotRoute) return;
             editorObstacleSensor = sensor;
             editorObstacleCollider = collider;
             editorObstacleDistance = distance;
+            editorObstacleClassification = classification;
 #endif
         }
 
-        private void RecordCrossApproachFilter()
+        private void RecordCrossApproachFilter(bool whisker = false)
         {
             crossApproachSensorFiltered = true;
 #if UNITY_EDITOR
-            if (editorPilotRoute) editorCrossApproachFiltered++;
+            if (editorPilotRoute)
+            {
+                editorCrossApproachFiltered++;
+                if (whisker) editorWhiskerCreepHits++;
+            }
 #endif
         }
 
-        private bool IsClearStoppedCrossApproach(Rigidbody otherRb, Vector3 targetPosition, SplineRoad outgoing)
+        private bool IsClearStoppedCrossApproach(Rigidbody otherRb, Vector3 targetPosition, SplineRoad outgoing,
+            bool whisker, out string classification)
         {
-            // A reservation alone is never an obstacle exemption. Require a
-            // stationary, genuinely queued NPC on a distinct incoming arm.
+            // Reservation alone is never an obstacle exemption.
+            classification = "no owned directed junction";
             RoadIntersection junction = currentIntersectionReserved;
             if (junction == null || reservationApproachRoad == null || outgoing == null ||
-                outgoing == reservationApproachRoad || !junction.HasEntry(this) ||
-                otherRb == null || otherRb == rb || rb == null || CurrentSpeedKmh > 15f ||
-                otherRb.linearVelocity.sqrMagnitude >= .25f * .25f ||
-                otherRb.angularVelocity.sqrMagnitude >= .1f * .1f ||
-                transform.InverseTransformPoint(targetPosition).z < .5f)
+                outgoing == reservationApproachRoad || !junction.HasEntry(this) || rb == null)
                 return false;
+            classification = "not another rigidbody";
+            if (otherRb == null || otherRb == rb) return false;
+            classification = "owner speed above 15 km/h";
+            if (CurrentSpeedKmh > 15f) return false;
+            classification = "other body moving";
+            if (otherRb.linearVelocity.sqrMagnitude >= .25f * .25f ||
+                otherRb.angularVelocity.sqrMagnitude >= .1f * .1f) return false;
+            classification = "target not ahead";
+            if (transform.InverseTransformPoint(targetPosition).z < .5f) return false;
 
             NpcCarAgent other = otherRb.GetComponent<NpcCarAgent>();
-            if (other == null || !other.isActiveAndEnabled || other.IsControlledExternally ||
-                otherRb.GetComponent<CarController>() != null ||
-                other.queuedIntersection != junction || !other.isWaitingAtIntersection || !junction.HasQueuedEntry(other) ||
-                junction.HasEntry(other) || other.currentRoad == null ||
-                other.currentRoad == reservationApproachRoad || other.currentRoad == outgoing ||
+            classification = "not a normal enabled NPC";
+            if (other == null || other.IsControlledExternally || otherRb.GetComponent<CarController>() != null ||
+                !IsObstacleAgentActive(other)) return false;
+            classification = "not queued and yielding at owned junction";
+            if (other.queuedIntersection != junction || !other.isWaitingAtIntersection || !junction.HasQueuedEntry(other) ||
+                junction.HasEntry(other)) return false;
+            classification = "not a distinct directed incoming arm";
+            if (other.currentRoad == null || other.currentRoad == reservationApproachRoad || other.currentRoad == outgoing ||
                 (other.isDrivingForwardOnRoad ? other.currentRoad.endIntersection : other.currentRoad.startIntersection) != junction)
                 return false;
 
             float station = other.currentRoad.TToDistance(other.currentRoad.GetClosestT(otherRb.position));
             float remaining = other.isDrivingForwardOnRoad ? other.currentRoad.GetTotalLength() - station : station;
+            classification = "other inside 5m stop buffer";
             if (remaining < JunctionStopBuffer - 1f) return false;
 
-            // Conservative planar envelope: use actual collider bounds and
-            // a circumscribed radius about our root. Require both the finite
-            // pursuit target corridor and a short forward/velocity braking
-            // corridor to be clear. Re-evaluated every physics step.
+            // Conservative planar envelope: actual collider bounds and a
+            // circumscribed radius about our root, rechecked on every step.
+            classification = "missing physical body envelope";
             if (obstacleBodyColliders == null || other.obstacleBodyColliders == null) return false;
             Vector3 root = transform.position;
             float radius = 0f;
@@ -1045,11 +1067,20 @@ namespace TrafficSystem
             if (!hasBody || radius <= 0f) return false;
             radius += .5f;
 
+            // Whiskers warn of cut-ins on a long diagonal ray, not a path.
+            // Only for a genuinely stopped cross-arm waiter, check a finite
+            // receding braking horizon rather than demand the entire remote
+            // pursuit chord be clear. Forward, curve and flank checks retain
+            // the full target segment. Use at least the commanded creep speed
+            // for the horizon even when the owner is stationary.
             float speed = rb.linearVelocity.magnitude;
+            if (whisker) speed = Mathf.Max(speed, JunctionCreepSpeed / 3.6f);
             // Design margin, not a measured braking-distance guarantee.
             float brakeTravel = .5f + speed * .25f + speed * speed / 4f;
             Vector3 heading = Vector3.ProjectOnPlane(transform.forward, Vector3.up).normalized;
             Vector3 velocity = Vector3.ProjectOnPlane(rb.linearVelocity, Vector3.up);
+            Vector3 toTarget = Vector3.ProjectOnPlane(targetPosition - root, Vector3.up);
+            Vector3 corridorTarget = whisker ? root + Vector3.ClampMagnitude(toTarget, brakeTravel) : targetPosition;
             bool otherHasBody = false;
             foreach (Collider col in other.obstacleBodyColliders)
             {
@@ -1058,12 +1089,28 @@ namespace TrafficSystem
                 Bounds bounds = col.bounds;
                 bounds.center = new Vector3(bounds.center.x, 0f, bounds.center.z);
                 bounds.extents = new Vector3(bounds.extents.x + radius, 1f, bounds.extents.z + radius);
-                if (!PlanarSegmentClear(bounds, root, targetPosition) ||
-                    !PlanarSegmentClear(bounds, root, root + heading * brakeTravel) ||
-                    (velocity.sqrMagnitude > .01f && !PlanarSegmentClear(bounds, root, root + velocity.normalized * brakeTravel)))
-                    return false;
+                classification = whisker ? "whisker pursuit braking corridor blocked" : "full pursuit corridor blocked";
+                if (!PlanarSegmentClear(bounds, root, corridorTarget)) return false;
+                classification = "forward braking corridor blocked";
+                if (!PlanarSegmentClear(bounds, root, root + heading * brakeTravel)) return false;
+                classification = "velocity braking corridor blocked";
+                if (velocity.sqrMagnitude > .01f && !PlanarSegmentClear(bounds, root, root + velocity.normalized * brakeTravel)) return false;
             }
+            classification = otherHasBody ? "clear stopped cross approach" : "missing other physical body";
             return otherHasBody;
+        }
+
+        private bool IsObstacleAgentActive(NpcCarAgent other)
+        {
+#if UNITY_EDITOR
+            // The isolated pilot manually calls Awake/FixedUpdate without
+            // normal Play Mode activation callbacks. Match only its owned
+            // physics scene, and still require enabled and active objects.
+            if (editorPilotRoute && !Application.isPlaying)
+                return other.editorPilotRoute && other.enabled && other.gameObject.activeInHierarchy &&
+                    editorPilotPhysics.Equals(other.editorPilotPhysics);
+#endif
+            return other.isActiveAndEnabled;
         }
 
         private static bool PlanarSegmentClear(Bounds bounds, Vector3 from, Vector3 to)
