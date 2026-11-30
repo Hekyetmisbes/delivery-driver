@@ -215,6 +215,133 @@ namespace DeliveryDriver.EditorTools
                 throw new InvalidOperationException("Missing vehicle setting "+key);
             return p.floatValue;
         }
+        // Replay the measured V9.1l collision pose without a vehicle, simulation,
+        // mesh modification, or scene save. Rounded Console pose is diagnostic only.
+        private const string CurbPoseDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Node 1793 Curb Contact";
+        [MenuItem(CurbPoseDiagnosticMenu,false,23)]
+        private static void DiagnoseNode1793CurbContact()
+        {
+            try
+            {
+                var scene=SceneManager.GetActiveScene();
+                if(!CanDiagnoseWideDynamics()||SceneManager.sceneCount!=1||scene.isDirty||
+                    scene.path!="Assets/ProceduralPilotTests/Istanbul_Buildings_Wide_500m_20261129_135838_43031d13/RoadRepairPilot_20261130_152938_d7c4d9d9.unity")
+                    throw new InvalidOperationException("Open only the clean V9.1l recorded RoadRepairPilot scene in Edit Mode.");
+                Action verify=ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(scene);
+                if(verify==null)return;
+                var root=scene.GetRootGameObjects().Single(o=>o.name=="PW Physical Pilot - Neighborhood and Buildings");
+                var roadRoot=root.transform.Find("Roads and junction visuals");
+                var curb=roadRoot?.Find("Intersection_Pilot_Node_1793/SidewalkBase")?.GetComponent<MeshCollider>();
+                if(curb==null||!curb.enabled||curb.sharedMesh==null||curb.convex||
+                    curb.GetComponent<MeshFilter>()?.sharedMesh!=curb.sharedMesh)
+                    throw new InvalidOperationException("Recorded SidewalkBase mesh/collider unavailable or mismatched.");
+                var asphalt=roadRoot.GetComponentsInChildren<MeshCollider>(false).Where(c=>c.enabled&&
+                    c.name=="Asphalt"&&c.gameObject.layer==LayerMask.NameToLayer("Road")&&c.sharedMesh!=null).ToList();
+                if(asphalt.Count==0)throw new InvalidOperationException("Audited asphalt unavailable.");
+                var car=ReadVehicle();
+                Vector3 pose=new Vector3(-360.1707f,.1512f,-2607.5460f);
+                Quaternion tilted=Quaternion.Euler(-.354f,157.26f,2.704f);
+                Quaternion upright=Quaternion.Euler(0f,157.26f,0f);
+                var vertices=curb.sharedMesh.vertices.Select(v=>curb.transform.TransformPoint(v)).ToArray();
+                var indices=curb.sharedMesh.triangles;
+                Physics.SyncTransforms();
+
+                List<Vector3> ClipBoxPlane(List<Vector3> polygon,int axis,float sign,float limit)
+                {
+                    var clipped=new List<Vector3>();
+                    if(polygon.Count==0)return clipped;
+                    Vector3 prev=polygon[polygon.Count-1];
+                    float pd=limit-sign*prev[axis];
+                    foreach(var current in polygon)
+                    {
+                        float cd=limit-sign*current[axis];
+                        if((pd>=0f)!=(cd>=0f))
+                            clipped.Add(Vector3.LerpUnclamped(prev,current,pd/(pd-cd)));
+                        if(cd>=0f)clipped.Add(current);
+                        prev=current;pd=cd;
+                    }
+                    return clipped;
+                }
+
+                void InspectPose(string label,Quaternion orientation)
+                {
+                    Vector3 center=pose+orientation*car.center,half=car.size*.5f;
+                    Quaternion inverse=Quaternion.Inverse(orientation);
+                    var hits=Physics.OverlapBox(center,half,orientation,~0,QueryTriggerInteraction.Ignore);
+                    int undersideRoad=0;
+                    float undersideMin=float.PositiveInfinity;
+                    for(int z=-1;z<=1;z++)for(int x=-1;x<=1;x++)
+                    {
+                        Vector3 p=center+orientation*new Vector3(x*half.x,-half.y,z*half.z);
+                        if(AsphaltHeight(asphalt,p,out float y))
+                        {undersideRoad++;undersideMin=Mathf.Min(undersideMin,p.y-y);}
+                    }
+                    int triangles=0,onRoad=0,offRoad=0,raisedOnRoad=0;
+                    float surfaceArea=0f,projectedArea=0f,maxRaised=float.NegativeInfinity;
+                    Vector3 example=default;
+                    var details=new List<string>();
+                    for(int i=0;i<indices.Length;i+=3)
+                    {
+                        var polygon=new List<Vector3>{
+                            inverse*(vertices[indices[i]]-center),inverse*(vertices[indices[i+1]]-center),
+                            inverse*(vertices[indices[i+2]]-center)};
+                        for(int axis=0;axis<3&&polygon.Count>=3;axis++)
+                        {
+                            polygon=ClipBoxPlane(polygon,axis,1f,half[axis]);
+                            polygon=ClipBoxPlane(polygon,axis,-1f,half[axis]);
+                        }
+                        if(polygon.Count<3)continue;
+                        float triangleArea=0f,triangleProjection=0f;
+                        for(int j=1;j+1<polygon.Count;j++)
+                        {
+                            Vector3 a=center+orientation*polygon[0],b=center+orientation*polygon[j],c=center+orientation*polygon[j+1];
+                            Vector3 cross=Vector3.Cross(b-a,c-a);
+                            float area=cross.magnitude*.5f;
+                            if(area<=1e-9f)continue;
+                            triangleArea+=area;triangleProjection+=Mathf.Abs(cross.y)*.5f;
+                            // Barycentric samples on the clipped patch, not an
+                            // exhaustive curb/asphalt intersection proof.
+                            const int divisions=5;
+                            for(int u=0;u<=divisions;u++)for(int v=0;v<=divisions-u;v++)
+                            {
+                                Vector3 p=a+(b-a)*(u/(float)divisions)+(c-a)*(v/(float)divisions);
+                                if(AsphaltHeight(asphalt,p,out float y))
+                                {
+                                    onRoad++;
+                                    float raised=p.y-y;
+                                    if(raised>.01f)raisedOnRoad++;
+                                    if(raised>maxRaised){maxRaised=raised;example=p;}
+                                }
+                                else offRoad++;
+                            }
+                        }
+                        if(triangleArea<=1e-9f)continue;
+                        triangles++;surfaceArea+=triangleArea;projectedArea+=triangleProjection;
+                        if(details.Count<12)details.Add((i/3)+": "+triangleArea.ToString("F6")+" m2");
+                    }
+                    Debug.Log("[ProceduralWorld] V9.1m NODE 1793 CURB POSE "+label+
+                        ": root "+pose.ToString("F4")+"; rotation "+orientation.ToString("F6")+
+                        "; target overlap query "+hits.Contains(curb)+"; total overlaps "+hits.Length+
+                        "; underside asphalt probes "+undersideRoad+"/9, minimum "+
+                        (undersideRoad==0?"unmeasured":undersideMin.ToString("F6")+" m")+
+                        "; clipped curb triangles "+triangles+", surface area "+surfaceArea.ToString("F6")+
+                        " m2, summed projected area "+projectedArea.ToString("F6")+" m2"+
+                        "; clipped patch samples on/off asphalt "+onRoad+"/"+offRoad+
+                        ", on asphalt >10mm raised "+raisedOnRoad+
+                        "; maximum sampled curb above asphalt "+(onRoad==0?"unmeasured":maxRaised.ToString("F6")+" m at "+example.ToString("F4"))+
+                        "; first triangle indices/areas "+string.Join(", ",details)+
+                        ". Approximate recorded pose; projected areas are not union areas, sample coverage is not exhaustive.");
+                }
+                InspectPose("RECORDED_TILT",tilted);
+                InspectPose("UPRIGHT_SAME_ROOT",upright);
+                verify();
+                Debug.Log("[ProceduralWorld] V9.1m NODE 1793 CURB POSE REVIEW COMPLETE: two static poses inspected; source/evidence unchanged. No vehicle simulation, repair, save or driving PASS. Full Generate locked.");
+            }
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1m CURB POSE REVIEW BLOCKED: "+ex.Message);Debug.LogException(ex);}
+        }
+        [MenuItem(CurbPoseDiagnosticMenu,true)]
+        private static bool CanDiagnoseNode1793CurbContact()=>CanDiagnoseWideDynamics();
+
         private const string DynamicsDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan Dynamics";
         private const string ComDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan COM Candidate";
         [MenuItem(DynamicsDiagnosticMenu,false,21)]
