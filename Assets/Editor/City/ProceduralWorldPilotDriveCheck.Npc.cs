@@ -75,7 +75,20 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundGeometryMenu,true)]
         private static bool CanRunWideNpcTurnaroundGeometry()=>CanRunWideSingleNpc();
 
-        private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false)
+        private const string NpcTurnaroundPhysicalMenu="Tools/Delivery Driver/City/Run Wide District NPC Physical Turnaround Pilot";
+        [MenuItem(NpcTurnaroundPhysicalMenu,false,34)]
+        private static void RunWideNpcTurnaroundPhysical()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true,turnaroundPhysical:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e2b PHYSICAL TURNAROUND CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e2b PHYSICAL TURNAROUND STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundPhysicalMenu,true)]
+        private static bool CanRunWideNpcTurnaroundPhysical()=>CanRunWideSingleNpc();
+
+        private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
+            bool turnaroundPhysical=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -369,7 +382,7 @@ namespace DeliveryDriver.EditorTools
                 void Tick(bool grounded)
                 {
                     physics.Simulate(dt);stepsTaken++;Sample(grounded);
-                    if(stepsTaken%50==0&&EditorUtility.DisplayCancelableProgressBar("V9.2b isolated single NPC",
+                    if(stepsTaken%50==0&&EditorUtility.DisplayCancelableProgressBar(turnaroundPhysical?"V9.2e2b isolated physical turnaround":"V9.2b isolated single NPC",
                         "Steps "+stepsTaken+", road "+agent.CurrentRoad.name+", speed "+agent.CurrentSpeedKmh.ToString("F1"),
                         Mathf.Clamp01(stepsTaken*dt/70f)))throw new OperationCanceledException();
                 }
@@ -428,7 +441,12 @@ namespace DeliveryDriver.EditorTools
                     if(turnaroundGeometry)
                     {
                         Debug.Log(result);
-                        result=AuditTerminalTurnaroundGeometry(source,physics,agent,rb,body,wheels,a,forward,asphalt,remaining);
+                        result=AuditTerminalTurnaroundGeometry(source,physics,agent,rb,body,wheels,a,forward,asphalt,remaining,
+                            turnaroundPhysical,dt,Tick);
+                        if(turnaroundPhysical)
+                            result+="; total "+stepsTaken+" physics steps including approach, total traveled "+distance.ToString("F2")+
+                                " m, asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum clearance "+
+                                minClearance.ToString("F6")+" m, maximum tilt "+tilt.ToString("F2")+" deg";
                     }
                 }
                 else
@@ -476,7 +494,7 @@ namespace DeliveryDriver.EditorTools
         // issue wheel inputs or interpret a sampled path as physical proof.
         private static string AuditTerminalTurnaroundGeometry(Scene source,PhysicsScene physics,NpcCarAgent agent,
             Rigidbody rb,BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,
-            List<MeshCollider> asphalt,float remaining)
+            List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick)
         {
             const float margin=.20f, sampleStep=.20f, goalError=.60f, goalHeading=10f;
             var settings=new SerializedObject(agent);
@@ -537,6 +555,7 @@ namespace DeliveryDriver.EditorTools
             int total=0,goalRejected=0,asphaltRejected=0,overlapRejected=0,passed=0;
             float best=float.PositiveInfinity,bestGoal=0f,bestHeading=0f;
             string bestDescription=null;
+            float bestSteer=0f;int bestSide=0;float[] bestAngles=null;
             Vector3 initialRear=start+right*rearX+heading*rearZ;
             // Kinematic constant curvature about rear axle, using signed
             // distance (reverse is negative), positive yaw toward right.
@@ -620,6 +639,7 @@ namespace DeliveryDriver.EditorTools
                 if(path<best)
                 {
                     best=path;bestGoal=error;bestHeading=angle;
+                    bestSteer=steer;bestSide=side;bestAngles=new[]{a,b,c};
                     bestDescription="steer "+steer.ToString("F1")+" deg, initial "+(side>0?"right":"left")+
                         ", forward/reverse/forward yaw "+a.ToString("F0")+"/"+b.ToString("F0")+"/"+c.ToString("F0")+
                         " deg, end remaining "+rem.ToString("F3")+" m";
@@ -642,7 +662,7 @@ namespace DeliveryDriver.EditorTools
             if(Vector3.Distance(start,rb.position)>.001f||!agent.IsWaitingForTurnaround||
                 agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward)
                 throw new InvalidOperationException("Geometry audit changed settled NPC state.");
-            return "[ProceduralWorld] V9.2e2a TURNAROUND GEOMETRY AUDIT COMPLETE: "+source.path+
+            string geometryResult="[ProceduralWorld] V9.2e2a TURNAROUND GEOMETRY AUDIT COMPLETE: "+source.path+
                 "; "+road.name+"; candidates "+total+", endpoint rejected "+goalRejected+
                 ", asphalt/height rejected "+asphaltRejected+", static overlap rejected "+overlapRejected+
                 ", sampled geometry candidates "+passed+"; "+(passed==0?
@@ -650,6 +670,163 @@ namespace DeliveryDriver.EditorTools
                     "CANDIDATE FOUND: "+bestDescription+", total length "+best.ToString("F3")+
                     " m, lane error "+bestGoal.ToString("F3")+" m, heading error "+bestHeading.ToString("F2")+" deg.")+
                 " Geometry only; no wheel-driven turnaround, no runtime enablement, no scene mutation.";
+            if(!executePhysical)return geometryResult;
+            Debug.Log(geometryResult);
+            if(bestAngles==null)throw new InvalidOperationException("No checked turnaround candidate at actual settled pose; no maneuver attempted.");
+
+            // Controlled isolated wheel-input proof, deliberately not an
+            // autonomous runtime maneuver controller. No Rigidbody pose or
+            // logical lane direction is assigned. Use the measured candidate,
+            // actual yaw feedback and native motor/brake/steering only.
+            float brake=ReadFloat(settings,"braking"),accel=ReadFloat(settings,"acceleration");
+            if(!TrafficFinite(brake)||!TrafficFinite(accel)||brake<=0f||accel<=0f||
+                !TrafficFinite(dt)||dt<=0f||tick==null)
+                throw new InvalidOperationException("Invalid native wheel inputs or physics step.");
+            var terminalNode=forward?road.endIntersection:road.startIntersection;
+            if(terminalNode==null||terminalNode.HasEditorPilotEntry(agent))
+                throw new InvalidOperationException("Unexpected terminal reservation before physical maneuver.");
+            const float maximumSpeed=.60f, maximumAllowedSpeed=1f, yawTolerance=2f, pathTolerance=.50f;
+            float yawNow=0f,previousYaw=0f,travel=0f,reverseTravel=0f,peakManeuver=0f,maxPathError=0f;
+            float curvature=Mathf.Tan(bestSteer*Mathf.Deg2Rad)/wheelbase;
+            Vector3 referenceRear=initialRear;
+            float referenceYaw=0f,cumulativeGoal=0f;
+            Vector3 priorRoot=rb.position;
+            int physicalSteps=0,completed=0;
+            Vector3 ActualHeading()=>Vector3.ProjectOnPlane(rb.rotation*Vector3.forward,Vector3.up).normalized;
+            Vector3 ActualRear()
+            {
+                var h=ActualHeading();
+                return rb.position+h*rearZ+Vector3.Cross(Vector3.up,h)*rearX;
+            }
+            void Observe(int phase,float direction,float steer)
+            {
+                var h=ActualHeading();
+                if(h.sqrMagnitude<.99f)throw new InvalidOperationException("Invalid maneuver heading.");
+                float raw=Vector3.SignedAngle(heading,h,Vector3.up);
+                yawNow+=Mathf.DeltaAngle(previousYaw,raw);previousYaw=raw;
+                float speed=rb.linearVelocity.magnitude;
+                peakManeuver=Mathf.Max(peakManeuver,speed*3.6f);
+                Vector3 movement=rb.position-priorRoot;priorRoot=rb.position;
+                travel+=XZ(movement).magnitude;
+                if(direction<0f)reverseTravel+=Mathf.Max(0f,-Vector3.Dot(movement,h));
+                if(speed>maximumAllowedSpeed||Vector3.Dot(rb.linearVelocity,h)*direction<-.12f)
+                    throw new InvalidOperationException("Maneuver speed or signed travel violated at phase "+phase);
+                if(!agent.IsWaitingForTurnaround||agent.CurrentRoad!=road||
+                    agent.IsDrivingForwardOnRoad!=forward||terminalNode.HasEditorPilotEntry(agent))
+                    throw new InvalidOperationException("Physical pilot unexpectedly changed route direction or reservation.");
+                float phaseYaw=Mathf.Clamp(bestSide*yawNow-cumulativeGoal,0f,bestAngles[phase]);
+                float signedArc=phaseYaw*Mathf.Deg2Rad/curvature*direction;
+                Pose(referenceRear,referenceYaw,signedArc,curvature*bestSide*direction,out Vector3 expectedRear,out _);
+                float error=Vector2.Distance(XZ(ActualRear()),XZ(expectedRear));
+                maxPathError=Mathf.Max(maxPathError,error);
+                if(error>pathTolerance)throw new InvalidOperationException("Maneuver phase "+(phase+1)+
+                    " rear-axle deviation "+error.ToString("F3")+" m at yaw "+yawNow.ToString("F2")+" deg.");
+                // Check actual projected footprint and short native-braking
+                // prediction at each tick, in addition to existing Tick's
+                // real wheel, body, clearance, tilt and overlap guards.
+                float actualYaw=yawNow*Mathf.Deg2Rad;
+                Vector3 actualRear=ActualRear();
+                int poseCheck=CheckPose(actualRear,actualYaw);
+                if(poseCheck!=0)throw new InvalidOperationException("Maneuver phase "+(phase+1)+
+                    " current padded footprint rejected "+poseCheck+", yaw "+yawNow.ToString("F2"));
+                // While stopped no extrapolated motion is needed. When
+                // moving use measured speed, not an assumed ideal velocity.
+                if(speed>.05f)
+                {
+                    float horizon=.10f+speed*.25f+speed*speed/4f;
+                    Pose(actualRear,actualYaw,horizon*direction,Mathf.Tan(steer*Mathf.Deg2Rad)/wheelbase,
+                        out Vector3 ahead,out float aheadYaw);
+                    int aheadCheck=CheckPose(ahead,aheadYaw);
+                    if(aheadCheck!=0)throw new InvalidOperationException("Maneuver phase "+(phase+1)+
+                        " projected braking footprint rejected "+aheadCheck+", yaw "+yawNow.ToString("F2"));
+                }
+            }
+            Debug.Log("[ProceduralWorld] V9.2e2b PHYSICAL TURNAROUND READY: "+road.name+
+                "; "+bestDescription+"; native wheel inputs; target speed 2.16 km/h, max 3.60 km/h; no runtime enablement.");
+            try
+            {
+                for(int phase=0;phase<3;phase++)
+                {
+                    float angle=bestAngles[phase];
+                    if(angle<=.001f)continue;
+                    float direction=phase==1?-1f:1f;
+                    float steer=bestSteer*bestSide*direction;
+                    float goal=cumulativeGoal+angle;
+                    float phaseStartTravel=travel;
+                    int settled=0;
+                    bool finished=false;
+                    for(int i=0;i<Mathf.CeilToInt(45f/dt);i++)
+                    {
+                        float left=goal-bestSide*yawNow;
+                        if(left < -yawTolerance)throw new InvalidOperationException("Maneuver phase "+(phase+1)+
+                            " yaw overshoot "+(-left).ToString("F2")+" deg.");
+                        float desired=Mathf.Min(maximumSpeed,Mathf.Max(.10f,left*.025f));
+                        float along=Vector3.Dot(rb.linearVelocity,ActualHeading())*direction;
+                        bool stopping=left<=.8f;
+                        float motor=0f,brakeInput=0f;
+                        if(stopping)brakeInput=brake;
+                        else if(along>desired+.06f)brakeInput=brake*.20f;
+                        else motor=direction*Mathf.Clamp((desired-along)*accel,accel*.075f,accel*.30f);
+                        agent.SetDriveInputs(motor,brakeInput,steer);
+                        tick(true);physicalSteps++;
+                        Observe(phase,direction,steer);
+                        left=goal-bestSide*yawNow;
+                        settled=left<=yawTolerance&&left>=-yawTolerance&&
+                            rb.linearVelocity.magnitude<.05f&&rb.angularVelocity.magnitude<.05f&&stopping?settled+1:0;
+                        if(settled*dt>=.5f){finished=true;break;}
+                    }
+                    if(!finished)throw new InvalidOperationException("Maneuver phase "+(phase+1)+" timed out; target "+goal.ToString("F2")+
+                        " deg, measured "+(bestSide*yawNow).ToString("F2")+" deg.");
+                    Pose(referenceRear,referenceYaw,angle*Mathf.Deg2Rad/curvature*direction,curvature*bestSide*direction,
+                        out Vector3 nextRear,out float nextYaw);
+                    referenceRear=nextRear;referenceYaw=nextYaw;cumulativeGoal=goal;completed++;
+                    Debug.Log("[ProceduralWorld] V9.2e2b MANEUVER PHASE COMPLETE: "+(phase+1)+
+                        "; "+(direction>0f?"forward":"reverse")+", target cumulative yaw "+goal.ToString("F2")+
+                        ", actual "+(bestSide*yawNow).ToString("F2")+" deg, traveled "+
+                        (travel-phaseStartTravel).ToString("F3")+" m, stopped samples "+settled+
+                        ", max rear-axle error "+maxPathError.ToString("F3")+" m.");
+                }
+                // Validate opposite lane and heading independently of yaw
+                // tracking. Do not consume route until runtime integration.
+                agent.SetDriveInputs(0f,brake,0f);
+                int finalStable=0;
+                for(int i=0;i<Mathf.CeilToInt(3f/dt);i++)
+                {
+                    tick(true);physicalSteps++;
+                    finalStable=rb.linearVelocity.magnitude<.05f&&rb.angularVelocity.magnitude<.05f?finalStable+1:0;
+                    if(finalStable*dt>=.5f)break;
+                }
+                float endT=road.GetClosestT(rb.position),endStation=road.TToDistance(endT);
+                float endRemaining=forward?length-endStation:endStation;
+                float laneError=Vector2.Distance(XZ(rb.position),XZ(road.GetLanePosition(endT,!forward)));
+                float headingError=Vector2.Angle(XZ(ActualHeading()),XZ(road.GetTangent(endT)*(forward?-1f:1f)));
+                if(completed!=bestAngles.Count(v=>v>.001f)||Mathf.Abs(bestSide*yawNow-180f)>yawTolerance||
+                    finalStable*dt<.5f||laneError>goalError||headingError>goalHeading||
+                    endRemaining<3f||endRemaining>Mathf.Min(length-2f,remaining+12f)||
+                    (bestAngles[1]>.001f&&reverseTravel<.5f))
+                    throw new InvalidOperationException("Physical endpoint rejected: yaw "+yawNow.ToString("F2")+
+                        ", lane error "+laneError.ToString("F3")+" m, heading "+headingError.ToString("F2")+
+                        " deg, remaining "+endRemaining.ToString("F3")+" m, reverse travel "+reverseTravel.ToString("F3"));
+                if(agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward||!agent.IsWaitingForTurnaround||
+                    terminalNode.HasEditorPilotEntry(agent))
+                    throw new InvalidOperationException("Physical pilot changed navigation before runtime integration.");
+                return "[ProceduralWorld] V9.2e2b NPC PHYSICAL TURNAROUND PILOT PASS: "+source.path+
+                    "; "+road.name+", "+completed+" native wheel phases, "+physicalSteps+" maneuver steps, "+
+                    travel.ToString("F3")+" m traveled, reverse "+reverseTravel.ToString("F3")+" m, peak "+
+                    peakManeuver.ToString("F2")+" km/h, yaw "+(bestSide*yawNow).ToString("F2")+
+                    " deg, lane error "+laneError.ToString("F3")+" m, heading error "+headingError.ToString("F2")+
+                    " deg, remaining "+endRemaining.ToString("F3")+" m, max rear-axle deviation "+maxPathError.ToString("F3")+
+                    " m, native final stop; controlled pilot inputs only, no logical direction flip, route consumption or runtime enablement";
+            }
+            catch(Exception ex)
+            {
+                agent.SetDriveInputs(0f,brake,0f);
+                if(ex is OperationCanceledException)throw;
+                throw new InvalidOperationException("physical maneuver after "+physicalSteps+" steps, completed "+completed+
+                    " phases, yaw "+yawNow.ToString("F2")+", traveled "+travel.ToString("F3")+" m, reverse "+
+                    reverseTravel.ToString("F3")+" m, peak "+peakManeuver.ToString("F2")+" km/h, max rear-axle deviation "+
+                    maxPathError.ToString("F3")+" m; "+ex.Message,ex);
+            }
         }
 
         private sealed class NpcPairState
