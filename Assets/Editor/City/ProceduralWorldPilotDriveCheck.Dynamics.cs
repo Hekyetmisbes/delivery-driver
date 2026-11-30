@@ -216,9 +216,17 @@ namespace DeliveryDriver.EditorTools
             return p.floatValue;
         }
         private const string DynamicsDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan Dynamics";
+        private const string ComDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan COM Candidate";
         [MenuItem(DynamicsDiagnosticMenu,false,21)]
-        private static void DiagnoseWideDynamics()
+        private static void DiagnoseWideDynamics()=>RunFlatDynamicsDiagnostic(false);
+        [MenuItem(ComDiagnosticMenu,false,22)]
+        private static void DiagnoseWideComCandidate()=>RunFlatDynamicsDiagnostic(true);
+        [MenuItem(ComDiagnosticMenu,true)]
+        private static bool CanDiagnoseWideComCandidate()=>CanDiagnoseWideDynamics();
+
+        private static void RunFlatDynamicsDiagnostic(bool candidateCom)
         {
+            string version=candidateCom?"V9.1k":"V9.1j";
             try
             {
                 var source=SceneManager.GetActiveScene();
@@ -235,22 +243,25 @@ namespace DeliveryDriver.EditorTools
                     c.gameObject.layer==LayerMask.NameToLayer("Road")&&c.sharedMesh!=null&&!c.convex).ToList();
                 if(asphalt.Count==0)throw new InvalidOperationException("Missing audited asphalt settings.");
                 var car=ReadVehicle();
-                Debug.Log("[ProceduralWorld] V9.1j FLAT DYNAMICS DIAGNOSTIC START: four fresh native-wheel rigs, 40/65 km/h, straight/coast versus slalom, then brake. Synthetic flat surface only; no city driving certification.");
+                Debug.Log("[ProceduralWorld] "+version+" FLAT DYNAMICS DIAGNOSTIC START: four fresh native-wheel rigs, 40/65 km/h, straight/coast versus slalom, then brake. "+
+                    (candidateCom?"COM candidate: local y=0.35m only, baseline V9.1j unchanged. ":"Serialized prefab COM baseline. ")+
+                    "Synthetic flat surface only; no city driving certification.");
                 for(int caseIndex=0;caseIndex<4;caseIndex++)
-                    RunIsolatedDynamics(source,root,car,null,asphalt,false,true,true,verify,caseIndex);
+                    RunIsolatedDynamics(source,root,car,null,asphalt,false,true,true,verify,caseIndex,candidateCom);
                 verify();
-                Debug.Log("[ProceduralWorld] V9.1j FLAT DYNAMICS DIAGNOSTIC COMPLETE: four cases reported; inspect individual outcomes. Temporary scenes closed; source unchanged; Full Generate locked. Not a blanket PASS.");
+                Debug.Log("[ProceduralWorld] "+version+" FLAT DYNAMICS DIAGNOSTIC COMPLETE: four cases reported; inspect individual outcomes. Temporary scenes closed; source unchanged; Full Generate locked. Not a blanket PASS.");
             }
-            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.1j dynamics diagnostic cancelled; inspect completed cases.");}
-            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.1j DYNAMICS DIAGNOSTIC BLOCKED: "+ex.Message);Debug.LogException(ex);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] "+version+" dynamics diagnostic cancelled; inspect completed cases.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] "+version+" DYNAMICS DIAGNOSTIC BLOCKED: "+ex.Message);Debug.LogException(ex);}
             finally{EditorUtility.ClearProgressBar();}
         }
         [MenuItem(DynamicsDiagnosticMenu,true)]
         private static bool CanDiagnoseWideDynamics()=>CanRun()&&!PilotManualDriveWindow.HasLiveSession;
 
-        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null,int diagnosticCase=-1)
+        private static void RunIsolatedDynamics(Scene source,GameObject sourceRoot,Vehicle car,List<Vector3> path,List<MeshCollider> sourceAsphalt,bool loopTest,bool manualTest=false,bool wide=false,Action verifyEvidence=null,int diagnosticCase=-1,bool candidateCom=false)
         {
             bool diagnostic=diagnosticCase>=0;
+            if(candidateCom&&!diagnostic)throw new InvalidOperationException("COM candidate is diagnostic-only.");
             if(diagnostic&&(!wide||!manualTest||loopTest||diagnosticCase>3))
                 throw new InvalidOperationException("Invalid flat dynamics diagnostic case.");
             if(loopTest&&manualTest)throw new InvalidOperationException("Choose either automated loop or manual drive.");
@@ -278,6 +289,17 @@ namespace DeliveryDriver.EditorTools
             var driveTrain=settings.FindProperty("driveTrain");
             if(centerOfMass==null||driveTrain==null||driveTrain.enumValueIndex!=0)
                 throw new InvalidOperationException("Expected current AWD Minivan configuration.");
+            Vector3 appliedCom=centerOfMass.vector3Value;
+            if(candidateCom)
+            {
+                // One deliberately isolated variable: test a low COM inside
+                // the original body without moving wheels or raising the rig.
+                appliedCom.y=.35f;
+                Vector3 comDelta=appliedCom-car.center;
+                if(Mathf.Abs(comDelta.x)>=car.size.x*.5f||Mathf.Abs(comDelta.y)>=car.size.y*.5f||
+                    Mathf.Abs(comDelta.z)>=car.size.z*.5f)
+                    throw new InvalidOperationException("COM candidate must lie inside original body bounds.");
+            }
             float motor=ReadFloat(settings,"motorTorque"),brake=ReadFloat(settings,"brakeTorque"),
                 bias=ReadFloat(settings,"frontDriveBias"),steerLimit=ReadFloat(settings,"maxSteeringAngle"),
                 ackermann=ReadFloat(settings,"ackermannSteerMultiplier");
@@ -320,7 +342,7 @@ namespace DeliveryDriver.EditorTools
                     var template=sourceAsphalt[0];
                     var pad=LocalObject(staging,local,"Synthetic flat dynamics asphalt");
                     pad.layer=template.gameObject.layer;
-                    diagnosticMesh=new Mesh{name="V9.1j temporary flat pad",hideFlags=HideFlags.HideAndDontSave};
+                    diagnosticMesh=new Mesh{name="Temporary flat dynamics pad",hideFlags=HideFlags.HideAndDontSave};
                     diagnosticMesh.vertices=new[]{new Vector3(-25f,.15f,-20f),new Vector3(-25f,.15f,300f),
                         new Vector3(25f,.15f,300f),new Vector3(25f,.15f,-20f)};
                     diagnosticMesh.triangles=new[]{0,1,2,0,2,3};
@@ -347,7 +369,7 @@ namespace DeliveryDriver.EditorTools
                 vehicle.transform.SetPositionAndRotation(new Vector3(start.x,nominal,start.z),rotation);
                 var body=vehicle.AddComponent<BoxCollider>();body.center=car.center;body.size=car.size;
                 var rb=vehicle.AddComponent<Rigidbody>();rb.mass=TestMass;rb.useGravity=true;
-                rb.centerOfMass=centerOfMass.vector3Value;
+                rb.centerOfMass=appliedCom;
                 rb.linearDamping=.02f;rb.angularDamping=.4f;rb.sleepThreshold=0f;
                 rb.collisionDetectionMode=CollisionDetectionMode.ContinuousDynamic;
                 rb.interpolation=RigidbodyInterpolation.None;rb.maxAngularVelocity=30f;
@@ -368,7 +390,7 @@ namespace DeliveryDriver.EditorTools
                     wc.forwardFriction=original.forwardFriction;wc.sidewaysFriction=original.sidewaysFriction;
                     CopyCommon(original,wc);wheels[i]=wc;
                 }
-                rb.centerOfMass=centerOfMass.vector3Value;
+                rb.centerOfMass=appliedCom;
                 wheels[0].ResetSprungMasses();
                 Physics.SyncTransforms();
                 if(source.isDirty||staging.rootCount!=0||vehicle.scene!=local||
@@ -644,6 +666,11 @@ namespace DeliveryDriver.EditorTools
                         float targetKmh=diagnosticCase<2?40f:65f;
                         bool slalom=diagnosticCase%2==1;
                         string label=(slalom?"SLALOM_BRAKE":"STRAIGHT_BRAKE")+"_"+targetKmh.ToString("F0");
+                        string diagnosticVersion=candidateCom?"V9.1k":"V9.1j";
+                        string comReport="; prefab COM "+centerOfMass.vector3Value.ToString("F4")+
+                            "; applied COM "+rb.centerOfMass.ToString("F4")+
+                            "; settled world COM "+rb.worldCenterOfMass.ToString("F4")+
+                            "; settled COM above flat asphalt "+(rb.worldCenterOfMass.y-.15f).ToString("F6")+" m";
                         string stage="acceleration";
                         float stageMin=float.PositiveInfinity,stageStart=stats.distance,diagnosticBrakingStart=-1f;
                         var stageReports=new List<string>();
@@ -651,7 +678,7 @@ namespace DeliveryDriver.EditorTools
                         float lastGas=0f,lastSteer=0f;bool lastBrake=false;
                         void MeasureStep(float gas,float steer,bool braking)
                         {
-                            if(diagnosticSteps++%50==0&&EditorUtility.DisplayCancelableProgressBar("V9.1j flat dynamics diagnostic",
+                            if(diagnosticSteps++%50==0&&EditorUtility.DisplayCancelableProgressBar(diagnosticVersion+" flat dynamics diagnostic",
                                 label+" / "+stage,Mathf.Clamp01((diagnosticCase+Mathf.Min(.99f,diagnosticSteps/2000f))/4f)))
                                 throw new OperationCanceledException();
                             lastGas=gas;lastSteer=steer;lastBrake=braking;
@@ -695,7 +722,7 @@ namespace DeliveryDriver.EditorTools
                         {
                             outcome="STOPPED";reason="; failed phase "+stage+"; "+ex.Message;
                         }
-                        Debug.Log("[ProceduralWorld] V9.1j FLAT DYNAMICS CASE "+outcome+": "+label+"; "+stats.Summary()+
+                        Debug.Log("[ProceduralWorld] "+diagnosticVersion+" FLAT DYNAMICS CASE "+outcome+": "+label+"; "+stats.Summary()+comReport+
                             "; settled clearance "+stats.settledClearance.ToString("F6")+" m; braking distance "+
                             (diagnosticBrakingStart<0f?"not reached":(stats.distance-diagnosticBrakingStart).ToString("F3")+" m")+
                             "; completed phase snapshots: "+string.Join(" | ",stageReports)+
