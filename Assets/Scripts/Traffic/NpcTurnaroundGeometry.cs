@@ -246,6 +246,84 @@ namespace TrafficSystem
     }
 
     /// <summary>
+    /// Captured active asphalt membership under an explicitly supplied road
+    /// visuals root. No name-based global discovery or scene mutation.
+    /// A changed membership, mesh reference or transform requires a new
+    /// capture and a fresh search. In-place mesh edits need caller invalidation.
+    /// Capture/IsCurrent are main-thread operations, not per-pose queries.
+    /// </summary>
+    public sealed class NpcTurnaroundSurfaceSource
+    {
+        private readonly Transform visualRoot;
+        private readonly Scene scene;
+        private readonly PhysicsScene physics;
+        private readonly MeshCollider[] surfaces;
+        private readonly Mesh[] meshes;
+        private readonly Matrix4x4[] transforms;
+        public int Count => surfaces.Length;
+
+        private static MeshCollider[] Collect(Transform root)
+        {
+            if(root==null||!root.gameObject.activeInHierarchy||!root.gameObject.scene.IsValid()||
+                !root.gameObject.scene.isLoaded||!root.gameObject.scene.GetPhysicsScene().IsValid())
+                throw new ArgumentException("Expected an active road visuals root in a loaded scene.");
+            int layer=LayerMask.NameToLayer("Road");
+            if(layer<0)throw new InvalidOperationException("Road layer is missing.");
+            var result=new List<MeshCollider>();
+            foreach(var c in root.GetComponentsInChildren<MeshCollider>(false))
+            {
+                if(c==null||!c.enabled||c.name!="Asphalt"||c.gameObject.layer!=layer)continue;
+                if(c.isTrigger||c.convex||c.sharedMesh==null||c.attachedRigidbody!=null||
+                    c.gameObject.scene!=root.gameObject.scene)
+                    throw new InvalidOperationException("Unsupported active asphalt collider under supplied road root.");
+                result.Add(c);
+            }
+            if(result.Count==0)throw new InvalidOperationException("No active asphalt surfaces in supplied road root.");
+            return result.ToArray();
+        }
+
+        private NpcTurnaroundSurfaceSource(Transform root)
+        {
+            surfaces=Collect(root);
+            visualRoot=root;scene=root.gameObject.scene;physics=scene.GetPhysicsScene();
+            meshes=new Mesh[surfaces.Length];transforms=new Matrix4x4[surfaces.Length];
+            for(int i=0;i<surfaces.Length;i++)
+            {
+                meshes[i]=surfaces[i].sharedMesh;
+                transforms[i]=surfaces[i].transform.localToWorldMatrix;
+            }
+        }
+
+        public static NpcTurnaroundSurfaceSource Capture(Transform roadVisualRoot)
+            =>new NpcTurnaroundSurfaceSource(roadVisualRoot);
+
+        public bool IsCurrent()
+        {
+            if(visualRoot==null||visualRoot.gameObject.scene!=scene||!scene.IsValid()||
+                !scene.isLoaded||!scene.GetPhysicsScene().Equals(physics))return false;
+            try
+            {
+                var current=Collect(visualRoot);
+                if(current.Length!=surfaces.Length||!new HashSet<MeshCollider>(surfaces).SetEquals(current))return false;
+                for(int i=0;i<surfaces.Length;i++)
+                {
+                    var c=surfaces[i];
+                    if(c==null||c.sharedMesh!=meshes[i]||!c.transform.localToWorldMatrix.Equals(transforms[i]))return false;
+                }
+                return true;
+            }
+            catch(ArgumentException){return false;}
+            catch(InvalidOperationException){return false;}
+        }
+
+        public MeshCollider[] GetCurrentSurfaces()
+        {
+            if(!IsCurrent())throw new InvalidOperationException("Road surface capture is stale; recapture and restart planning.");
+            return (MeshCollider[])surfaces.Clone();
+        }
+    }
+
+    /// <summary>
     /// Scene-bound sampled clearance for the existing turnaround search.
     /// Explicit asphalt whitelist; callers must supply the audited active road
     /// surfaces. No global discovery, collider/pose writes or drive commands.
