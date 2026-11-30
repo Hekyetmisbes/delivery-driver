@@ -237,6 +237,185 @@ namespace TrafficSystem
                 throw new System.InvalidOperationException("Pilot route append failed.");
         }
 
+        // Staged integration: only an isolated, geometry-checked editor
+        // pilot can supply a turnaround plan. No runtime approval yet.
+        private sealed class EditorTurnaroundState
+        {
+            public SplineRoad road;
+            public bool incoming, issued, stopping;
+            public float steer, curvature, rearX, rearZ, initialRemaining;
+            public int side, phase, stable, steps;
+            public float[] angles;
+            public Vector3 heading, right, referenceRear, priorRoot;
+            public float referenceYaw, cumulativeGoal, yaw, previousYaw, reverse, distance, peak, maxError, elapsed;
+            public System.Func<Vector3,float,int> checkPose;
+        }
+        private EditorTurnaroundState editorTurnaround;
+        public bool EditorPilotTurnaroundCompleted { get; private set; }
+        public string EditorPilotTurnaroundSummary { get; private set; }
+        public int EditorPilotRouteCount => plannedRoute.Count;
+
+        public void PrepareEditorPilotTurnaround(float steer, int side, float[] angles, float wheelbase,
+            float rearX, float rearZ, float remaining, System.Func<Vector3,float,int> checkPose, SplineRoad continuation)
+        {
+            if (Application.isPlaying || !editorPilotRoute || IsControlledExternally ||
+                !editorPilotPhysics.Equals(gameObject.scene.GetPhysicsScene()) ||
+                editorPilotPhysics.Equals(Physics.defaultPhysicsScene) || editorTurnaround != null ||
+                EditorPilotTurnaroundCompleted || rb == null || !isWaitingForTurnaround ||
+                rb.linearVelocity.magnitude >= .05f || rb.angularVelocity.magnitude >= .05f ||
+                currentIntersectionReserved != null || queuedIntersection != null || reservationExitRoad != null ||
+                plannedRoute.Count != 2 || plannedRoute[0] != currentRoad || plannedRoute[1] != currentRoad ||
+                currentRoad == null || continuation == null || continuation == currentRoad ||
+                continuation.gameObject.scene != gameObject.scene ||
+                angles == null || angles.Length != 3 || (side != -1 && side != 1) ||
+                !(steer > 0f && steer <= maxSteerAngle && wheelbase > .5f && remaining >= 3f && remaining <= 8f) ||
+                !(angles[0] > 0f && angles[1] > 0f && angles[2] > 0f &&
+                  Mathf.Abs(angles[0]+angles[1]+angles[2]-180f)<.01f) || checkPose == null)
+                throw new System.InvalidOperationException("Invalid stopped isolated turnaround plan.");
+            var heading = Vector3.ProjectOnPlane(rb.rotation * Vector3.forward, Vector3.up).normalized;
+            if (heading.sqrMagnitude < .99f) throw new System.InvalidOperationException("Invalid turnaround heading.");
+            var right = Vector3.Cross(Vector3.up, heading);
+            var rear = rb.position + heading * rearZ + right * rearX;
+            if (checkPose(rear, 0f) != 0 ||
+                !TryAppendDirectedPath(plannedRoute, currentRoad, isDrivingForwardOnRoad,
+                    new List<SplineRoad> { currentRoad, continuation }))
+                throw new System.InvalidOperationException("Turnaround start or return continuation rejected.");
+            editorTurnaround = new EditorTurnaroundState {
+                road=currentRoad, incoming=isDrivingForwardOnRoad, steer=steer, side=side,
+                curvature=Mathf.Tan(steer*Mathf.Deg2Rad)/wheelbase, rearX=rearX, rearZ=rearZ,
+                initialRemaining=remaining, angles=(float[])angles.Clone(), heading=heading, right=right,
+                referenceRear=rear, priorRoot=rb.position, checkPose=checkPose
+            };
+        }
+
+        private static void EditorTurnPose(EditorTurnaroundState state, Vector3 rear, float yaw, float distance,
+            float curvature, out Vector3 nextRear, out float nextYaw)
+        {
+            nextYaw = yaw + distance * curvature;
+            nextRear = Mathf.Abs(curvature) < .00001f
+                ? rear + distance * (state.heading*Mathf.Cos(yaw)+state.right*Mathf.Sin(yaw))
+                : rear + state.heading*((Mathf.Sin(nextYaw)-Mathf.Sin(yaw))/curvature) +
+                    state.right*((Mathf.Cos(yaw)-Mathf.Cos(nextYaw))/curvature);
+        }
+
+        private void StepEditorTurnaround()
+        {
+            var st = editorTurnaround;
+            try
+            {
+                if (!editorPilotRoute || Application.isPlaying || currentRoad != st.road ||
+                    isDrivingForwardOnRoad != st.incoming || !isWaitingForTurnaround ||
+                    currentIntersectionReserved != null || queuedIntersection != null || reservationExitRoad != null)
+                    throw new System.InvalidOperationException("Turnaround lost isolated route/ownership state.");
+                float dt = Time.fixedDeltaTime;
+                Vector3 h = Vector3.ProjectOnPlane(rb.rotation*Vector3.forward, Vector3.up).normalized;
+                if (h.sqrMagnitude < .99f) throw new System.InvalidOperationException("Invalid turnaround heading.");
+                float raw = Vector3.SignedAngle(st.heading,h,Vector3.up);
+                st.yaw += Mathf.DeltaAngle(st.previousYaw,raw);
+                st.previousYaw = raw;
+                float speed = rb.linearVelocity.magnitude;
+                Vector3 movement=rb.position-st.priorRoot;
+                st.priorRoot=rb.position;
+                st.distance += Vector3.ProjectOnPlane(movement,Vector3.up).magnitude;
+                st.peak=Mathf.Max(st.peak,speed*3.6f);
+                Vector3 rear = rb.position+h*st.rearZ+Vector3.Cross(Vector3.up,h)*st.rearX;
+                if (st.checkPose(rear,st.yaw*Mathf.Deg2Rad)!=0)
+                    throw new System.InvalidOperationException("Current padded footprint rejected.");
+                if (st.phase == 3)
+                {
+                    st.stable = speed < .05f && rb.angularVelocity.magnitude < .05f ? st.stable+1 : 0;
+                    SetDriveInputs(0f,braking,0f);
+                    if (st.stable*dt < .5f)
+                    {
+                        if ((st.elapsed+=dt)>3f) throw new System.InvalidOperationException("Final native stop timed out.");
+                        return;
+                    }
+                    float t=currentRoad.GetClosestT(rb.position);
+                    float length=currentRoad.GetTotalLength(),station=currentRoad.TToDistance(t);
+                    float remaining=st.incoming?length-station:station;
+                    float lane=Vector3.ProjectOnPlane(rb.position-currentRoad.GetLanePosition(t,!st.incoming),Vector3.up).magnitude;
+                    float headingError=Vector3.Angle(h,Vector3.ProjectOnPlane(currentRoad.GetTangent(t)*(st.incoming?-1f:1f),Vector3.up));
+                    if (Mathf.Abs(st.side*st.yaw-180f)>2f || lane>.60f || headingError>10f ||
+                        remaining<3f || remaining>Mathf.Min(length-2f,st.initialRemaining+12f) || st.reverse<.5f ||
+                        plannedRoute.Count!=3 || plannedRoute[0]!=currentRoad || plannedRoute[1]!=currentRoad ||
+                        !TryDirectedEntry(plannedRoute[2],DirectedExit(currentRoad,!st.incoming),out _))
+                        throw new System.InvalidOperationException("Final alignment/route rejected: yaw "+st.yaw.ToString("F2")+
+                            ", lane "+lane.ToString("F3")+", heading "+headingError.ToString("F2"));
+                    // Consume exactly the completed incoming occurrence. No
+                    // transform or velocity assignment; the remaining same
+                    // road is now the physically verified outgoing leg.
+                    plannedRoute.RemoveAt(0);
+                    isDrivingForwardOnRoad=!st.incoming;
+                    currentT=t;
+                    isWaitingForTurnaround=false;
+                    isWaitingInTraffic=false;
+                    currentMotorTorque=0f;currentBrakeTorque=braking;
+                    EditorPilotTurnaroundCompleted=true;
+                    EditorPilotTurnaroundSummary="3 native phases, "+st.steps+" steps, yaw "+
+                        (st.side*st.yaw).ToString("F2")+" deg, lane error "+lane.ToString("F3")+
+                        " m, heading error "+headingError.ToString("F2")+" deg, traveled "+st.distance.ToString("F3")+
+                        " m, reverse "+st.reverse.ToString("F3")+" m, peak "+st.peak.ToString("F2")+
+                        " km/h, max rear-axle error "+st.maxError.ToString("F3")+" m";
+                    editorTurnaround=null;
+                    return;
+                }
+                float direction=st.phase==1?-1f:1f, steer=st.steer*st.side*direction;
+                if(st.issued)
+                {
+                    if(direction<0f)st.reverse+=Mathf.Max(0f,-Vector3.Dot(movement,h));
+                    if(speed>1f || Vector3.Dot(rb.linearVelocity,h)*direction<-.12f)
+                        throw new System.InvalidOperationException("Maneuver speed/signed motion rejected.");
+                    float phaseYaw=Mathf.Clamp(st.side*st.yaw-st.cumulativeGoal,0f,st.angles[st.phase]);
+                    EditorTurnPose(st,st.referenceRear,st.referenceYaw,phaseYaw*Mathf.Deg2Rad/st.curvature*direction,
+                        st.curvature*st.side*direction,out Vector3 expectedRear,out _);
+                    float error=Vector3.ProjectOnPlane(rear-expectedRear,Vector3.up).magnitude;
+                    st.maxError=Mathf.Max(st.maxError,error);
+                    if(error>.50f)throw new System.InvalidOperationException("Rear-axle deviation "+error.ToString("F3"));
+                    if(speed>.05f)
+                    {
+                        float horizon=.10f+speed*.25f+speed*speed/4f;
+                        EditorTurnPose(st,rear,st.yaw*Mathf.Deg2Rad,horizon*direction,
+                            st.curvature*st.side*direction,out Vector3 ahead,out float aheadYaw);
+                        if(st.checkPose(ahead,aheadYaw)!=0)
+                            throw new System.InvalidOperationException("Projected braking footprint rejected.");
+                    }
+                    float leftAfter=st.cumulativeGoal+st.angles[st.phase]-st.side*st.yaw;
+                    st.stable=st.stopping&&Mathf.Abs(leftAfter)<=2f&&speed<.05f&&rb.angularVelocity.magnitude<.05f?st.stable+1:0;
+                    if(st.stable*dt>=.5f)
+                    {
+                        float angle=st.angles[st.phase];
+                        EditorTurnPose(st,st.referenceRear,st.referenceYaw,angle*Mathf.Deg2Rad/st.curvature*direction,
+                            st.curvature*st.side*direction,out Vector3 nextRear,out float nextYaw);
+                        st.referenceRear=nextRear;st.referenceYaw=nextYaw;st.cumulativeGoal+=angle;
+                        Debug.Log("[ProceduralWorld] V9.2e2c AGENT TURNAROUND PHASE COMPLETE: "+(st.phase+1)+
+                            "; yaw "+(st.side*st.yaw).ToString("F2")+" deg, max rear-axle error "+st.maxError.ToString("F3")+" m.");
+                        st.phase++;st.stable=0;st.elapsed=0f;st.issued=false;st.stopping=false;
+                        SetDriveInputs(0f,braking,0f);
+                        return;
+                    }
+                }
+                if((st.elapsed+=dt)>45f)throw new System.InvalidOperationException("Turnaround phase timed out.");
+                float left=st.cumulativeGoal+st.angles[st.phase]-st.side*st.yaw;
+                if(left < -2f)throw new System.InvalidOperationException("Yaw overshoot.");
+                float desired=Mathf.Min(.60f,Mathf.Max(.10f,left*.025f));
+                float along=Vector3.Dot(rb.linearVelocity,h)*direction;
+                st.stopping=left<=.8f;
+                float motor=0f,brakeInput=0f;
+                if(st.stopping)brakeInput=braking;
+                else if(along>desired+.06f)brakeInput=braking*.20f;
+                else motor=direction*Mathf.Clamp((desired-along)*acceleration,acceleration*.075f,acceleration*.30f);
+                SetDriveInputs(motor,brakeInput,steer);
+                st.issued=true;st.steps++;
+            }
+            catch(System.Exception ex)
+            {
+                SetDriveInputs(0f,braking,0f);
+                throw new System.InvalidOperationException("Agent turnaround phase "+(st.phase+1)+
+                    ", yaw "+(st.side*st.yaw).ToString("F2")+", distance "+st.distance.ToString("F3")+
+                    ", max error "+st.maxError.ToString("F3")+"; "+ex.Message,ex);
+            }
+        }
+
         public void StepEditorPilot()
         {
             if (Application.isPlaying || !editorPilotRoute || currentRoad == null ||
@@ -270,6 +449,11 @@ namespace TrafficSystem
             }
 
             ClearIntersectionState();
+#if UNITY_EDITOR
+            editorTurnaround = null;
+            EditorPilotTurnaroundCompleted = false;
+            EditorPilotTurnaroundSummary = null;
+#endif
             isWaitingForTurnaround = false;
             currentRoad = road;
             currentT = Mathf.Clamp01(t);
@@ -473,6 +657,13 @@ namespace TrafficSystem
                 return;
             }
 
+ #if UNITY_EDITOR
+            if (editorPilotRoute && editorTurnaround != null)
+            {
+                StepEditorTurnaround();
+                return;
+            }
+#endif
             if (plannedRoute.Count < 2 && Time.time >= nextPlanTime)
             {
                 PlanRouteToRandomDestination();
@@ -1336,6 +1527,9 @@ namespace TrafficSystem
 
         private void OnDisable()
         {
+#if UNITY_EDITOR
+            editorTurnaround = null;
+#endif
             ClearIntersectionState();
             isWaitingForTurnaround = false;
             isWaitingInTraffic = false;

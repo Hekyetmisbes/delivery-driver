@@ -87,8 +87,20 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundPhysicalMenu,true)]
         private static bool CanRunWideNpcTurnaroundPhysical()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundAgentMenu="Tools/Delivery Driver/City/Run Wide District NPC Agent Turnaround and Resume Pilot";
+        [MenuItem(NpcTurnaroundAgentMenu,false,35)]
+        private static void RunWideNpcTurnaroundAgent()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true,turnaroundPhysical:true,turnaroundAgent:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e2c AGENT TURNAROUND CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e2c AGENT TURNAROUND STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundAgentMenu,true)]
+        private static bool CanRunWideNpcTurnaroundAgent()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
-            bool turnaroundPhysical=false)
+            bool turnaroundPhysical=false,bool turnaroundAgent=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -250,6 +262,16 @@ namespace DeliveryDriver.EditorTools
                 }
                 if(!supported)throw new InvalidOperationException("No supported three-arm interior junction for priority pilot.");
             }
+            SplineRoad returnContinuation=null;
+            if(turnaroundAgent)
+            {
+                var returnNode=forward?first.startIntersection:first.endIntersection;
+                returnContinuation=returnNode.connectedRoads.Where(r=>r!=null&&r!=first&&r.IsUsable&&allRoads.Contains(r)&&
+                    (r.startIntersection==returnNode||r.endIntersection==returnNode)&&r.startIntersection!=r.endIntersection)
+                    .OrderBy(r=>r.name,StringComparer.Ordinal).FirstOrDefault();
+                if(returnContinuation==null)
+                    throw new InvalidOperationException("No real connected continuation at opposite terminal road end.");
+            }
             var prefab=AssetDatabase.LoadAssetAtPath<GameObject>(NpcPilotPrefab);
             if(prefab==null||prefab.GetComponent<NpcCarAgent>()==null||prefab.GetComponent<Rigidbody>()==null||
                 prefab.GetComponentsInChildren<WheelCollider>(true).Length!=4||
@@ -288,7 +310,7 @@ namespace DeliveryDriver.EditorTools
                 var asphalt=originalAsphalt.Select(c=>(MeshCollider)copies[c]).ToList();
                 var asphaltSet=new HashSet<Collider>(asphalt);
                 var nodeCopies=new Dictionary<RoadIntersection,RoadIntersection>();
-                var localRoadSources=crossTraffic?new[]{first,second,side}:new[]{first,second};
+                var localRoadSources=turnaroundAgent?new[]{first,returnContinuation}:crossTraffic?new[]{first,second,side}:new[]{first,second};
                 foreach(var node in localRoadSources.SelectMany(r=>new[]{r.startIntersection,r.endIntersection}).Distinct())
                 {
                     var obj=LocalObject(staging,local,node.name);obj.transform.position=node.transform.position;
@@ -307,6 +329,7 @@ namespace DeliveryDriver.EditorTools
                     return road;
                 }
                 var a=CopyRoad(first);var b=terminal?a:CopyRoad(second);
+                var continuation=turnaroundAgent?CopyRoad(returnContinuation):null;
                 if(pair)
                     result=CheckNpcFollowingPair(source,staging,local,physics,prefab,a,b,nodeCopies[junction],
                         forward,departForward,startT,chosenAngle,dt,asphalt,asphaltSet,
@@ -442,7 +465,7 @@ namespace DeliveryDriver.EditorTools
                     {
                         Debug.Log(result);
                         result=AuditTerminalTurnaroundGeometry(source,physics,agent,rb,body,wheels,a,forward,asphalt,remaining,
-                            turnaroundPhysical,dt,Tick);
+                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation);
                         if(turnaroundPhysical)
                             result+="; total "+stepsTaken+" physics steps including approach, total traveled "+distance.ToString("F2")+
                                 " m, asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum clearance "+
@@ -494,7 +517,8 @@ namespace DeliveryDriver.EditorTools
         // issue wheel inputs or interpret a sampled path as physical proof.
         private static string AuditTerminalTurnaroundGeometry(Scene source,PhysicsScene physics,NpcCarAgent agent,
             Rigidbody rb,BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,
-            List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick)
+            List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick,
+            bool executeAgent=false,SplineRoad continuation=null)
         {
             const float margin=.20f, sampleStep=.20f, goalError=.60f, goalHeading=10f;
             var settings=new SerializedObject(agent);
@@ -673,6 +697,75 @@ namespace DeliveryDriver.EditorTools
             if(!executePhysical)return geometryResult;
             Debug.Log(geometryResult);
             if(bestAngles==null)throw new InvalidOperationException("No checked turnaround candidate at actual settled pose; no maneuver attempted.");
+            if(executeAgent)
+            {
+                // Geometry approval only: the agent owns all maneuver commands
+                // and the verified route commit inside its isolated FixedUpdate.
+                agent.PrepareEditorPilotTurnaround(bestSteer,bestSide,bestAngles,wheelbase,rearX,rearZ,remaining,CheckPose,continuation);
+                Debug.Log("[ProceduralWorld] V9.2e2c AGENT TURNAROUND READY: "+road.name+
+                    "; "+bestDescription+"; return continuation "+continuation.name+", route occurrences "+agent.EditorPilotRouteCount+
+                    "; checked editor-only plan; native NPC FixedUpdate owns maneuver and route commit.");
+                int turnSteps=0;
+                for(int i=0;i<Mathf.CeilToInt(140f/dt);i++)
+                {
+                    var pose=rb.position;var rotation=rb.rotation;
+                    agent.StepEditorPilot();
+                    if(Vector3.Distance(pose,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f)
+                        throw new InvalidOperationException("Agent turnaround changed pose outside physics.");
+                    if(agent.EditorPilotTurnaroundCompleted)break;
+                    if(agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward||agent.EditorPilotRouteCount!=3)
+                        throw new InvalidOperationException("Agent consumed turnaround leg before physical completion.");
+                    tick(true);turnSteps++;
+                }
+                if(!agent.EditorPilotTurnaroundCompleted||agent.CurrentRoad!=road||
+                    agent.IsDrivingForwardOnRoad==forward||agent.EditorPilotRouteCount!=2||agent.IsWaitingForTurnaround||
+                    rb.linearVelocity.magnitude>=.05f||rb.angularVelocity.magnitude>=.05f)
+                    throw new InvalidOperationException("Agent did not commit verified return direction and consume exactly one occurrence.");
+                Debug.Log("[ProceduralWorld] V9.2e2c AGENT TURNAROUND COMMITTED: "+agent.EditorPilotTurnaroundSummary+
+                    "; route occurrences 3 -> 2, current road retained, direction reversed after native stop.");
+                float returnStart=road.TToDistance(road.GetClosestT(rb.position));
+                float available=forward?returnStart:road.GetTotalLength()-returnStart;
+                if(available<8f)throw new InvalidOperationException("Insufficient return road for bounded 5m autonomous departure.");
+                float returnProgress=0f,returnPeak=0f;
+                int resumeSteps=0;
+                bool resumed=false;
+                for(int i=0;i<Mathf.CeilToInt(25f/dt);i++)
+                {
+                    var pose=rb.position;var rotation=rb.rotation;
+                    agent.StepEditorPilot();
+                    if(Vector3.Distance(pose,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f)
+                        throw new InvalidOperationException("Return drive changed pose outside physics.");
+                    if(agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad==forward||
+                        agent.EditorPilotRouteCount!=2||agent.IsWaitingForTurnaround)
+                        throw new InvalidOperationException("Return drive left bounded same-road corridor or lost route suffix.");
+                    tick(true);resumeSteps++;
+                    float station=road.TToDistance(road.GetClosestT(rb.position));
+                    returnProgress=forward?returnStart-station:station-returnStart;
+                    float t=road.GetClosestT(rb.position);
+                    float laneError=Vector2.Distance(XZ(rb.position),XZ(road.GetLanePosition(t,!forward)));
+                    float headingError=Vector2.Angle(XZ(rb.rotation*Vector3.forward),XZ(road.GetTangent(t)*(forward?-1f:1f)));
+                    returnPeak=Mathf.Max(returnPeak,rb.linearVelocity.magnitude*3.6f);
+                    if(returnProgress<-.25f||laneError>1f||headingError>20f)
+                        throw new InvalidOperationException("Return lane tracking rejected: progress "+returnProgress.ToString("F3")+
+                            ", lane "+laneError.ToString("F3")+", heading "+headingError.ToString("F2"));
+                    if(returnProgress>=5f){resumed=true;break;}
+                }
+                if(!resumed)throw new InvalidOperationException("Normal NPC FixedUpdate did not resume 5m on return lane.");
+                // Final hold is a test stimulus, not an autonomous stop claim.
+                agent.SetDriveInputs(0f,ReadFloat(settings,"braking"),0f);
+                int stable=0;
+                for(int i=0;i<Mathf.CeilToInt(5f/dt);i++)
+                {
+                    tick(true);
+                    stable=rb.linearVelocity.magnitude<.15f&&rb.angularVelocity.magnitude<.1f?stable+1:0;
+                    if(stable*dt>=.5f)break;
+                }
+                if(stable*dt<.5f)throw new InvalidOperationException("Return drive did not stop under native test braking.");
+                return "[ProceduralWorld] V9.2e2c NPC AGENT TURNAROUND AND RESUME PILOT PASS: "+source.path+
+                    "; "+agent.EditorPilotTurnaroundSummary+", "+turnSteps+" maneuver physics steps, return "+returnProgress.ToString("F3")+
+                    " m, peak "+returnPeak.ToString("F2")+" km/h, "+resumeSteps+" autonomous return steps, route occurrences 3 -> 2, suffix "+
+                    continuation.name+" preserved, native test stop; checked editor-only plan, no runtime enablement or next-junction traversal certification";
+            }
 
             // Controlled isolated wheel-input proof, deliberately not an
             // autonomous runtime maneuver controller. No Rigidbody pose or
