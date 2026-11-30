@@ -23,6 +23,8 @@ namespace DeliveryDriver.EditorTools
         private Action<float,float,bool> simulate;
         private Func<string> report;
         private Action cleanup;
+        private Action<bool> setTurnAssist;
+        private bool turnAssist;
         private readonly HashSet<KeyCode> keys=new HashSet<KeyCode>();
         private bool running,follow=true,showRoute=true,wideDrive,chaseView;
         private double lastTime,accumulator,nextRepaint;
@@ -30,7 +32,7 @@ namespace DeliveryDriver.EditorTools
         private const float FixedStep=.02f;
 
         internal static void OpenSession(Scene source,Rigidbody body,WheelCollider[] wheels,Vector3 center,Vector3 size,
-            List<Vector3> path,Action<float,float,bool> simulate,Func<string> report,Action cleanup,bool wide=false)
+            List<Vector3> path,Action<float,float,bool> simulate,Func<string> report,Action cleanup,bool wide=false,Action<bool> setTurnAssist=null)
         {
             if(HasLiveSession)throw new InvalidOperationException("A manual drive session is already open.");
             var window=GetWindow<PilotManualDriveWindow>("Pilot Manual Drive");
@@ -39,6 +41,7 @@ namespace DeliveryDriver.EditorTools
                 window.source=source;window.body=body;window.wheels=wheels;window.boxCenter=center;window.boxSize=size;
                 window.route=path.ToArray();window.simulate=simulate;window.report=report;window.cleanup=cleanup;
                 window.wideDrive=wide;window.chaseView=wide;
+                window.setTurnAssist=setTurnAssist;window.turnAssist=setTurnAssist!=null;
                 window.running=false;window.keys.Clear();window.lastTime=EditorApplication.timeSinceStartup;
                 window.accumulator=0;window.lastReport=report();window.status="Ready. Click Resume and keep this window focused.";
                 window.minSize=new Vector2(330,260);
@@ -55,7 +58,7 @@ namespace DeliveryDriver.EditorTools
             catch
             {
                 // Caller still owns the preview if setup fails.
-                window.Unsubscribe();window.cleanup=null;window.simulate=null;window.report=null;
+                window.Unsubscribe();window.cleanup=null;window.simulate=null;window.report=null;window.setTurnAssist=null;
                 if(live==window)live=null;
                 throw;
             }
@@ -80,6 +83,18 @@ namespace DeliveryDriver.EditorTools
                 follow=EditorGUILayout.Toggle("Follow vehicle in Scene View",follow);
                 showRoute=EditorGUILayout.Toggle("Show verified route",showRoute);
                 if(wideDrive)chaseView=EditorGUILayout.Toggle("Low chase view",chaseView);
+                if(setTurnAssist!=null)
+                {
+                    using(new EditorGUI.DisabledScope(running))
+                    {
+                        bool enabled=EditorGUILayout.Toggle("City turn assist",turnAssist);
+                        if(enabled!=turnAssist)
+                        {
+                            setTurnAssist(enabled);turnAssist=enabled;lastReport=report();
+                        }
+                    }
+                    EditorGUILayout.HelpBox("Optional: while turning, ease off gas and brake toward 24 km/h. Straight speed is unrestricted. Pause to toggle. Slow before tight corners.",MessageType.None);
+                }
             }
             EditorGUILayout.Space();
             EditorGUILayout.LabelField("Live measurements",EditorStyles.boldLabel);
@@ -207,7 +222,7 @@ namespace DeliveryDriver.EditorTools
         {
             Pause(reason);
             Unsubscribe();
-            var close=cleanup;cleanup=null;simulate=null;
+            var close=cleanup;cleanup=null;simulate=null;setTurnAssist=null;
             if(close!=null)
             {
                 try{if(report!=null)lastReport=report();}
