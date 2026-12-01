@@ -109,6 +109,21 @@ namespace TrafficSystem
         // route occurrences, not a deduplicated set. Never grants drive ownership.
         public System.Func<bool> CaptureTurnaroundPlanningGuard() => CaptureHeldTurnaroundGuard(false);
 
+        // Capture one exact granted reservation, never a queued request.
+        // Releasing/reacquiring the same node creates a different guard;
+        // old sessions cannot be revived even at an identical vehicle pose.
+        internal System.Func<bool> CaptureReservedTurnaroundPlanningGuard()
+        {
+            var node = terminalReservationIntersection;
+            var reservation = terminalReservationGuard;
+            bool Valid() => node != null && terminalReservationIntersection == node &&
+                reservation != null && terminalReservationGuard == reservation &&
+                HasTerminalTurnaroundReservation && IsTerminalReservationCurrent();
+            if (!Valid())
+                throw new System.InvalidOperationException("Reserved planning requires a current granted terminal reservation.");
+            return Valid;
+        }
+
         private System.Func<bool> CaptureHeldTurnaroundGuard(bool allowTerminalReservation)
         {
             if(rb==null||currentRoad==null)throw new System.InvalidOperationException("No active turnaround planning vehicle.");
@@ -138,9 +153,9 @@ namespace TrafficSystem
             return IsValid;
         }
 
-        // V9.2e4i1: reservation only. A plan captured before this request
-        // is revoked by the lifetime change; integration/revalidation under
-        // ownership is a separate gate. Never interpret true as drive approval.
+        // Reservation only. A plan captured before this request is revoked
+        // by the lifetime change. Only a fresh reserved session can bind
+        // the grant. Never interpret true as drive approval.
         public bool TryRequestTerminalTurnaroundReservation()
         {
 #if UNITY_EDITOR

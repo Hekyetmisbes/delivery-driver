@@ -384,11 +384,20 @@ namespace TrafficSystem
         }
 
         public static NpcTurnaroundPlanningSession Begin(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
-            BoxCollider body,WheelCollider[] wheels)
+            BoxCollider body,WheelCollider[] wheels) => Begin(agent,source,body,wheels,false);
+
+        // Explicit reservation-bound search. The caller still owns the
+        // reservation and must cancel it on pre-motion failure/abandonment.
+        // Disposing a stale session must never release a newer grant.
+        public static NpcTurnaroundPlanningSession BeginReserved(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
+            BoxCollider body,WheelCollider[] wheels) => Begin(agent,source,body,wheels,true);
+
+        private static NpcTurnaroundPlanningSession Begin(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
+            BoxCollider body,WheelCollider[] wheels,bool reserved)
         {
             if(agent==null||source==null||body==null||wheels==null)
                 throw new ArgumentException("Missing turnaround planning input.");
-            var held=agent.CaptureTurnaroundPlanningGuard();
+            var held=reserved?agent.CaptureReservedTurnaroundPlanningGuard():agent.CaptureTurnaroundPlanningGuard();
             var rb=agent.GetComponent<Rigidbody>();
             var road=agent.CurrentRoad;
             var forward=agent.IsDrivingForwardOnRoad;

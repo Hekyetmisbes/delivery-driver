@@ -80,13 +80,23 @@ namespace TrafficSystem
         // Request creation is explicit. Caller owns provisioning the correct
         // surface source; completed tickets must be released using Cancel.
         public Ticket Enqueue(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
-            BoxCollider body,WheelCollider[] wheels)
+            BoxCollider body,WheelCollider[] wheels) => Enqueue(agent,source,body,wheels,false);
+
+        // Same queue and shared budget, explicitly bound to a granted
+        // terminal reservation. Ticket cancellation never releases ownership.
+        public Ticket EnqueueReserved(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
+            BoxCollider body,WheelCollider[] wheels) => Enqueue(agent,source,body,wheels,true);
+
+        private Ticket Enqueue(NpcCarAgent agent,NpcTurnaroundSurfaceSource source,
+            BoxCollider body,WheelCollider[] wheels,bool reserved)
         {
             if(!Application.isPlaying||!isActiveAndEnabled||owner!=this)
                 throw new InvalidOperationException("An active Play Mode planning scheduler is required.");
             if(owned.Count>=Capacity||owned.Exists(t=>t.Agent==agent))
                 throw new InvalidOperationException("Planning queue full or duplicate vehicle request.");
-            var ticket=new Ticket{Agent=agent,Session=NpcTurnaroundPlanningSession.Begin(agent,source,body,wheels)};
+            var session=reserved?NpcTurnaroundPlanningSession.BeginReserved(agent,source,body,wheels):
+                NpcTurnaroundPlanningSession.Begin(agent,source,body,wheels);
+            var ticket=new Ticket{Agent=agent,Session=session};
             owned.Add(ticket);pending.Add(ticket);
             return ticket;
         }
