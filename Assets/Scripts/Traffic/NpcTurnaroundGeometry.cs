@@ -46,6 +46,40 @@ namespace TrafficSystem
                     right*((Mathf.Cos(yaw)-Mathf.Cos(nextYaw))/curvature);
         }
 
+        // Read-only current-occupancy probe along the existing controller's
+        // braking horizon, including the actual start and intermediate poses.
+        // Speed is a caller-supplied magnitude, direction is signed travel,
+        // steer is the signed wheel command (do not multiply direction again).
+        // The existing editor controller uses .10 + v*.25 + v*v/4 and rejects
+        // speeds above 1 m/s. These are not yet certified stopping distances.
+        // No movement, prediction of foreign body motion or drive permission.
+        public static bool CheckBrakingHorizon(Vector3 heading,Vector3 rear,float yaw,
+            float speed,int direction,float steer,float wheelbase,Func<Vector3,float,int> checkPose,
+            out int samplesChecked,out int rejection,out float horizon)
+        {
+            samplesChecked=0;rejection=-1;horizon=0f;
+            if(checkPose==null||!Finite(heading.x)||!Finite(heading.y)||!Finite(heading.z)||
+                Mathf.Abs(heading.y)>.001f||Mathf.Abs(heading.sqrMagnitude-1f)>.01f||
+                !Finite(rear.x)||!Finite(rear.y)||!Finite(rear.z)||!Finite(yaw)||
+                !Finite(speed)||speed<0f||speed>1f||(direction!=1&&direction!=-1)||
+                !Finite(steer)||Mathf.Abs(steer)>35f||!Finite(wheelbase)||wheelbase<=.5f)
+                return false;
+            horizon=.10f+speed*.25f+speed*speed/4f;
+            float curvature=Mathf.Tan(steer*Mathf.Deg2Rad)/wheelbase;
+            if(!Finite(curvature))return false;
+            var right=Vector3.Cross(Vector3.up,heading);
+            int intervals=Mathf.Max(1,Mathf.CeilToInt(horizon/SampleStep));
+            for(int i=0;i<=intervals;i++)
+            {
+                AdvanceRearAxle(heading,right,rear,yaw,horizon*i/intervals*direction,curvature,
+                    out Vector3 sampleRear,out float sampleYaw);
+                samplesChecked++;
+                rejection=checkPose(sampleRear,sampleYaw);
+                if(rejection!=0)return false;
+            }
+            return true;
+        }
+
         // Recheck only the selected candidate, with the same arc math and
         // sample density as search. Current occupancy snapshot, not prediction.
         internal static bool RecheckSelected(SearchResult plan,Vector3 start,Vector3 heading,
