@@ -78,6 +78,15 @@ namespace TrafficSystem
         private RoadIntersection queuedIntersection;
         private SplineRoad reservationExitRoad;
         private SplineRoad reservationApproachRoad;
+        // Explicit opt-in request; normal terminal hold clears only normal
+        // junction state. This reservation cannot activate a controller.
+        private RoadIntersection terminalReservationIntersection;
+        private System.Func<bool> terminalReservationGuard;
+
+        public bool HasTerminalTurnaroundReservation => terminalReservationIntersection != null &&
+            terminalReservationIntersection.HasTerminalEntry(this);
+        public bool HasQueuedTerminalTurnaroundReservation => terminalReservationIntersection != null &&
+            terminalReservationIntersection.HasQueuedTerminalEntry(this);
         private Collider[] obstacleBodyColliders;
         private bool crossApproachSensorFiltered;
         private float crossApproachSpeedLimit;
@@ -98,7 +107,9 @@ namespace TrafficSystem
 
         // Read-only guard for a held turnaround planning session. Captures
         // route occurrences, not a deduplicated set. Never grants drive ownership.
-        public System.Func<bool> CaptureTurnaroundPlanningGuard()
+        public System.Func<bool> CaptureTurnaroundPlanningGuard() => CaptureHeldTurnaroundGuard(false);
+
+        private System.Func<bool> CaptureHeldTurnaroundGuard(bool allowTerminalReservation)
         {
             if(rb==null||currentRoad==null)throw new System.InvalidOperationException("No active turnaround planning vehicle.");
             var heldRb=rb;var heldRoad=currentRoad;var heldForward=isDrivingForwardOnRoad;
@@ -112,6 +123,7 @@ namespace TrafficSystem
                     turnaroundPlanningLifetime!=lifetime||isDrivingForwardOnRoad!=heldForward||
                     !isWaitingForTurnaround||IsControlledExternally||currentIntersectionReserved!=null||
                     queuedIntersection!=null||reservationExitRoad!=null||
+                    (!allowTerminalReservation&&terminalReservationIntersection!=null)||
                     heldRoute.Length<2||heldRoute[0]!=heldRoad||heldRoute[1]!=heldRoad||
                     plannedRoute.Count!=heldRoute.Length||maxSteerAngle!=heldSteer||
                     !(Vector3.Distance(rb.position,heldPosition)<=.02f)||
@@ -124,6 +136,67 @@ namespace TrafficSystem
             }
             if(!IsValid())throw new System.InvalidOperationException("Turnaround planning requires a settled unreserved repeated road leg.");
             return IsValid;
+        }
+
+        // V9.2e4i1: reservation only. A plan captured before this request
+        // is revoked by the lifetime change; integration/revalidation under
+        // ownership is a separate gate. Never interpret true as drive approval.
+        public bool TryRequestTerminalTurnaroundReservation()
+        {
+#if UNITY_EDITOR
+            if (editorTurnaround != null) return false;
+#endif
+            if (terminalReservationIntersection != null)
+            {
+                if (!IsTerminalReservationCurrent())
+                {
+                    if (!HasTerminalTurnaroundReservation) CancelTerminalTurnaroundReservation();
+                    else terminalReservationGuard = null;
+                    return false;
+                }
+                return terminalReservationIntersection.RequestTerminalEntry(this);
+            }
+
+            var node = DirectedExit(currentRoad, isDrivingForwardOnRoad);
+            if (node == null || !node.isActiveAndEnabled || node.gameObject.scene != gameObject.scene ||
+                !(Vector3.Distance(node.transform.position, transform.position) < 35f) ||
+                !IsWithinTerminalReservationStopBuffer())
+                return false;
+            try { CaptureHeldTurnaroundGuard(false); }
+            catch (System.InvalidOperationException) { return false; }
+
+            unchecked { turnaroundPlanningLifetime++; }
+            terminalReservationGuard = CaptureHeldTurnaroundGuard(true);
+            terminalReservationIntersection = node;
+            bool granted = node.RequestTerminalEntry(this);
+            if (!granted && !node.HasQueuedTerminalEntry(this))
+                CancelTerminalTurnaroundReservation();
+            return granted;
+        }
+
+        private bool IsWithinTerminalReservationStopBuffer()
+        {
+            if (rb == null || rb.isKinematic || currentRoad == null || !currentRoad.IsUsable) return false;
+            float station = currentRoad.TToDistance(currentRoad.GetClosestT(rb.position));
+            float remaining = isDrivingForwardOnRoad ? currentRoad.GetTotalLength() - station : station;
+            return remaining >= 0f && remaining <= JunctionStopBuffer + .8f;
+        }
+
+        private bool IsTerminalReservationCurrent() =>
+            terminalReservationIntersection != null && terminalReservationIntersection.isActiveAndEnabled &&
+            terminalReservationIntersection.gameObject.scene == gameObject.scene &&
+            DirectedExit(currentRoad, isDrivingForwardOnRoad) == terminalReservationIntersection &&
+            terminalReservationGuard != null && terminalReservationGuard() &&
+            IsWithinTerminalReservationStopBuffer();
+
+        // Explicit pre-motion cancellation or lifecycle cleanup only.
+        // Future execution must supply physical clearance before release.
+        public void CancelTerminalTurnaroundReservation()
+        {
+            if (terminalReservationIntersection != null)
+                terminalReservationIntersection.CancelTerminalEntry(this);
+            terminalReservationIntersection = null;
+            terminalReservationGuard = null;
         }
 
         private static readonly Collider[] obstacleOverlapBuffer = new Collider[24];
@@ -296,6 +369,7 @@ namespace TrafficSystem
                 EditorPilotTurnaroundCompleted || rb == null || !isWaitingForTurnaround ||
                 rb.linearVelocity.magnitude >= .05f || rb.angularVelocity.magnitude >= .05f ||
                 currentIntersectionReserved != null || queuedIntersection != null || reservationExitRoad != null ||
+                terminalReservationIntersection != null ||
                 plannedRoute.Count != 2 || plannedRoute[0] != currentRoad || plannedRoute[1] != currentRoad ||
                 currentRoad == null || continuation == null || continuation == currentRoad ||
                 continuation.gameObject.scene != gameObject.scene ||
@@ -481,6 +555,7 @@ namespace TrafficSystem
             }
 
             unchecked { turnaroundPlanningLifetime++; }
+            CancelTerminalTurnaroundReservation();
             ClearIntersectionState();
 #if UNITY_EDITOR
             editorTurnaround = null;
@@ -677,6 +752,32 @@ namespace TrafficSystem
 
         private void FixedUpdate()
         {
+            if (terminalReservationIntersection != null)
+            {
+                bool owned = HasTerminalTurnaroundReservation;
+                if (!IsTerminalReservationCurrent())
+                {
+                    // Stale queued intent can be cancelled. A live owner is
+                    // retained fail-closed until explicit cancellation or
+                    // lifecycle cleanup, never transferred on pose drift.
+                    if (!owned) CancelTerminalTurnaroundReservation();
+                    else
+                    {
+                        terminalReservationGuard = null;
+                        isWaitingForTurnaround = true;
+                        if (!IsControlledExternally && HasRequiredWheelColliders())
+                        {
+                            currentMotorTorque = 0f;
+                            currentBrakeTorque = braking;
+                            ApplyTorqueToWheels(0f, braking);
+                            UpdateWheelVisuals();
+                        }
+                        return;
+                    }
+                }
+                else if (!owned && !HasQueuedTerminalTurnaroundReservation)
+                    CancelTerminalTurnaroundReservation();
+            }
             if (IsControlledExternally) return;
 
             if (currentRoad == null)
@@ -1563,6 +1664,7 @@ namespace TrafficSystem
         public void ResetForPoolReturn()
         {
             unchecked { turnaroundPlanningLifetime++; }
+            CancelTerminalTurnaroundReservation();
             ClearIntersectionState();
             currentMotorTorque = 0f;
             currentBrakeTorque = 0f;
@@ -1593,6 +1695,7 @@ namespace TrafficSystem
         private void OnDisable()
         {
             unchecked { turnaroundPlanningLifetime++; }
+            CancelTerminalTurnaroundReservation();
 #if UNITY_EDITOR
             editorTurnaround = null;
 #endif

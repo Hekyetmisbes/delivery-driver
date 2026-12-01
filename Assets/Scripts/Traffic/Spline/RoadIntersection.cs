@@ -17,6 +17,10 @@ namespace TrafficSystem.Spline
         // Runtime data for traffic yield logic
         private readonly HashSet<NpcCarAgent> vehiclesInIntersection = new HashSet<NpcCarAgent>();
         private readonly Queue<NpcCarAgent> waitingVehicles = new Queue<NpcCarAgent>();
+        // Mode tags for the existing exclusive owner set and FIFO, not a
+        // second reservation arbiter.
+        private NpcCarAgent terminalOwner;
+        private readonly HashSet<NpcCarAgent> terminalWaiters = new HashSet<NpcCarAgent>();
 
         private void Awake()
         {
@@ -70,6 +74,26 @@ namespace TrafficSystem.Spline
         public bool RequestEntry(NpcCarAgent vehicle)
         {
             if (vehicle == null) return true;
+            return RequestEntry(vehicle, false);
+        }
+
+        internal bool HasTerminalEntry(NpcCarAgent vehicle) =>
+            vehicle != null && terminalOwner == vehicle && HasEntry(vehicle);
+
+        internal bool HasQueuedTerminalEntry(NpcCarAgent vehicle) =>
+            vehicle != null && terminalWaiters.Contains(vehicle) && HasQueuedEntry(vehicle);
+
+        internal bool RequestTerminalEntry(NpcCarAgent vehicle)
+        {
+            if (vehicle == null || !vehicle.isActiveAndEnabled || !isActiveAndEnabled ||
+                vehicle.gameObject.scene != gameObject.scene ||
+                !(Vector3.Distance(transform.position, vehicle.transform.position) < 35f))
+                return false;
+            return RequestEntry(vehicle, true);
+        }
+
+        private bool RequestEntry(NpcCarAgent vehicle, bool terminal)
+        {
 
             // 1. Purge stale/destroyed/inactive vehicles
             CleanStaleVehicles();
@@ -82,8 +106,13 @@ namespace TrafficSystem.Spline
             // 3. If this vehicle is already inside/approved, allow it to continue
             if (vehiclesInIntersection.Contains(vehicle))
             {
-                return true;
+                return (terminalOwner == vehicle) == terminal;
             }
+
+            // Retrying in a different mode must not convert an existing
+            // request or change its FIFO position.
+            if (waitingVehicles.Contains(vehicle) && terminalWaiters.Contains(vehicle) != terminal)
+                return false;
 
             // 4. If empty and either queue is empty or this vehicle is first in queue
             if (vehiclesInIntersection.Count == 0)
@@ -94,7 +123,9 @@ namespace TrafficSystem.Spline
                     {
                         waitingVehicles.Dequeue();
                     }
+                    terminalWaiters.Remove(vehicle);
                     vehiclesInIntersection.Add(vehicle);
+                    if (terminal) terminalOwner = vehicle;
                     return true;
                 }
             }
@@ -103,6 +134,7 @@ namespace TrafficSystem.Spline
             if (!waitingVehicles.Contains(vehicle))
             {
                 waitingVehicles.Enqueue(vehicle);
+                if (terminal) terminalWaiters.Add(vehicle);
             }
 
             return false;
@@ -112,13 +144,31 @@ namespace TrafficSystem.Spline
         {
             if (vehicle == null) return;
 
+            // Ordinary junction cleanup must not cancel terminal ownership.
+            if (HasTerminalEntry(vehicle) || HasQueuedTerminalEntry(vehicle)) return;
             vehiclesInIntersection.Remove(vehicle);
             RemoveFromQueue(vehicle);
         }
 
+        internal void CancelTerminalEntry(NpcCarAgent vehicle)
+        {
+            if (vehicle == null) return;
+            if (HasTerminalEntry(vehicle))
+            {
+                vehiclesInIntersection.Remove(vehicle);
+                terminalOwner = null;
+            }
+            if (terminalWaiters.Remove(vehicle)) RemoveFromQueue(vehicle);
+        }
+
         private void CleanStaleVehicles()
         {
-            vehiclesInIntersection.RemoveWhere(v => v == null || !v.gameObject.activeInHierarchy || Vector3.Distance(transform.position, v.transform.position) > 25f);
+            // Terminal owners require explicit cancellation/lifecycle cleanup.
+            // Distance is not evidence of maneuver clearance.
+            vehiclesInIntersection.RemoveWhere(v => v == null || !v.gameObject.activeInHierarchy ||
+                (v != terminalOwner && Vector3.Distance(transform.position, v.transform.position) > 25f));
+            if (terminalOwner == null || !vehiclesInIntersection.Contains(terminalOwner))
+                terminalOwner = null;
 
             if (waitingVehicles.Count > 0)
             {
@@ -126,10 +176,13 @@ namespace TrafficSystem.Spline
                 while (waitingVehicles.Count > 0)
                 {
                     var v = waitingVehicles.Dequeue();
-                    if (v != null && v.gameObject.activeInHierarchy && Vector3.Distance(transform.position, v.transform.position) < 35f)
+                    if (v != null && v.gameObject.activeInHierarchy &&
+                        (!terminalWaiters.Contains(v) || v.isActiveAndEnabled) &&
+                        Vector3.Distance(transform.position, v.transform.position) < 35f)
                     {
                         validQueue.Enqueue(v);
                     }
+                    else terminalWaiters.Remove(v);
                 }
                 while (validQueue.Count > 0)
                 {
