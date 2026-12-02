@@ -363,6 +363,9 @@ namespace TrafficSystem
         {
             public SplineRoad road;
             public bool incoming, issued, stopping;
+            public bool brakingHorizonEnabled, occupancyAborted;
+            public float abortSteer, wheelbase;
+            public int abortReason;
             public float steer, curvature, rearX, rearZ, initialRemaining;
             public int side, phase, stable, steps;
             public float[] angles;
@@ -374,9 +377,12 @@ namespace TrafficSystem
         public bool EditorPilotTurnaroundCompleted { get; private set; }
         public string EditorPilotTurnaroundSummary { get; private set; }
         public int EditorPilotRouteCount => plannedRoute.Count;
+        public bool EditorPilotTurnaroundOccupancyAborted => editorTurnaround != null && editorTurnaround.occupancyAborted;
+        public int EditorPilotTurnaroundAbortReason => editorTurnaround != null ? editorTurnaround.abortReason : 0;
 
         public void PrepareEditorPilotTurnaround(float steer, int side, float[] angles, float wheelbase,
-            float rearX, float rearZ, float remaining, System.Func<Vector3,float,int> checkPose, SplineRoad continuation)
+            float rearX, float rearZ, float remaining, System.Func<Vector3,float,int> checkPose, SplineRoad continuation,
+            bool testBrakingHorizon = false)
         {
             if (Application.isPlaying || !editorPilotRoute || IsControlledExternally ||
                 !editorPilotPhysics.Equals(gameObject.scene.GetPhysicsScene()) ||
@@ -390,6 +396,7 @@ namespace TrafficSystem
                 continuation.gameObject.scene != gameObject.scene ||
                 angles == null || angles.Length != 3 || (side != -1 && side != 1) ||
                 !(steer > 0f && steer <= maxSteerAngle && wheelbase > .5f && remaining >= 3f && remaining <= 8f) ||
+                (testBrakingHorizon && steer > 35f) ||
                 !(angles[0] > 0f && angles[1] > 0f && angles[2] > 0f &&
                   Mathf.Abs(angles[0]+angles[1]+angles[2]-180f)<.01f) || checkPose == null)
                 throw new System.InvalidOperationException("Invalid stopped isolated turnaround plan.");
@@ -403,6 +410,7 @@ namespace TrafficSystem
                 throw new System.InvalidOperationException("Turnaround start or return continuation rejected.");
             editorTurnaround = new EditorTurnaroundState {
                 road=currentRoad, incoming=isDrivingForwardOnRoad, steer=steer, side=side,
+                brakingHorizonEnabled=testBrakingHorizon, wheelbase=wheelbase,
                 curvature=Mathf.Tan(steer*Mathf.Deg2Rad)/wheelbase, rearX=rearX, rearZ=rearZ,
                 initialRemaining=remaining, angles=(float[])angles.Clone(), heading=heading, right=right,
                 referenceRear=rear, priorRoot=rb.position, checkPose=checkPose
@@ -442,6 +450,13 @@ namespace TrafficSystem
                 Vector3 rear = rb.position+h*st.rearZ+Vector3.Cross(Vector3.up,h)*st.rearX;
                 if (st.checkPose(rear,st.yaw*Mathf.Deg2Rad)!=0)
                     throw new System.InvalidOperationException("Current padded footprint rejected.");
+                if (st.occupancyAborted)
+                {
+                    // Sticky abort, not pause/resume: keep the interrupted
+                    // phase and route, preserve steering while braking.
+                    SetDriveInputs(0f,braking,st.abortSteer);
+                    return;
+                }
                 if (st.phase == 3)
                 {
                     st.stable = speed < .05f && rb.angularVelocity.magnitude < .05f ? st.stable+1 : 0;
@@ -481,6 +496,25 @@ namespace TrafficSystem
                     return;
                 }
                 float direction=st.phase==1?-1f:1f, steer=st.steer*st.side*direction;
+                if (st.brakingHorizonEnabled)
+                {
+                    // Check before *any* new maneuver command, including
+                    // initial launch. Only future overlap is an expected
+                    // sticky abort; invalid input/asphalt remains a failure.
+                    if (!NpcTurnaroundGeometry.CheckBrakingHorizon(st.heading,rear,st.yaw*Mathf.Deg2Rad,
+                        speed,(int)direction,steer,st.wheelbase,st.checkPose,out int samples,out int reason,out float horizon))
+                    {
+                        if (reason!=2 || samples<=1)
+                            throw new System.InvalidOperationException("Braking horizon invalid or current footprint rejected: "+reason);
+                        st.occupancyAborted=true;
+                        st.abortReason=reason;
+                        st.abortSteer=steer;
+                        SetDriveInputs(0f,braking,steer);
+                        Debug.Log("[ProceduralWorld] V9.2e4j2 NATIVE BRAKING TRIGGERED: "+samples+
+                            " samples, horizon "+horizon.ToString("F3")+" m, speed "+speed.ToString("F3")+" m/s; sticky abort.");
+                        return;
+                    }
+                }
                 if(st.issued)
                 {
                     if(direction<0f)st.reverse+=Mathf.Max(0f,-Vector3.Dot(movement,h));
@@ -492,7 +526,7 @@ namespace TrafficSystem
                     float error=Vector3.ProjectOnPlane(rear-expectedRear,Vector3.up).magnitude;
                     st.maxError=Mathf.Max(st.maxError,error);
                     if(error>.50f)throw new System.InvalidOperationException("Rear-axle deviation "+error.ToString("F3"));
-                    if(speed>.05f)
+                    if(!st.brakingHorizonEnabled&&speed>.05f)
                     {
                         float horizon=.10f+speed*.25f+speed*speed/4f;
                         EditorTurnPose(st,rear,st.yaw*Mathf.Deg2Rad,horizon*direction,
