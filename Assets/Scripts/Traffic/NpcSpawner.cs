@@ -147,6 +147,9 @@ namespace TrafficSystem
         public bool HasPendingOrActiveSpawn => spawnCoroutine != null || activeNpcs.Count > 0;
         public int ActiveNpcCount => activeNpcs.Count;
         public int PooledNpcCount => pooledNpcs.Count;
+        // The existing pool's active list is the bounded preview safety
+        // query source. No second traffic registry or update loop.
+        internal IReadOnlyList<GameObject> DistrictPreviewActiveNpcs => activeNpcs;
 
         private float nextDynamicSpawnTime;
         private float nextDynamicDespawnTime;
@@ -406,7 +409,8 @@ namespace TrafficSystem
                 if (carAgent != null)
                 {
                     carAgent.InitializeOnRoad(road, t, isForward, false);
-                    carAgent.SetDistrictPreviewGuard(districtPreview);
+                    carAgent.SetDistrictPreviewGuard(districtPreview, this,
+                        districtPreview && playerTransform != null ? playerTransform.GetComponent<Rigidbody>() : null);
                 }
 
                 NpcRecovery recovery = npc.GetComponent<NpcRecovery>();
@@ -507,6 +511,10 @@ namespace TrafficSystem
                 Collider col = spawnOverlapBuffer[i];
                 if (col == null) continue;
                 if (col.isTrigger) continue;
+                if (districtPreview && col.attachedRigidbody != null &&
+                    (col.attachedRigidbody.GetComponent<NpcCarAgent>() != null ||
+                     col.attachedRigidbody.GetComponent<CarController>() != null))
+                    return false; // Any physical vehicle inside the spawn clearance sphere.
                 if (col is TerrainCollider || IsRoadSurfaceCollider(col)) continue;
 
                 if (GetSafeColliderDistance(position, col) < staticSpawnObstacleRadius)
