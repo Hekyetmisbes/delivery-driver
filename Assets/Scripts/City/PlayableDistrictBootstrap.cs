@@ -116,6 +116,7 @@ namespace DeliveryDriver.City
                 owned.Add(spawnerObject);
                 result.Spawner = spawnerObject.AddComponent<NpcSpawner>();
                 NpcCarAgent.ResetDistrictPreviewTrafficTelemetry();
+                result.Spawner.CaptureDistrictPreviewSurfaces(visuals);
                 result.Spawner.ConfigureDistrictPreview(npcPrefab, player.transform, 6);
 
                 var camera = Camera.main;
