@@ -172,21 +172,17 @@ namespace TrafficSystem.Spline
 
             if (waitingVehicles.Count > 0)
             {
-                Queue<NpcCarAgent> validQueue = new Queue<NpcCarAgent>(waitingVehicles.Count);
-                while (waitingVehicles.Count > 0)
+                // Rotate the original FIFO exactly once. Preserve order
+                // without allocating a temporary queue on every request.
+                int count = waitingVehicles.Count;
+                for (int i = 0; i < count; i++)
                 {
                     var v = waitingVehicles.Dequeue();
                     if (v != null && v.gameObject.activeInHierarchy &&
                         (!terminalWaiters.Contains(v) || v.isActiveAndEnabled) &&
                         Vector3.Distance(transform.position, v.transform.position) < 35f)
-                    {
-                        validQueue.Enqueue(v);
-                    }
+                        waitingVehicles.Enqueue(v);
                     else terminalWaiters.Remove(v);
-                }
-                while (validQueue.Count > 0)
-                {
-                    waitingVehicles.Enqueue(validQueue.Dequeue());
                 }
             }
         }
@@ -195,15 +191,11 @@ namespace TrafficSystem.Spline
         {
             if (!waitingVehicles.Contains(vehicle)) return;
 
-            Queue<NpcCarAgent> newQueue = new Queue<NpcCarAgent>(waitingVehicles.Count);
-            while (waitingVehicles.Count > 0)
+            int count = waitingVehicles.Count;
+            for (int i = 0; i < count; i++)
             {
                 var v = waitingVehicles.Dequeue();
-                if (v != vehicle) newQueue.Enqueue(v);
-            }
-            while (newQueue.Count > 0)
-            {
-                waitingVehicles.Enqueue(newQueue.Dequeue());
+                if (v != vehicle) waitingVehicles.Enqueue(v);
             }
         }
 
