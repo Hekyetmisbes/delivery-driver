@@ -31,6 +31,7 @@ namespace DeliveryDriver.City
             public NpcSpawner Spawner { get; internal set; }
         }
 
+        private readonly List<NpcCarAgent> trafficReportAgents = new List<NpcCarAgent>(8);
         private Session session;
         private int priorRate;
         private bool ownsRate;
@@ -187,6 +188,15 @@ namespace DeliveryDriver.City
                 "; " + session.Controller.DistrictPreviewDrivingSummary() +
                 "; " + session.Follow.DistrictCameraSummary() +
                 "; observational telemetry, not automated acceptance.");
+            session.Spawner.CopyDistrictPreviewActiveAgents(trafficReportAgents);
+            double fixedAverage = NpcCarAgent.DistrictPreviewFixedSamples > 0 ?
+                NpcCarAgent.DistrictPreviewFixedTotalMs / NpcCarAgent.DistrictPreviewFixedSamples : 0d;
+            Debug.Log("[ProceduralWorld] TRAFFIC " + label + ": active controllers " +
+                trafficReportAgents.Count + ", predictive brakes " + NpcCarAgent.DistrictPreviewPredictiveBrakeSteps +
+                ", NPC fixed avg/max " + fixedAverage.ToString("F3") + "/" +
+                NpcCarAgent.DistrictPreviewFixedMaxMs.ToString("F3") + "ms");
+            foreach (var agent in trafficReportAgents)
+                Debug.Log("[ProceduralWorld] TRAFFIC AGENT " + label + ": " + agent.DistrictPreviewTrafficSummary());
         }
 
         private void OnApplicationQuit() { Finish(); }
