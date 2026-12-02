@@ -923,7 +923,7 @@ namespace TrafficSystem
             string RoadName(SplineRoad road) => road != null ? road.name : "none";
             string NodeName(RoadIntersection node) => node != null ? node.name : "none";
             string BodyName(Rigidbody body) => body != null ? body.name + "#" + body.GetInstanceID() : "none";
-            return "agent " + name + "#" + GetInstanceID() + " pos " + transform.position.ToString("F1") +
+            return "agent " + name + "#" + GetInstanceID() + " body " + BodyName(rb) + " pos " + transform.position.ToString("F1") +
                 " road " + RoadName(currentRoad) + (isDrivingForwardOnRoad ? " forward" : " reverse") +
                 " remaining " + previewRemaining.ToString("F1") + "m, next " + RoadName(previewIntendedExit) +
                 ", speed/command " + CurrentSpeedKmh.ToString("F1") + "/" + previewCommand.ToString("F1") +
