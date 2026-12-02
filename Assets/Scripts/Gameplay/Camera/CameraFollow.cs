@@ -84,6 +84,7 @@ public class CameraFollow : MonoBehaviour
     private float yawVelocity;
     private float currentFollowDistance;
     private float followDistanceVelocity;
+    private Vector3 positionVelocity;
     private bool isReversing;
     private const float MaxFollowDistanceChangePerSecond = 1.2f;
     private float currentFov;
@@ -222,6 +223,7 @@ public class CameraFollow : MonoBehaviour
     {
         currentFollowDistance = Mathf.Max(Mathf.Abs(offset.z), minHorizontalDistance);
         followDistanceVelocity = 0f;
+        positionVelocity = Vector3.zero;
         isReversing = false;
     }
 
@@ -279,9 +281,8 @@ public class CameraFollow : MonoBehaviour
         float targetHeight = Mathf.Max(offset.y, minHeightAboveTarget);
 
         Quaternion yawRotation = Quaternion.Euler(0f, currentYaw, 0f);
-        // Smooth the relative camera distance, not a lagging world-space
-        // position. The interpolated vehicle root supplies translation;
-        // hard braking cannot collapse the gap through accumulated velocity.
+        // Keep gradual speed zoom, but restore the original soft world-space
+        // chase response. Bound the actual gap separately during braking.
         float smoothT = Mathf.InverseLerp(40f, 130f, speedKmh);
         float zoomSmoothTime = Mathf.Max(.45f, Mathf.Lerp(translateSmoothTime, minTranslateSmoothTime, smoothT));
         float previousDistance = currentFollowDistance;
@@ -289,8 +290,30 @@ public class CameraFollow : MonoBehaviour
             ref followDistanceVelocity, zoomSmoothTime, MaxFollowDistanceChangePerSecond, deltaTime);
         currentFollowDistance = Mathf.Max(minHorizontalDistance, Mathf.MoveTowards(previousDistance,
             smoothedDistance, MaxFollowDistanceChangePerSecond * deltaTime));
-        transform.position = targetPos + yawRotation *
+        Vector3 desiredPosition = targetPos + yawRotation *
             new Vector3(offset.x, targetHeight, -currentFollowDistance);
+        float chaseTime = isReversing ? .04f :
+            Mathf.Max(.01f, Mathf.Lerp(translateSmoothTime, minTranslateSmoothTime, smoothT));
+        Vector3 nextPosition = Vector3.SmoothDamp(transform.position, desiredPosition,
+            ref positionVelocity, chaseTime, Mathf.Infinity, deltaTime);
+
+        // Permit natural lag, lateral movement and vertical damping, while
+        // stopping accumulated camera velocity from diving toward the bumper.
+        Vector3 relative = Quaternion.Inverse(yawRotation) * (nextPosition - targetPos);
+        float minimumGap = Mathf.Max(minHorizontalDistance, currentFollowDistance - .45f);
+        if (relative.z > -minimumGap)
+        {
+            relative.z = -minimumGap;
+            Vector3 localVelocity = Quaternion.Inverse(yawRotation) * positionVelocity;
+            localVelocity.z = Mathf.Min(0f, localVelocity.z);
+            positionVelocity = yawRotation * localVelocity;
+        }
+        if (relative.y < minHeightAboveTarget)
+        {
+            relative.y = minHeightAboveTarget;
+            positionVelocity.y = Mathf.Max(0f, positionVelocity.y);
+        }
+        transform.position = targetPos + yawRotation * relative;
 
         // 4. ROTASYON (LOOK AT & PITCH CLAMP)
         // Kameranın arabanın tavanına dik bakması (yere bakması) maxPitchAngle ile engellenir!
