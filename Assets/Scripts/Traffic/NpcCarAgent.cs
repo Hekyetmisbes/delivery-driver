@@ -858,8 +858,21 @@ namespace TrafficSystem
             return Mathf.Clamp(-lowestWheelBottomLocalY + 0.05f, 0.05f, 3f);
         }
 
+        private bool districtPreviewGuard, districtPreviewFault;
+        public bool HasDistrictPreviewFault => districtPreviewFault;
+        internal void SetDistrictPreviewGuard(bool enabled)
+        {
+            districtPreviewGuard = enabled;
+            districtPreviewFault = false;
+        }
+
         private void FixedUpdate()
         {
+            if (districtPreviewGuard && districtPreviewFault)
+            {
+                if (HasRequiredWheelColliders()) SetDriveInputs(0f, braking, 0f);
+                return;
+            }
             if (terminalReservationIntersection != null)
             {
                 bool owned = HasTerminalTurnaroundReservation;
@@ -922,6 +935,14 @@ namespace TrafficSystem
                 if (editorPilotRoute)
                     throw new System.InvalidOperationException("NPC requested subsurface teleport recovery in isolated pilot.");
                 #endif
+                if (districtPreviewGuard)
+                {
+                    districtPreviewFault = true;
+                    SetDriveInputs(0f, braking, 0f);
+                    Debug.LogError("[ProceduralWorld] V10 NPC SUBSURFACE FAULT: " + name +
+                        "; native brake, no teleport; road " + currentRoad.name);
+                    return;
+                }
                 transform.position = expectedLanePos + Vector3.up * (GetGroundClearanceOffset() + 0.35f);
                 if (rb != null)
                 {
@@ -1771,6 +1792,8 @@ namespace TrafficSystem
         // Recovery.OnDisable still cancels its own coroutine and ownership.
         public void ResetForPoolReturn()
         {
+            districtPreviewFault = false;
+            districtPreviewGuard = false;
             unchecked { turnaroundPlanningLifetime++; }
             CancelTerminalTurnaroundReservation();
             ClearIntersectionState();

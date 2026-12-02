@@ -1,0 +1,270 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using TrafficSystem;
+using TrafficSystem.Spline;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace DeliveryDriver.EditorTools
+{
+    // One integrated gameplay preview, not a manual PhysicsScene.Simulate rig.
+    internal static partial class ProceduralWorldPilotDriveCheck
+    {
+        private const string PlayableMenu="Tools/Delivery Driver/City/Play Istanbul District";
+        private const string PlayableKey="DeliveryDriver.PlayableDistrict.Source";
+        private const string PreviewNpcPrefab="Assets/Prefabs/NPCs/Minivan_NPC.prefab";
+        private static Rigidbody previewPlayer;
+        private static NpcSpawner previewSpawner;
+        private static string previewSource;
+        private static double previewStarted,previewNextSample,previewNextReport;
+        private static Vector3 previewPriorPlayer;
+        private static float previewPlayerDistance,previewNpcDistance,previewFrameMax,previewFrameSum;
+        private static int previewFrameCount,previewPeakNpcs,previewTransitions,previewFaults,previewWaiting;
+        private sealed class PreviewObservation
+        {
+            public Vector3 position;
+            public SplineRoad road;
+        }
+        private static readonly Dictionary<NpcCarAgent,PreviewObservation> previewObserved=new Dictionary<NpcCarAgent,PreviewObservation>();
+
+        [InitializeOnLoadMethod]
+        private static void InstallPlayableDistrictHook()
+        {
+            EditorApplication.playModeStateChanged-=OnPlayableDistrictState;
+            EditorApplication.playModeStateChanged+=OnPlayableDistrictState;
+        }
+
+        [MenuItem(PlayableMenu,true)]
+        private static bool CanPlayDistrict()=>CanRun()&&!PilotManualDriveWindow.HasLiveSession;
+
+        [MenuItem(PlayableMenu,false,2)]
+        private static void PlayDistrict()
+        {
+            try
+            {
+                var scene=SceneManager.GetActiveScene();
+                if(!CanPlayDistrict()||SceneManager.sceneCount!=1||scene.isDirty||
+                    !scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
+                    throw new InvalidOperationException("Open only the clean audited RoadRepairPilot scene.");
+                var verify=ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(scene);
+                if(verify==null)throw new InvalidOperationException("Missing district evidence.");
+                verify();
+                if(AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath)==null||
+                    AssetDatabase.LoadAssetAtPath<GameObject>(PreviewNpcPrefab)==null)
+                    throw new InvalidOperationException("Player or NPC prefab missing.");
+                SessionState.SetString(PlayableKey,scene.path);
+                EditorApplication.EnterPlaymode();
+            }
+            catch(Exception ex)
+            {
+                SessionState.EraseString(PlayableKey);
+                Debug.LogError("[ProceduralWorld] V10 PLAYABLE DISTRICT BLOCKED: "+ex.Message);
+                Debug.LogException(ex);
+            }
+        }
+
+        private static void OnPlayableDistrictState(PlayModeStateChange state)
+        {
+            if(state==PlayModeStateChange.EnteredPlayMode)
+            {
+                string path=SessionState.GetString(PlayableKey,"");
+                SessionState.EraseString(PlayableKey);
+                if(string.IsNullOrEmpty(path))return;
+                try{StartPlayableDistrict(path);}
+                catch(Exception ex)
+                {
+                    Debug.LogError("[ProceduralWorld] V10 PLAYABLE DISTRICT BLOCKED: "+ex.Message);
+                    Debug.LogException(ex);
+                    EditorApplication.ExitPlaymode();
+                }
+            }
+            else if(state==PlayModeStateChange.ExitingPlayMode)
+            {
+                if(previewPlayer!=null&&previewSpawner!=null)ReportPlayableDistrict("SESSION SUMMARY");
+                ClearPlayableObservation();
+            }
+            else if(state==PlayModeStateChange.EnteredEditMode)
+            {
+                SessionState.EraseString(PlayableKey);
+                ClearPlayableObservation();
+            }
+        }
+
+        private static void StartPlayableDistrict(string path)
+        {
+            ClearPlayableObservation();
+            var scene=SceneManager.GetActiveScene();
+            if(scene.path!=path||SceneManager.sceneCount!=1||!scene.GetPhysicsScene().Equals(Physics.defaultPhysicsScene))
+                throw new InvalidOperationException("Unexpected Play Mode scene or physics scene.");
+            if(UnityEngine.Object.FindObjectsByType<CarController>(FindObjectsSortMode.None).Length!=0||
+                UnityEngine.Object.FindObjectsByType<NpcSpawner>(FindObjectsSortMode.None).Length!=0||
+                UnityEngine.Object.FindObjectsByType<NpcCarAgent>(FindObjectsSortMode.None).Length!=0)
+                throw new InvalidOperationException("Existing gameplay vehicles/spawner conflict with district preview.");
+            var root=scene.GetRootGameObjects().Single(o=>o.name=="PW Physical Pilot - Neighborhood and Buildings");
+            var roads=root.GetComponentsInChildren<SplineRoad>(false).Where(r=>r.IsUsable).ToList();
+            var visuals=root.transform.Find("Roads and junction visuals");
+            if(visuals==null||roads.Count<3)throw new InvalidOperationException("Missing district graph or road surfaces.");
+            var asphalt=visuals.GetComponentsInChildren<MeshCollider>(false).Where(c=>c.enabled&&!c.isTrigger&&
+                c.name=="Asphalt"&&c.gameObject.layer==LayerMask.NameToLayer("Road")&&c.sharedMesh!=null).ToList();
+            if(asphalt.Count<roads.Count)throw new InvalidOperationException("Missing asphalt surfaces.");
+            var ground=root.GetComponentsInChildren<TerrainCollider>(false).Single();
+            var car=ReadVehicle();
+            var cycleRoads=new HashSet<SplineRoad>(FindCycles(roads).SelectMany(c=>c.roads));
+            Physics.SyncTransforms();
+            if(!TryPlayableSpawn(roads,cycleRoads,asphalt,ground,car,out Vector3 position,out Quaternion rotation,out SplineRoad spawnRoad))
+                throw new InvalidOperationException("No verified player lane spawn with forward corridor.");
+            var playerPrefab=AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath);
+            var npcPrefab=AssetDatabase.LoadAssetAtPath<GameObject>(PreviewNpcPrefab);
+            if(playerPrefab==null||npcPrefab==null)throw new InvalidOperationException("Missing vehicle prefab.");
+            var network=RoadNetworkManager.Instance;
+            if(network==null)
+                network=new GameObject("PW Playable District Road Network").AddComponent<RoadNetworkManager>();
+            network.RefreshNetwork();
+            if(!new HashSet<SplineRoad>(network.roads).SetEquals(roads))
+                throw new InvalidOperationException("Runtime network differs from audited district.");
+            var player=UnityEngine.Object.Instantiate(playerPrefab,position,rotation);
+            player.name="PW Player Minivan";
+            previewPlayer=player.GetComponent<Rigidbody>();
+            var controller=player.GetComponent<CarController>();
+            if(previewPlayer==null||previewPlayer.isKinematic||controller==null||!controller.isActiveAndEnabled)
+                throw new InvalidOperationException("Expected live native player controller and dynamic Rigidbody.");
+            var camera=Camera.main;
+            if(camera==null)
+            {
+                var cameraObject=new GameObject("PW District Camera");
+                cameraObject.tag="MainCamera";
+                camera=cameraObject.AddComponent<Camera>();
+                if(UnityEngine.Object.FindObjectsByType<AudioListener>(FindObjectsSortMode.None).Length==0)
+                    cameraObject.AddComponent<AudioListener>();
+            }
+            camera.farClipPlane=1000f;
+            var follow=camera.GetComponent<CameraFollow>();
+            if(follow==null)follow=camera.gameObject.AddComponent<CameraFollow>();
+            follow.SetTarget(player.transform);
+            follow.WarpToTarget();
+            var spawnerObject=new GameObject("PW District Traffic");
+            previewSpawner=spawnerObject.AddComponent<NpcSpawner>();
+            previewSpawner.ConfigureDistrictPreview(npcPrefab,player.transform,6);
+            Physics.SyncTransforms();
+            previewSource=path;
+            previewStarted=EditorApplication.timeSinceStartup;
+            previewNextSample=previewStarted+.25;
+            previewNextReport=previewStarted+15;
+            previewPriorPlayer=previewPlayer.position;
+            EditorApplication.update+=ObservePlayableDistrict;
+            EditorApplication.ExecuteMenuItem("Window/General/Game");
+            Debug.Log("[ProceduralWorld] V10 PLAYABLE DISTRICT READY: "+path+"; "+roads.Count+
+                " roads, player "+spawnRoad.name+", target 6 NPCs, actual Play Mode, W/A/S/D or arrows; Space handbrake. "+
+                "Terminal hold only; automatic turnaround not enabled. Stop Play Mode for session summary. Full Generate locked.");
+        }
+
+        private static bool TryPlayableSpawn(List<SplineRoad> roads,HashSet<SplineRoad> cycleRoads,
+            List<MeshCollider> asphalt,TerrainCollider ground,Vehicle car,out Vector3 position,out Quaternion rotation,out SplineRoad selected)
+        {
+            position=Vector3.zero;rotation=Quaternion.identity;selected=null;
+            var asphaltSet=new HashSet<Collider>(asphalt);
+            foreach(var road in roads.Where(cycleRoads.Contains).OrderByDescending(r=>r.GetTotalLength()).ThenBy(r=>r.name))
+            foreach(bool forward in new[]{true,false})
+            {
+                float length=road.GetTotalLength();
+                for(float station=8f;station<=length-28f;station+=4f)
+                {
+                    bool valid=true;Vector3 start=default;Quaternion startRotation=default;
+                    // Verify a 20m starting lane corridor with the existing
+                    // player suspension solve, actual wheel/box sample geometry.
+                    for(int offset=0;offset<=20&&valid;offset+=2)
+                    {
+                        float distance=forward?station+offset:length-station-offset;
+                        float t=road.DistanceToT(distance);
+                        Vector3 lane=road.GetLanePosition(t,forward);
+                        Vector3 heading=Vector3.ProjectOnPlane(road.GetTangent(t)*(forward?1f:-1f),Vector3.up).normalized;
+                        if(heading.sqrMagnitude<.99f){valid=false;break;}
+                        var q=Quaternion.LookRotation(heading,Vector3.up);
+                        var heights=new float[4];float bodySurface=float.NegativeInfinity;
+                        bool Surface(Vector3 local,out float y)
+                        {
+                            Vector3 point=lane+q*new Vector3(local.x,0f,local.z);
+                            return AsphaltHeight(asphalt,point,out y)&&
+                                ground.Raycast(new Ray(point+Vector3.up*5f,Vector3.down),out RaycastHit hit,10f)&&hit.point.y-y<=.08f;
+                        }
+                        for(int w=0;w<4;w++)if(!Surface(car.wheels[w],out heights[w])){valid=false;break;}
+                        for(int x=-1;x<=1&&valid;x++)for(int z=-1;z<=1&&valid;z++)
+                        {
+                            if(!Surface(car.center+new Vector3(x*car.size.x*.5f,0f,z*car.size.z*.5f),out float y))valid=false;
+                            else bodySurface=Mathf.Max(bodySurface,y);
+                        }
+                        if(!valid||heights.Max()-heights.Min()>.15f||
+                            !TryPilotSuspensionPose(heights,car.compressedContact,car.travel,car.target,out float nominal,out _,out _)||
+                            nominal+car.center.y-car.size.y*.5f-bodySurface<.01f){valid=false;break;}
+                        var pose=new Vector3(lane.x,nominal,lane.z);
+                        if(Physics.OverlapBox(pose+q*car.center,car.size*.5f,q,~0,QueryTriggerInteraction.Ignore)
+                            .Any(c=>!asphaltSet.Contains(c))){valid=false;break;}
+                        if(offset==0){start=pose;startRotation=q;}
+                    }
+                    if(valid){position=start;rotation=startRotation;selected=road;return true;}
+                }
+            }
+            return false;
+        }
+
+        private static void ObservePlayableDistrict()
+        {
+            if(!EditorApplication.isPlaying||previewPlayer==null||previewSpawner==null)return;
+            if(EditorApplication.isPaused)return;
+            float ms=Time.unscaledDeltaTime*1000f;
+            if(float.IsFinite(ms)&&ms>0f){previewFrameCount++;previewFrameSum+=ms;previewFrameMax=Mathf.Max(previewFrameMax,ms);}
+            double now=EditorApplication.timeSinceStartup;
+            if(now<previewNextSample)return;
+            previewNextSample=now+.25;
+            previewPlayerDistance+=Vector3.Distance(previewPriorPlayer,previewPlayer.position);
+            previewPriorPlayer=previewPlayer.position;
+            var active=previewSpawner.GetComponentsInChildren<NpcCarAgent>(false).Where(a=>a.isActiveAndEnabled).ToArray();
+            var live=new HashSet<NpcCarAgent>(active);
+            foreach(var gone in previewObserved.Keys.Where(a=>!live.Contains(a)).ToArray())previewObserved.Remove(gone);
+            previewPeakNpcs=Mathf.Max(previewPeakNpcs,active.Length);
+            previewWaiting=active.Count(a=>a.IsWaitingForTurnaround);
+            previewFaults=Mathf.Max(previewFaults,active.Count(a=>a.HasDistrictPreviewFault));
+            foreach(var npc in active)
+            {
+                if(previewObserved.TryGetValue(npc,out var prior))
+                {
+                    float delta=Vector3.Distance(prior.position,npc.transform.position);
+                    // Discontinuous observations are not credited as driving.
+                    if(delta<=12f)
+                    {
+                        previewNpcDistance+=delta;
+                        if(prior.road!=null&&npc.CurrentRoad!=null&&prior.road!=npc.CurrentRoad)previewTransitions++;
+                    }
+                }
+                previewObserved[npc]=new PreviewObservation{position=npc.transform.position,road=npc.CurrentRoad};
+            }
+            if(now>=previewNextReport)
+            {
+                previewNextReport=now+15;
+                ReportPlayableDistrict("LIVE");
+            }
+        }
+
+        private static void ReportPlayableDistrict(string label)
+        {
+            Debug.Log("[ProceduralWorld] V10 "+label+": "+previewSource+"; elapsed "+
+                (EditorApplication.timeSinceStartup-previewStarted).ToString("F1")+"s; player sampled distance "+
+                previewPlayerDistance.ToString("F1")+"m; NPC active "+previewSpawner.ActiveNpcCount+", peak "+previewPeakNpcs+
+                ", sampled distance "+previewNpcDistance.ToString("F1")+"m, observed road changes "+previewTransitions+
+                ", terminal holds "+previewWaiting+", max simultaneous subsurface faults "+previewFaults+
+                "; editor frame-time observations avg/max "+
+                (previewFrameCount>0?previewFrameSum/previewFrameCount:0f).ToString("F2")+"/"+previewFrameMax.ToString("F2")+
+                "ms; observational telemetry, not automated physical or performance PASS.");
+        }
+
+        private static void ClearPlayableObservation()
+        {
+            EditorApplication.update-=ObservePlayableDistrict;
+            previewPlayer=null;previewSpawner=null;previewSource=null;previewObserved.Clear();
+            previewPlayerDistance=previewNpcDistance=previewFrameMax=previewFrameSum=0f;
+            previewFrameCount=previewPeakNpcs=previewTransitions=previewFaults=previewWaiting=0;
+        }
+    }
+}

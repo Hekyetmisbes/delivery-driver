@@ -158,6 +158,66 @@ namespace TrafficSystem
         private static readonly RaycastHit[] spawnGroundHitBuffer = new RaycastHit[16];
         private WaitForSeconds cachedSpawnDelay;
 
+        // Opt-in bounded district preview; production defaults are unchanged.
+        private bool districtPreview;
+        public void ConfigureDistrictPreview(GameObject prefab, Transform player, int count)
+        {
+            if (!Application.isPlaying || npcContainer != null || prefab == null || player == null ||
+                count < 1 || count > 8 || prefab.GetComponent<NpcCarAgent>() == null)
+                throw new System.InvalidOperationException("Configure the bounded district preview before Start.");
+            districtPreview = true;
+            npcVehiclePrefabs = new[] { prefab };
+            playerTransform = player;
+            autoFindPlayer = false;
+            keepTrafficAroundPlayer = true;
+            spawnOnStart = true;
+            targetActiveNpcCount = count;
+            minimumSpawnSpacing = 18f;
+            playerSpawnMinDistance = 30f;
+            playerSpawnMaxDistance = 150f;
+            playerDespawnDistance = 190f;
+            maxSpawnsPerTick = 1;
+            maxSpawnAttemptsPerTick = 16;
+            initialSpawnDelay = 1f;
+            enablePooling = true;
+            warmPoolOnStart = false;
+            // Preserve normal visibility rejection and existing native spawning.
+        }
+
+        private bool TryDistrictPreviewGround(SplineRoad road, float t, Vector3 position, Vector3 forward, out Vector3 ground)
+        {
+            ground = position;
+            float station = road.TToDistance(t);
+            if (station < 12f || road.GetTotalLength() - station < 12f) return false;
+            Vector3 h = Vector3.ProjectOnPlane(forward, Vector3.up).normalized;
+            if (h.sqrMagnitude < .99f) return false;
+            var right = Vector3.Cross(Vector3.up, h);
+            int mask = LayerMask.GetMask("Road");
+            if (mask == 0) return false;
+            float lo = float.PositiveInfinity, hi = float.NegativeInfinity;
+            // Conservative Minivan spawn envelope, not a driving clearance proof.
+            for (int x = -1; x <= 1; x++)
+            for (int z = -2; z <= 2; z++)
+            {
+                Vector3 point = position + right * (x * 1.15f) + h * (z * 1.1f);
+                int n = Physics.RaycastNonAlloc(point + Vector3.up * 5f, Vector3.down,
+                    spawnGroundHitBuffer, 10f, mask, QueryTriggerInteraction.Ignore);
+                if (n == spawnGroundHitBuffer.Length) return false;
+                float y = float.NegativeInfinity;
+                for (int i = 0; i < n; i++)
+                {
+                    var hit = spawnGroundHitBuffer[i];
+                    if (hit.collider is MeshCollider && hit.collider.name == "Asphalt" &&
+                        hit.collider.gameObject.scene == gameObject.scene)
+                        y = Mathf.Max(y, hit.point.y);
+                }
+                if (!float.IsFinite(y) || Mathf.Abs(y - point.y) > .15f) return false;
+                lo = Mathf.Min(lo, y); hi = Mathf.Max(hi, y);
+                if (x == 0 && z == 0) ground.y = y;
+            }
+            return hi - lo <= .10f;
+        }
+
         private void Start()
         {
             networkManager = RoadNetworkManager.Instance;
@@ -321,7 +381,9 @@ namespace TrafficSystem
 
                 if (distToPlayerSqr < minSq || distToPlayerSqr > maxSq) continue;
 
-                if (!TryGetGroundedSpawnPosition(spawnPos, out Vector3 groundSpawnPos))
+                Vector3 groundSpawnPos;
+                if (districtPreview ? !TryDistrictPreviewGround(road, t, spawnPos, forward, out groundSpawnPos) :
+                    !TryGetGroundedSpawnPosition(spawnPos, out groundSpawnPos))
                 {
                     continue;
                 }
@@ -344,13 +406,16 @@ namespace TrafficSystem
                 if (carAgent != null)
                 {
                     carAgent.InitializeOnRoad(road, t, isForward, false);
+                    carAgent.SetDistrictPreviewGuard(districtPreview);
                 }
 
-                npc.SetActive(true);
-                ApplySpawnVelocity(npc, forward);
-
                 NpcRecovery recovery = npc.GetComponent<NpcRecovery>();
-                if (recovery != null)
+                if (districtPreview && recovery != null) recovery.enabled = false;
+                npc.SetActive(true);
+                if (districtPreview) ResetNpcPhysics(npc);
+                else ApplySpawnVelocity(npc, forward);
+
+                if (!districtPreview && recovery != null)
                 {
                     recovery.ConfigureForRuntime(false);
                     recovery.Initialize();
@@ -436,6 +501,7 @@ namespace TrafficSystem
         private bool IsSpawnPositionClear(Vector3 position, float radius)
         {
             int overlapCount = Physics.OverlapSphereNonAlloc(position, radius, spawnOverlapBuffer, spawnObstacleCheckMask, QueryTriggerInteraction.Ignore);
+            if (districtPreview && overlapCount >= spawnOverlapBuffer.Length) return false;
             for (int i = 0; i < overlapCount; i++)
             {
                 Collider col = spawnOverlapBuffer[i];
