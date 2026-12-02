@@ -91,6 +91,14 @@ namespace DeliveryDriver.EditorTools
                     if(GUILayout.Button("Create Playable District Copy",GUILayout.Height(32f)))
                         Run(()=>SetStatus("Playable copy opened: "+ProceduralWorldPilotDriveCheck.ExportPlayableDistrict(),MessageType.Info));
             }
+            if(SceneManager.GetActiveScene().name.StartsWith("PlayableDistrict_RoadRepairPilot_",StringComparison.Ordinal))
+            {
+                EditorGUILayout.LabelField("Playable district Windows build",EditorStyles.boldLabel);
+                EditorGUILayout.HelpBox("Build only this saved copy as a Windows x64 development player. The production scene list is preserved; the build uses a separate product identity for test saves. No automatic launch.",MessageType.Info);
+                using(new EditorGUI.DisabledScope(busy||physicalPilotQueued||!ProceduralWorldPilotDriveCheck.CanBuildPlayableDistrict()))
+                    if(GUILayout.Button("Build Playable District (Windows x64)",GUILayout.Height(32f)))
+                        Run(()=>SetStatus("District build ready: "+ProceduralWorldPilotDriveCheck.BuildPlayableDistrictWindows(),MessageType.Info));
+            }
             using (new EditorGUI.DisabledScope(busy || physicalPilotQueued || EditorApplication.isPlayingOrWillChangePlaymode))
             {
                 if (GUILayout.Button("Detect Terrain Layout & City Roots", GUILayout.Height(28f))) Run(Detect);
