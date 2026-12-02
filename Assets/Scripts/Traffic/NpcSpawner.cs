@@ -167,6 +167,22 @@ namespace TrafficSystem
         private readonly List<SplineRoad> districtSpawnRoads = new List<SplineRoad>();
         public int DistrictPreviewThroughRoadCount => districtThroughRoads.Count;
         public int DistrictPreviewSpawnRoadCount => districtSpawnRoads.Count;
+        public int DistrictPreviewMaintenanceSamples { get; private set; }
+        public double DistrictPreviewMaintenanceMaxMs { get; private set; }
+        public double DistrictPreviewMaintenanceTotalMs { get; private set; }
+
+        // Fill a caller-owned list for the existing preview telemetry only.
+        public void CopyDistrictPreviewActiveAgents(List<NpcCarAgent> results)
+        {
+            results.Clear();
+            for (int i = 0; i < activeNpcs.Count; i++)
+            {
+                GameObject go = activeNpcs[i];
+                if (go == null || !go.activeInHierarchy) continue;
+                NpcCarAgent agent = go.GetComponent<NpcCarAgent>();
+                if (agent != null && agent.isActiveAndEnabled) results.Add(agent);
+            }
+        }
 
         internal bool IsDistrictPreviewThroughRoad(SplineRoad road) =>
             road != null && road.IsUsable && road.gameObject.activeInHierarchy && districtThroughRoads.Contains(road);
@@ -239,7 +255,10 @@ namespace TrafficSystem
             playerSpawnMaxDistance = 150f;
             playerDespawnDistance = 190f;
             maxSpawnsPerTick = 1;
-            maxSpawnAttemptsPerTick = 16;
+            // Spread expensive asphalt/clearance probes across frames;
+            // approximately the previous attempt throughput, smaller bursts.
+            maxSpawnAttemptsPerTick = 4;
+            dynamicSpawnInterval = .1f;
             initialSpawnDelay = 1f;
             enablePooling = true;
             warmPoolOnStart = false;
@@ -327,7 +346,20 @@ namespace TrafficSystem
             if (Time.time >= nextDynamicSpawnTime)
             {
                 nextDynamicSpawnTime = Time.time + Mathf.Max(0.1f, dynamicSpawnInterval);
-                MaintainTrafficRing(player.position);
+                if (districtPreview)
+                {
+                    long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                    try { MaintainTrafficRing(player.position); }
+                    finally
+                    {
+                        double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) *
+                            (1000d / System.Diagnostics.Stopwatch.Frequency);
+                        DistrictPreviewMaintenanceSamples++;
+                        DistrictPreviewMaintenanceTotalMs += ms;
+                        DistrictPreviewMaintenanceMaxMs = System.Math.Max(DistrictPreviewMaintenanceMaxMs, ms);
+                    }
+                }
+                else MaintainTrafficRing(player.position);
             }
         }
 
