@@ -379,6 +379,7 @@ namespace TrafficSystem
         public int EditorPilotRouteCount => plannedRoute.Count;
         public bool EditorPilotTurnaroundOccupancyAborted => editorTurnaround != null && editorTurnaround.occupancyAborted;
         public int EditorPilotTurnaroundAbortReason => editorTurnaround != null ? editorTurnaround.abortReason : 0;
+        public int EditorPilotTurnaroundPhase => editorTurnaround != null ? editorTurnaround.phase : -1;
 
         public void PrepareEditorPilotTurnaround(float steer, int side, float[] angles, float wheelbase,
             float rearX, float rearZ, float remaining, System.Func<Vector3,float,int> checkPose, SplineRoad continuation,
@@ -510,7 +511,7 @@ namespace TrafficSystem
                         st.abortReason=reason;
                         st.abortSteer=steer;
                         SetDriveInputs(0f,braking,steer);
-                        Debug.Log("[ProceduralWorld] V9.2e4j2 NATIVE BRAKING TRIGGERED: "+samples+
+                        Debug.Log("[ProceduralWorld] "+(st.phase==1?"V9.2e4j3 REVERSE":"V9.2e4j2 NATIVE")+" BRAKING TRIGGERED: "+samples+
                             " samples, horizon "+horizon.ToString("F3")+" m, speed "+speed.ToString("F3")+" m/s; sticky abort.");
                         return;
                     }
