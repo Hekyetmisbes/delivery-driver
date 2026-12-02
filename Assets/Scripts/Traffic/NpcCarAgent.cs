@@ -773,6 +773,30 @@ namespace TrafficSystem
                 plannedRoute.Add(currentRoad);
                 finalDestinationRoad = null;
             }
+            // Preview traffic must not consume the entire fleet at terminals
+            // before runtime physical turnaround has been integrated.
+            if (districtPreviewGuard)
+            {
+                bool valid = districtPreviewOwner != null;
+                for (int i = 0; valid && i < plannedRoute.Count; i++)
+                    valid = districtPreviewOwner.IsDistrictPreviewThroughRoad(plannedRoute[i]) &&
+                        (i == 0 || plannedRoute[i] != plannedRoute[i - 1]);
+                if (!valid)
+                {
+                    plannedRoute.Clear();
+                    plannedRoute.Add(currentRoad);
+                }
+                finalDestinationRoad = null;
+                // Reuse the directed tail/neighbor logic. Keep a short
+                // non-backtracking continuation, not random terminal goals.
+                while (plannedRoute.Count < 5)
+                {
+                    int priorCount = plannedRoute.Count;
+                    AddRandomNeighborToRoute();
+                    if (plannedRoute.Count == priorCount) break;
+                }
+                return;
+            }
             if (finalDestinationRoad != null && plannedRoute.Count > 5) return;
             if (plannedRoute.Count == 1 && currentRoad == finalDestinationRoad) finalDestinationRoad = null;
 
@@ -808,10 +832,12 @@ namespace TrafficSystem
             var options = new List<SplineRoad>();
             if (exit.connectedRoads != null)
                 foreach (SplineRoad candidate in exit.connectedRoads)
-                    if (candidate != last && TryDirectedEntry(candidate, exit, out _)) options.Add(candidate);
+                    if (candidate != last && TryDirectedEntry(candidate, exit, out _) &&
+                        (!districtPreviewGuard || (districtPreviewOwner != null &&
+                            districtPreviewOwner.IsDistrictPreviewThroughRoad(candidate)))) options.Add(candidate);
             if (options.Count > 0)
                 plannedRoute.Add(options[Random.Range(0, options.Count)]);
-            else if (TryDirectedEntry(last, exit, out _))
+            else if (!districtPreviewGuard && TryDirectedEntry(last, exit, out _))
                 plannedRoute.Add(last); // pending physical turnaround, never an instantaneous direction flip
         }
 
@@ -822,7 +848,9 @@ namespace TrafficSystem
             {
                 SplineRoad next = plannedRoute[1];
                 if (next == currentRoad) return null; // turnaround not yet physically implemented
-                if (TryDirectedEntry(next, intersection, out _)) return next;
+                if (TryDirectedEntry(next, intersection, out _) &&
+                    (!districtPreviewGuard || (districtPreviewOwner != null &&
+                        districtPreviewOwner.IsDistrictPreviewThroughRoad(next)))) return next;
             }
 #if UNITY_EDITOR
             if (editorPilotRoute) return null;
@@ -1062,7 +1090,7 @@ namespace TrafficSystem
                 return;
             }
 #endif
-            if (plannedRoute.Count < 2 && Time.time >= nextPlanTime)
+            if (plannedRoute.Count < (districtPreviewGuard ? 4 : 2) && Time.time >= nextPlanTime)
             {
                 PlanRouteToRandomDestination();
             }
