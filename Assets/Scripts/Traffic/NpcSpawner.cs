@@ -165,6 +165,22 @@ namespace TrafficSystem
         private bool districtPreview;
         private readonly HashSet<SplineRoad> districtThroughRoads = new HashSet<SplineRoad>();
         private readonly List<SplineRoad> districtSpawnRoads = new List<SplineRoad>();
+        // Static audited roads only. This index caches geometry, not safety.
+        private const float DistrictCellSize = 64f;
+        private struct DistrictStation
+        {
+            public SplineRoad Road;
+            public float T;
+            public bool Forward;
+            public Vector3 Position;
+        }
+        private readonly Dictionary<Vector2Int, List<DistrictStation>> districtCells =
+            new Dictionary<Vector2Int, List<DistrictStation>>();
+        private readonly List<DistrictStation> localStations = new List<DistrictStation>();
+        private int stationCount, lastLocalCount, refillTicks, emptyRingTicks;
+        private int previewAttempts, fallbackAttempts, poseRejects, rangeRejects, visibleRejects;
+        private int spacingRejects, groundRejects, clearanceRejects, poolRejects, previewSpawned, farRecycled, missingRemoved;
+
         public int DistrictPreviewThroughRoadCount => districtThroughRoads.Count;
         public int DistrictPreviewSpawnRoadCount => districtSpawnRoads.Count;
         public int DistrictPreviewMaintenanceSamples { get; private set; }
@@ -234,6 +250,88 @@ namespace TrafficSystem
                 throw new System.InvalidOperationException("No audited through-route with room for preview NPC spawn.");
         }
 
+        private static Vector2Int DistrictCell(Vector3 p) =>
+            new Vector2Int(Mathf.FloorToInt(p.x / DistrictCellSize), Mathf.FloorToInt(p.z / DistrictCellSize));
+
+        private void BuildDistrictSpawnIndex()
+        {
+            districtCells.Clear();
+            localStations.Clear();
+            stationCount = 0;
+            foreach (SplineRoad road in districtSpawnRoads)
+            {
+                float length = road.GetTotalLength();
+                if (!float.IsFinite(length) || length <= 24f) continue;
+                int count = Mathf.Max(1, Mathf.CeilToInt((length - 24f) / 8f));
+                for (int i = 0; i < count; i++)
+                {
+                    float t = road.DistanceToT(12f + (length - 24f) * (i + .5f) / count);
+                    for (int direction = 0; direction < 2; direction++)
+                    {
+                        bool forward = direction == 0;
+                        if (!TryGetSpawnPoseOnRoad(road, t, forward, out Vector3 p, out _)) continue;
+                        Vector2Int cell = DistrictCell(p);
+                        if (!districtCells.TryGetValue(cell, out var bucket))
+                        {
+                            bucket = new List<DistrictStation>();
+                            districtCells.Add(cell, bucket);
+                        }
+                        bucket.Add(new DistrictStation { Road = road, T = t, Forward = forward, Position = p });
+                        stationCount++;
+                    }
+                }
+            }
+        }
+
+        private void CollectLocalStations(Vector3 playerPosition)
+        {
+            localStations.Clear();
+            float r = playerSpawnMaxDistance;
+            Vector3 extent = new Vector3(r, 0f, r);
+            Vector2Int min = DistrictCell(playerPosition - extent), max = DistrictCell(playerPosition + extent);
+            float minSq = playerSpawnMinDistance * playerSpawnMinDistance, maxSq = r * r;
+            for (int x = min.x; x <= max.x; x++)
+            for (int z = min.y; z <= max.y; z++)
+            {
+                if (!districtCells.TryGetValue(new Vector2Int(x, z), out var bucket)) continue;
+                foreach (var station in bucket)
+                {
+                    float sq = (station.Position - playerPosition).sqrMagnitude;
+                    if (sq >= minSq && sq <= maxSq) localStations.Add(station);
+                }
+            }
+            lastLocalCount = localStations.Count;
+            refillTicks++;
+            if (lastLocalCount == 0) emptyRingTicks++;
+        }
+
+        private bool TryTakeLocalStation(out DistrictStation station)
+        {
+            station = default;
+            int count = localStations.Count;
+            if (count == 0) return false;
+            int index = Random.Range(0, count);
+            station = localStations[index];
+            localStations[index] = localStations[count - 1];
+            localStations.RemoveAt(count - 1);
+            return true;
+        }
+
+        public string DistrictPreviewSpawnSummary()
+        {
+            double avg = DistrictPreviewMaintenanceSamples > 0 ?
+                DistrictPreviewMaintenanceTotalMs / DistrictPreviewMaintenanceSamples : 0d;
+            return "spawn stations/cells " + stationCount + "/" + districtCells.Count +
+                ", last refill ring stations " + lastLocalCount + ", refill/empty ticks " + refillTicks + "/" + emptyRingTicks +
+                ", attempts/global fallback " + previewAttempts + "/" + fallbackAttempts +
+                ", rejects pose/range/visible/spacing/ground/clearance/pool " +
+                poseRejects + "/" + rangeRejects + "/" + visibleRejects + "/" + spacingRejects + "/" +
+                groundRejects + "/" + clearanceRejects + "/" + poolRejects +
+                ", spawned/far recycled/missing removed " + previewSpawned + "/" + farRecycled + "/" + missingRemoved +
+                ", pool " + PooledNpcCount + ", maintenance samples avg/max " + DistrictPreviewMaintenanceSamples +
+                " " + avg.ToString("F3") + "/" + DistrictPreviewMaintenanceMaxMs.ToString("F3") + "ms";
+        }
+
         public void ConfigureDistrictPreview(GameObject prefab, Transform player, int count)
         {
             if (!Application.isPlaying || npcContainer != null || prefab == null || player == null ||
@@ -243,6 +341,7 @@ namespace TrafficSystem
             if (networkManager == null || networkManager.roads == null || networkManager.roads.Count == 0)
                 throw new System.InvalidOperationException("District preview needs the audited runtime road network.");
             BuildDistrictPreviewThroughRoads();
+            BuildDistrictSpawnIndex();
             districtPreview = true;
             npcVehiclePrefabs = new[] { prefab };
             playerTransform = player;
@@ -431,6 +530,7 @@ namespace TrafficSystem
                 if (npc == null)
                 {
                     activeNpcs.RemoveAt(i);
+                    if (districtPreview) missingRemoved++;
                     continue;
                 }
 
@@ -438,6 +538,7 @@ namespace TrafficSystem
                 if (distSqr > despawnDistSqr)
                 {
                     activeNpcs.RemoveAt(i);
+                    if (districtPreview) farRecycled++;
                     ReturnNpcToPool(npc);
                 }
             }
@@ -454,6 +555,7 @@ namespace TrafficSystem
             int spawnsThisTick = 0;
             int attempts = 0;
             long budgetStart = districtPreview ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            if (districtPreview) CollectLocalStations(playerPosition);
 
             while (spawnsThisTick < neededSpawns && spawnsThisTick < maxSpawnsPerTick && attempts < maxSpawnAttemptsPerTick)
             {
@@ -464,14 +566,35 @@ namespace TrafficSystem
                     System.Diagnostics.Stopwatch.Frequency >= 2d) break;
                 attempts++;
 
-                SplineRoad road = GetRoadForSpawn();
-                if (road == null) continue;
-
-                float t = Random.value;
-                bool isForward = Random.value > 0.5f;
-
-                if (!TryGetSpawnPoseOnRoad(road, t, isForward, out Vector3 spawnPos, out Vector3 forward))
+                SplineRoad road;
+                float t;
+                bool isForward;
+                if (districtPreview) previewAttempts++;
+                // Periodic continuous sampling avoids excluding poses between indexed stations.
+                if (districtPreview && !(refillTicks % 10 == 0 && attempts == 1) &&
+                    TryTakeLocalStation(out var station))
                 {
+                    road = station.Road;
+                    t = station.T;
+                    isForward = station.Forward;
+                }
+                else
+                {
+                    if (districtPreview) fallbackAttempts++;
+                    road = GetRoadForSpawn();
+                    if (road == null)
+                    {
+                        if (districtPreview) poseRejects++;
+                        continue;
+                    }
+                    t = Random.value;
+                    isForward = Random.value > 0.5f;
+                }
+
+                if ((districtPreview && !IsDistrictPreviewThroughRoad(road)) ||
+                    !TryGetSpawnPoseOnRoad(road, t, isForward, out Vector3 spawnPos, out Vector3 forward))
+                {
+                    if (districtPreview) poseRejects++;
                     continue;
                 }
 
@@ -479,27 +602,29 @@ namespace TrafficSystem
                 float minSq = playerSpawnMinDistance * playerSpawnMinDistance;
                 float maxSq = playerSpawnMaxDistance * playerSpawnMaxDistance;
 
-                if (distToPlayerSqr < minSq || distToPlayerSqr > maxSq) continue;
+                if (distToPlayerSqr < minSq || distToPlayerSqr > maxSq) { if (districtPreview) rangeRejects++; continue; }
 
                 // Cheap preliminary rejections before the 15 asphalt rays.
                 // Keep the existing exact grounded-position checks below.
-                if (districtPreview && (IsSpawnVisibleToPlayer(spawnPos) || !IsSpacingValid(spawnPos))) continue;
+                if (districtPreview && IsSpawnVisibleToPlayer(spawnPos)) { visibleRejects++; continue; }
+                if (districtPreview && !IsSpacingValid(spawnPos)) { spacingRejects++; continue; }
 
                 Vector3 groundSpawnPos;
                 if (districtPreview ? !TryDistrictPreviewGround(road, t, spawnPos, forward, out groundSpawnPos) :
                     !TryGetGroundedSpawnPosition(spawnPos, out groundSpawnPos))
                 {
+                    if (districtPreview) groundRejects++;
                     continue;
                 }
 
-                if (IsSpawnVisibleToPlayer(groundSpawnPos)) continue;
+                if (IsSpawnVisibleToPlayer(groundSpawnPos)) { if (districtPreview) visibleRejects++; continue; }
 
-                if (!IsSpacingValid(groundSpawnPos)) continue;
+                if (!IsSpacingValid(groundSpawnPos)) { if (districtPreview) spacingRejects++; continue; }
 
-                if (!IsSpawnPositionClear(groundSpawnPos, GetSpawnClearanceRadius())) continue;
+                if (!IsSpawnPositionClear(groundSpawnPos, GetSpawnClearanceRadius())) { if (districtPreview) clearanceRejects++; continue; }
 
                 GameObject npc = GetOrCreateNpc();
-                if (npc == null) continue;
+                if (npc == null) { if (districtPreview) poolRejects++; continue; }
 
                 NpcCarAgent carAgent = npc.GetComponent<NpcCarAgent>();
                 Vector3 finalSpawnPos = GetVehicleRootSpawnPosition(npc, groundSpawnPos, carAgent);
@@ -529,6 +654,7 @@ namespace TrafficSystem
                 }
 
                 activeNpcs.Add(npc);
+                if (districtPreview) previewSpawned++;
                 spawnsThisTick++;
             }
         }
