@@ -182,6 +182,8 @@ namespace DeliveryDriver.City
                 session.Spawner.ActiveNpcCount + "; NPC-NPC contacts " + NpcCarAgent.DistrictPreviewNpcContacts +
                 ", NPC-player " + NpcCarAgent.DistrictPreviewPlayerContacts +
                 ", saturated queries " + NpcCarAgent.DistrictPreviewSaturatedQueries +
+                "; player position " + (session.Player != null ? session.Player.position.ToString("F1") : "unavailable") +
+                "; " + session.Spawner.DistrictPreviewSpawnSummary() +
                 "; " + session.Controller.DistrictPreviewDrivingSummary() +
                 "; " + session.Follow.DistrictCameraSummary() +
                 "; observational telemetry, not automated acceptance.");
