@@ -115,6 +115,57 @@ namespace TrafficSystem
             return true;
         }
 
+        // Recheck remaining phases from the actual stopped rear axle and yaw.
+        // The original phase goals are absolute; never restart the whole turn.
+        // Current occupancy only, synchronous and bounded by the three arcs.
+        internal static bool RecheckRemaining(Vector3 heading,Vector3 rear,float yaw,
+            float steer,int side,float wheelbase,float[] angles,int phase,Func<Vector3,float,int> checkPose,
+            out int samplesChecked,out int rejection)
+        {
+            samplesChecked=0;rejection=-1;
+            if(checkPose==null||phase<0||phase>2||angles==null||angles.Length!=3||
+                (side!=1&&side!=-1)||!Finite(yaw)||!Finite(steer)||steer<=0f||steer>35f||
+                !Finite(wheelbase)||wheelbase<=.5f||
+                !Finite(heading.x)||!Finite(heading.y)||!Finite(heading.z)||
+                Mathf.Abs(heading.y)>.001f||Mathf.Abs(heading.sqrMagnitude-1f)>.01f||
+                !Finite(rear.x)||!Finite(rear.y)||!Finite(rear.z))return false;
+            float k=Mathf.Tan(steer*Mathf.Deg2Rad)/wheelbase;
+            if(!Finite(k)||k<=0f)return false;
+            float goal=0f;
+            for(int i=0;i<3;i++)
+            {
+                if(!Finite(angles[i])||angles[i]<=0f||angles[i]>180f)return false;
+                goal+=angles[i];
+            }
+            if(Mathf.Abs(goal-180f)>.01f)return false;
+            goal=0f;
+            for(int i=0;i<phase;i++)goal+=angles[i];
+            float progressed=side*yaw*Mathf.Rad2Deg-goal;
+            // Only resume an interrupted driving phase, not a gear-change
+            // stop or overshot phase. Keep the existing reference/deviation.
+            if(progressed < -2f || angles[phase]-progressed<=.8f)return false;
+            var right=Vector3.Cross(Vector3.up,heading);
+            for(int i=phase;i<3;i++)
+            {
+                float remaining=i==phase?angles[i]-progressed:angles[i];
+                float sign=i==1?-1f:1f;
+                float dist=remaining*Mathf.Deg2Rad/k*sign;
+                if(!Finite(dist)||Mathf.Abs(dist)>100f)return false;
+                int intervals=Mathf.Max(1,Mathf.CeilToInt(Mathf.Abs(dist)/SampleStep));
+                for(int j=0;j<=intervals;j++)
+                {
+                    AdvanceRearAxle(heading,right,rear,yaw,dist*j/intervals,k*side*sign,
+                        out Vector3 sampleRear,out float sampleYaw);
+                    samplesChecked++;
+                    rejection=checkPose(sampleRear,sampleYaw);
+                    if(rejection!=0)return false;
+                }
+                AdvanceRearAxle(heading,right,rear,yaw,dist,k*side*sign,out Vector3 next,out float nextYaw);
+                rear=next;yaw=nextYaw;
+            }
+            return true;
+        }
+
         // Cooperative, main-thread search. A work unit is one endpoint
         // evaluation or one sampled clearance callback. A callback is atomic;
         // elapsed budget is soft, checked between units, not a frame guarantee.

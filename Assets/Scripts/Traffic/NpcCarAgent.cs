@@ -361,9 +361,11 @@ namespace TrafficSystem
         // pilot can supply a turnaround plan. No runtime approval yet.
         private sealed class EditorTurnaroundState
         {
-            public SplineRoad road;
+            public SplineRoad road, continuation;
+            public uint lifetime;
             public bool incoming, issued, stopping;
-            public bool brakingHorizonEnabled, occupancyAborted;
+            public bool brakingHorizonEnabled, occupancyAborted, resumeRequested;
+            public int abortStable, resumeSamples, resumeRejection;
             public float abortSteer, wheelbase;
             public int abortReason;
             public float steer, curvature, rearX, rearZ, initialRemaining;
@@ -380,6 +382,36 @@ namespace TrafficSystem
         public bool EditorPilotTurnaroundOccupancyAborted => editorTurnaround != null && editorTurnaround.occupancyAborted;
         public int EditorPilotTurnaroundAbortReason => editorTurnaround != null ? editorTurnaround.abortReason : 0;
         public int EditorPilotTurnaroundPhase => editorTurnaround != null ? editorTurnaround.phase : -1;
+        public int EditorPilotTurnaroundResumeSamples => editorTurnaround != null ? editorTurnaround.resumeSamples : 0;
+        public int EditorPilotTurnaroundResumeRejection => editorTurnaround != null ? editorTurnaround.resumeRejection : -1;
+
+        // Explicit editor-only request. No clearance result is cached here:
+        // the next native step consumes the request and rechecks before torque.
+        public bool RequestEditorPilotTurnaroundResume()
+        {
+            var st=editorTurnaround;
+            if (!CanResumeEditorTurnaround(st) || st.resumeRequested) return false;
+            st.resumeRequested=true;
+            return true;
+        }
+
+        private bool CanResumeEditorTurnaround(EditorTurnaroundState st)
+        {
+            return st!=null&&st.brakingHorizonEnabled&&st.occupancyAborted&&st.abortReason==2&&
+                st.phase>=0&&st.phase<3&&st.abortStable*Time.fixedDeltaTime>=.5f&&
+                !Application.isPlaying&&editorPilotRoute&&isActiveAndEnabled&&!IsControlledExternally&&
+                editorPilotPhysics.IsValid()&&editorPilotPhysics.Equals(gameObject.scene.GetPhysicsScene())&&
+                !editorPilotPhysics.Equals(Physics.defaultPhysicsScene)&&rb!=null&&!rb.isKinematic&&
+                rb.linearVelocity.magnitude<.05f&&rb.angularVelocity.magnitude<.05f&&
+                st.lifetime==turnaroundPlanningLifetime&&currentRoad==st.road&&currentRoad!=null&&
+                currentRoad.isActiveAndEnabled&&currentRoad.IsUsable&&isDrivingForwardOnRoad==st.incoming&&
+                isWaitingForTurnaround&&currentIntersectionReserved==null&&queuedIntersection==null&&
+                reservationExitRoad==null&&terminalReservationIntersection==null&&
+                plannedRoute.Count==3&&plannedRoute[0]==st.road&&plannedRoute[1]==st.road&&
+                plannedRoute[2]==st.continuation&&st.continuation!=null&&st.continuation.isActiveAndEnabled&&
+                st.continuation.IsUsable&&st.continuation.gameObject.scene==gameObject.scene&&
+                TryDirectedEntry(st.continuation,DirectedExit(st.road,!st.incoming),out _);
+        }
 
         public void PrepareEditorPilotTurnaround(float steer, int side, float[] angles, float wheelbase,
             float rearX, float rearZ, float remaining, System.Func<Vector3,float,int> checkPose, SplineRoad continuation,
@@ -410,7 +442,8 @@ namespace TrafficSystem
                     new List<SplineRoad> { currentRoad, continuation }))
                 throw new System.InvalidOperationException("Turnaround start or return continuation rejected.");
             editorTurnaround = new EditorTurnaroundState {
-                road=currentRoad, incoming=isDrivingForwardOnRoad, steer=steer, side=side,
+                road=currentRoad, continuation=continuation, lifetime=turnaroundPlanningLifetime,
+                incoming=isDrivingForwardOnRoad, steer=steer, side=side,
                 brakingHorizonEnabled=testBrakingHorizon, wheelbase=wheelbase,
                 curvature=Mathf.Tan(steer*Mathf.Deg2Rad)/wheelbase, rearX=rearX, rearZ=rearZ,
                 initialRemaining=remaining, angles=(float[])angles.Clone(), heading=heading, right=right,
@@ -453,10 +486,34 @@ namespace TrafficSystem
                     throw new System.InvalidOperationException("Current padded footprint rejected.");
                 if (st.occupancyAborted)
                 {
-                    // Sticky abort, not pause/resume: keep the interrupted
-                    // phase and route, preserve steering while braking.
                     SetDriveInputs(0f,braking,st.abortSteer);
-                    return;
+                    st.abortStable=speed<.05f&&rb.angularVelocity.magnitude<.05f?
+                        st.abortStable+1:0;
+                    if(!st.resumeRequested)return;
+                    st.resumeRequested=false;
+                    st.resumeSamples=0;st.resumeRejection=-1;
+                    if(!CanResumeEditorTurnaround(st))return;
+                    float phaseYaw=Mathf.Clamp(st.side*st.yaw-st.cumulativeGoal,0f,st.angles[st.phase]);
+                    float sign=st.phase==1?-1f:1f;
+                    EditorTurnPose(st,st.referenceRear,st.referenceYaw,phaseYaw*Mathf.Deg2Rad/st.curvature*sign,
+                        st.curvature*st.side*sign,out Vector3 expected,out _);
+                    if(Vector3.ProjectOnPlane(rear-expected,Vector3.up).magnitude>.50f)return;
+                    var clock=System.Diagnostics.Stopwatch.StartNew();
+                    bool clear=NpcTurnaroundGeometry.RecheckRemaining(st.heading,rear,st.yaw*Mathf.Deg2Rad,
+                        st.steer,st.side,st.wheelbase,st.angles,st.phase,st.checkPose,
+                        out st.resumeSamples,out st.resumeRejection);
+                    if(!clear)
+                    {
+                        Debug.Log("[ProceduralWorld] V9.2e4j4 RESUME REJECTED: "+st.resumeSamples+
+                            " samples, reason "+st.resumeRejection+", "+clock.Elapsed.TotalMilliseconds.ToString("F3")+" ms.");
+                        return;
+                    }
+                    // Do not reset phase/yaw/reference or consume route.
+                    // Continue through the existing per-command horizon below.
+                    st.occupancyAborted=false;st.abortReason=0;st.abortStable=0;
+                    st.stable=0;st.stopping=false;
+                    Debug.Log("[ProceduralWorld] V9.2e4j4 REMAINING PATH REVALIDATED: "+st.resumeSamples+
+                        " samples, "+clock.Elapsed.TotalMilliseconds.ToString("F3")+" ms; explicit request consumed.");
                 }
                 if (st.phase == 3)
                 {
@@ -508,6 +565,7 @@ namespace TrafficSystem
                         if (reason!=2 || samples<=1)
                             throw new System.InvalidOperationException("Braking horizon invalid or current footprint rejected: "+reason);
                         st.occupancyAborted=true;
+                        st.abortStable=0;st.resumeRequested=false;
                         st.abortReason=reason;
                         st.abortSteer=steer;
                         SetDriveInputs(0f,braking,steer);

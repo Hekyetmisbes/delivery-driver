@@ -550,10 +550,23 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundReverseBrakingMenu,true)]
         private static bool CanRunWideNpcTurnaroundReverseBraking()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundResumeMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Safe Resume Pilot";
+        [MenuItem(NpcTurnaroundResumeMenu,false,49)]
+        private static void RunWideNpcTurnaroundResume()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true,turnaroundPhysical:true,turnaroundAgent:true,
+                turnaroundBraking:true,turnaroundResume:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e4j4 SAFE RESUME CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e4j4 SAFE RESUME STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundResumeMenu,true)]
+        private static bool CanRunWideNpcTurnaroundResume()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
             bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false,bool terminalRecovery=false,
             bool turnaroundClearance=false,bool turnaroundBudget=false,bool turnaroundGuarded=false,bool turnaroundRecheck=false,
-            bool turnaroundBraking=false,bool turnaroundReverseBraking=false)
+            bool turnaroundBraking=false,bool turnaroundReverseBraking=false,bool turnaroundResume=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -986,7 +999,7 @@ namespace DeliveryDriver.EditorTools
                     {
                         Debug.Log(result);
                         result=AuditTerminalTurnaroundGeometry(source,physics,agent,rb,body,wheels,a,forward,asphalt,remaining,
-                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation,turnaroundJunction,turnaroundClearance,turnaroundBudget,turnaroundBraking,turnaroundReverseBraking);
+                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation,turnaroundJunction,turnaroundClearance,turnaroundBudget,turnaroundBraking,turnaroundReverseBraking,turnaroundResume);
                         if(turnaroundPhysical)
                             result+="; total "+stepsTaken+" physics steps including approach, total traveled "+distance.ToString("F2")+
                                 " m, asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum clearance "+
@@ -1040,9 +1053,10 @@ namespace DeliveryDriver.EditorTools
         // actual contact/clearance/tilt after every local simulation step.
         private static string VerifyNativeTurnaroundBraking(Scene source,NpcCarAgent agent,Rigidbody rb,
             BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,NpcTurnaroundClearance clearance,
-            Vector3 heading,float steer,float dt,Action<bool> tick,float brake,bool reverse=false)
+            Vector3 heading,float steer,float dt,Action<bool> tick,float brake,bool reverse=false,
+            bool resume=false,float[] angles=null)
         {
-            string stage=reverse?"V9.2e4j3":"V9.2e4j2";
+            string stage=resume?"V9.2e4j4":reverse?"V9.2e4j3":"V9.2e4j2";
             int direction=reverse?-1:1,targetPhase=reverse?1:0;
             steer*=direction;
             var start=rb.position;
@@ -1156,6 +1170,8 @@ namespace DeliveryDriver.EditorTools
                 for(int i=0;i<Mathf.CeilToInt(5f/dt);i++)
                 {
                     Step();RequireBrake();
+                    if(resume&&i==0&&agent.RequestEditorPilotTurnaroundResume())
+                        throw new InvalidOperationException("Resume accepted before stable stop.");
                     var prior=rb.position;
                     tick(true);brakingSteps++;
                     stopDistance+=Vector3.Distance(prior,rb.position);
@@ -1169,6 +1185,19 @@ namespace DeliveryDriver.EditorTools
                 Debug.Log("[ProceduralWorld] "+stage+" PHYSICAL BRAKING PASS: "+brakingSteps+" steps, "+
                     stopDistance.ToString("F3")+" m traveled, "+Vector3.Distance(brakingStart,rb.position).ToString("F3")+
                     " m displacement, "+stable+" stable samples; zero motor/full brake and route unchanged.");
+                if(resume)
+                {
+                    // The controller's own stable counter is sampled before
+                    // physics, so wait additional braked steps before asking.
+                    for(int i=0;i<Mathf.CeilToInt(.2f/dt);i++){Step();RequireBrake();tick(true);}
+                    if(!agent.RequestEditorPilotTurnaroundResume())
+                        throw new InvalidOperationException("Stable blocked resume request not accepted for evaluation.");
+                    Step();RequireBrake();
+                    if(agent.EditorPilotTurnaroundResumeRejection!=2||agent.EditorPilotTurnaroundResumeSamples<=1)
+                        throw new InvalidOperationException("Remaining path did not reject retained obstacle.");
+                    tick(true);
+                    Debug.Log("[ProceduralWorld] V9.2e4j4 EARLY AND BLOCKED RESUME PASS: moving request denied, retained blocker rejected.");
+                }
                 obstacle.enabled=false;Physics.SyncTransforms();
                 var stopped=rb.position;
                 float maxDrift=0f;
@@ -1182,6 +1211,9 @@ namespace DeliveryDriver.EditorTools
                 }
                 Debug.Log("[ProceduralWorld] "+stage+" STICKY ABORT HOLD PASS: "+holdSteps+" steps after removal; max drift "+
                     maxDrift.ToString("F3")+" m, route 3 occurrences and original direction retained.");
+                if(resume)
+                    return VerifyExplicitTurnaroundResume(source,agent,rb,body,wheels,road,forward,clearance,
+                        heading,steer,angles,dt,tick,obstacle,foreign);
                 return "[ProceduralWorld] "+stage+" NPC TURNAROUND "+(reverse?"REVERSE":"NATIVE")+" BRAKING PILOT PASS: "+source.path+
                     "; moving speed "+speed.ToString("F3")+" m/s, sampled horizon "+horizon.ToString("F3")+
                     " m, physical braking travel "+stopDistance.ToString("F3")+" m, stable "+stable+
@@ -1193,6 +1225,94 @@ namespace DeliveryDriver.EditorTools
                 UnityEngine.Object.DestroyImmediate(blocker);
                 Physics.SyncTransforms();
             }
+        }
+
+        // Separate distal-occupancy rejection from the short horizon, then
+        // explicitly resume and finish with the same native controller.
+        private static string VerifyExplicitTurnaroundResume(Scene source,NpcCarAgent agent,Rigidbody rb,
+            BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,NpcTurnaroundClearance clearance,
+            Vector3 heading,float steer,float[] angles,float dt,Action<bool> tick,BoxCollider obstacle,Rigidbody foreign)
+        {
+            var start=rb.position;
+            var h=Vector3.ProjectOnPlane(rb.rotation*Vector3.forward,Vector3.up).normalized;
+            var right=Vector3.Cross(Vector3.up,heading);
+            float yaw=Vector3.SignedAngle(heading,h,Vector3.up)*Mathf.Deg2Rad;
+            int side=steer<0f?-1:1;
+            float k=Mathf.Tan(Mathf.Abs(steer)*Mathf.Deg2Rad)/clearance.Wheelbase;
+            var rear=start+h*clearance.RearZ+Vector3.Cross(Vector3.up,h)*clearance.RearX;
+            var end=rear;float endYaw=yaw;
+            for(int i=0;i<3;i++)
+            {
+                float remaining=i==0?angles[i]-side*yaw*Mathf.Rad2Deg:angles[i];
+                float sign=i==1?-1f:1f;
+                NpcTurnaroundGeometry.AdvanceRearAxle(heading,right,end,endYaw,
+                    remaining*Mathf.Deg2Rad/k*sign,k*side*sign,out Vector3 next,out float nextYaw);
+                end=next;endYaw=nextYaw;
+            }
+            var endpoint=clearance.RootAt(end,endYaw);
+            if(!clearance.TryAsphaltHeight(endpoint,out float endHeight)||
+                !clearance.TryAsphaltHeight(start,out float startHeight))
+                throw new InvalidOperationException("Resume endpoint lacks asphalt.");
+            endpoint.y=endHeight+start.y-startHeight;
+            var endRotation=Quaternion.LookRotation(heading*Mathf.Cos(endYaw)+right*Mathf.Sin(endYaw),Vector3.up);
+            foreign.position=endpoint+endRotation*body.center;foreign.rotation=endRotation;
+            obstacle.enabled=true;Physics.SyncTransforms();
+            if(clearance.CheckPose(end,endYaw)!=2||
+                !NpcTurnaroundGeometry.CheckBrakingHorizon(heading,rear,yaw,0f,1,steer,clearance.Wheelbase,
+                    clearance.CheckPose,out _,out _,out _))
+                throw new InvalidOperationException("Distal blocker did not isolate remaining path from short horizon.");
+            void Step(bool allowCommit)
+            {
+                var pose=rb.position;var rotation=rb.rotation;var v=rb.linearVelocity;var av=rb.angularVelocity;
+                agent.StepEditorPilot();
+                if(Vector3.Distance(pose,rb.position)>.001f||Quaternion.Angle(rotation,rb.rotation)>.05f||
+                    Vector3.Distance(v,rb.linearVelocity)>.001f||Vector3.Distance(av,rb.angularVelocity)>.001f)
+                    throw new InvalidOperationException("Resume control changed pose/velocity outside physics.");
+                if(agent.CurrentRoad!=road||agent.IsControlledExternally||agent.HasTerminalTurnaroundReservation||
+                    agent.HasQueuedTerminalTurnaroundReservation)
+                    throw new InvalidOperationException("Resume changed road or ownership.");
+                if(!agent.EditorPilotTurnaroundCompleted)
+                {
+                    if(agent.EditorPilotRouteCount!=3||agent.IsDrivingForwardOnRoad!=forward||!agent.IsWaitingForTurnaround)
+                        throw new InvalidOperationException("Resume consumed route before physical completion.");
+                }
+                else if(!allowCommit||agent.EditorPilotRouteCount!=2||agent.IsDrivingForwardOnRoad==forward||
+                    agent.IsWaitingForTurnaround||rb.linearVelocity.magnitude>=.05f||rb.angularVelocity.magnitude>=.05f)
+                    throw new InvalidOperationException("Resume committed without verified native stop.");
+            }
+            if(!agent.RequestEditorPilotTurnaroundResume())throw new InvalidOperationException("Distal resume request denied prematurely.");
+            Step(false);
+            if(!agent.EditorPilotTurnaroundOccupancyAborted||agent.EditorPilotTurnaroundResumeRejection!=2||
+                agent.EditorPilotTurnaroundResumeSamples<=2||wheels.Any(w=>Mathf.Abs(w.motorTorque)>.001f||w.brakeTorque<=0f))
+                throw new InvalidOperationException("Distal blocker failed to prevent resume.");
+            tick(true);
+            Debug.Log("[ProceduralWorld] V9.2e4j4 DISTAL OCCUPANCY RESUME REJECTION PASS: "+
+                agent.EditorPilotTurnaroundResumeSamples+" samples; short horizon clear, remaining path blocked.");
+            obstacle.enabled=false;Physics.SyncTransforms();
+            // Request alone must not change pose or wheel commands.
+            if(!agent.RequestEditorPilotTurnaroundResume()||agent.RequestEditorPilotTurnaroundResume()||
+                !agent.EditorPilotTurnaroundOccupancyAborted||wheels.Any(w=>Mathf.Abs(w.motorTorque)>.001f))
+                throw new InvalidOperationException("Explicit resume request lifecycle failed.");
+            Step(false);
+            if(agent.EditorPilotTurnaroundOccupancyAborted||agent.EditorPilotTurnaroundResumeRejection!=0||
+                agent.EditorPilotTurnaroundResumeSamples<=2||!wheels.Any(w=>w.motorTorque>.001f))
+                throw new InvalidOperationException("Clear remaining path did not authorize native resume.");
+            int samples=agent.EditorPilotTurnaroundResumeSamples,steps=0;float travel=0f;
+            for(int i=0;i<Mathf.CeilToInt(140f/dt);i++)
+            {
+                var prior=rb.position;tick(true);steps++;
+                travel+=Vector3.Distance(prior,rb.position);
+                Step(true);
+                if(agent.EditorPilotTurnaroundCompleted)break;
+                if(agent.EditorPilotTurnaroundOccupancyAborted)throw new InvalidOperationException("Unexpected abort after clear resume.");
+            }
+            if(!agent.EditorPilotTurnaroundCompleted||travel<5f)
+                throw new InvalidOperationException("Resumed maneuver did not physically finish.");
+            Debug.Log("[ProceduralWorld] V9.2e4j4 PHYSICAL RESUME AND ROUTE COMMIT PASS: "+steps+
+                " physics steps, "+travel.ToString("F3")+" m after resume; route 3 -> 2; "+agent.EditorPilotTurnaroundSummary);
+            return "[ProceduralWorld] V9.2e4j4 NPC TURNAROUND SAFE RESUME PILOT PASS: "+source.path+
+                "; early/retained/distal rejection, explicit clear resume "+samples+" samples, "+
+                travel.ToString("F3")+" m after resume, exact native route commit; no runtime activation";
         }
 
         private static string VerifyTurnaroundRecheck(Scene source,NpcCarAgent agent,Rigidbody rb,BoxCollider body,
@@ -1530,7 +1650,7 @@ namespace DeliveryDriver.EditorTools
             Rigidbody rb,BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,
             List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick,
             bool executeAgent=false,SplineRoad continuation=null,bool traverseReturnJunction=false,bool testClearance=false,bool testBudget=false,
-            bool testBraking=false,bool testReverseBraking=false)
+            bool testBraking=false,bool testReverseBraking=false,bool testResume=false)
         {
             const float goalError=.60f, goalHeading=10f;
             var settings=new SerializedObject(agent);
@@ -1714,7 +1834,7 @@ namespace DeliveryDriver.EditorTools
                 agent.PrepareEditorPilotTurnaround(bestSteer,bestSide,bestAngles,wheelbase,rearX,rearZ,remaining,CheckPose,continuation,testBraking);
                 if(testBraking)
                     return VerifyNativeTurnaroundBraking(source,agent,rb,body,wheels,road,forward,clearance,
-                        heading,bestSteer*bestSide,dt,tick,ReadFloat(settings,"braking"),testReverseBraking);
+                        heading,bestSteer*bestSide,dt,tick,ReadFloat(settings,"braking"),testReverseBraking,testResume,bestAngles);
                 Debug.Log("[ProceduralWorld] V9.2e2c AGENT TURNAROUND READY: "+road.name+
                     "; "+bestDescription+"; return continuation "+continuation.name+", route occurrences "+agent.EditorPilotRouteCount+
                     "; checked editor-only plan; native NPC FixedUpdate owns maneuver and route commit.");
