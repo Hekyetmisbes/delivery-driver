@@ -77,6 +77,13 @@ namespace TrafficSystem.Spline
             return RequestEntry(vehicle, false);
         }
 
+        internal bool RequestDistrictPreviewEntry(NpcCarAgent vehicle, SplineRoad outgoing)
+        {
+            if (vehicle == null || !vehicle.isActiveAndEnabled || !isActiveAndEnabled ||
+                vehicle.gameObject.scene != gameObject.scene) return false;
+            return RequestEntry(vehicle, false, true, outgoing);
+        }
+
         internal bool HasTerminalEntry(NpcCarAgent vehicle) =>
             vehicle != null && terminalOwner == vehicle && HasEntry(vehicle);
 
@@ -92,7 +99,7 @@ namespace TrafficSystem.Spline
             return RequestEntry(vehicle, true);
         }
 
-        private bool RequestEntry(NpcCarAgent vehicle, bool terminal)
+        private bool RequestEntry(NpcCarAgent vehicle, bool terminal, bool districtPreview = false, SplineRoad outgoing = null)
         {
 
             // 1. Purge stale/destroyed/inactive vehicles
@@ -119,6 +126,14 @@ namespace TrafficSystem.Spline
             {
                 if (waitingVehicles.Count == 0 || waitingVehicles.Peek() == vehicle)
                 {
+                    // Only check when a new grant could actually be issued.
+                    // An unavailable exit must not monopolize the empty node's
+                    // FIFO; a blocked approach can retry on the next tick.
+                    if (districtPreview && !vehicle.CanEnterDistrictPreviewExit(this, outgoing))
+                    {
+                        RemoveFromQueue(vehicle);
+                        return false;
+                    }
                     if (waitingVehicles.Count > 0 && waitingVehicles.Peek() == vehicle)
                     {
                         waitingVehicles.Dequeue();
