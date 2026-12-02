@@ -23,6 +23,11 @@ namespace DeliveryDriver.EditorTools
         private static float previewPlayerDistance,previewNpcDistance,previewFrameMax,previewFrameSum;
         private static int previewFrameCount,previewPeakNpcs,previewTransitions,previewFaults,previewWaiting;
         private static int previewJunctionWait,previewTrafficWait,previewStationary;
+        private static int previewLastFrame=-1,previewSlow33,previewSlow50,previewSlow100;
+        private static float previewWarmupMax;
+        private static readonly List<NpcCarAgent> previewActive=new List<NpcCarAgent>(8);
+        private static readonly List<NpcCarAgent> previewGone=new List<NpcCarAgent>(8);
+        private static readonly HashSet<NpcCarAgent> previewLive=new HashSet<NpcCarAgent>();
         private sealed class PreviewObservation
         {
             public Vector3 position;
@@ -218,24 +223,46 @@ namespace DeliveryDriver.EditorTools
         {
             if(!EditorApplication.isPlaying||previewPlayer==null||previewSpawner==null)return;
             if(EditorApplication.isPaused)return;
-            float ms=Time.unscaledDeltaTime*1000f;
-            if(float.IsFinite(ms)&&ms>0f){previewFrameCount++;previewFrameSum+=ms;previewFrameMax=Mathf.Max(previewFrameMax,ms);}
             double now=EditorApplication.timeSinceStartup;
+            // EditorApplication.update is not a one-to-one player-frame event.
+            // Count each observed frame once and separate initial loading.
+            int frame=Time.frameCount;
+            if(frame!=previewLastFrame)
+            {
+                previewLastFrame=frame;
+                float ms=Time.unscaledDeltaTime*1000f;
+                if(float.IsFinite(ms)&&ms>0f)
+                {
+                    if(now-previewStarted<5d)previewWarmupMax=Mathf.Max(previewWarmupMax,ms);
+                    else
+                    {
+                        previewFrameCount++;previewFrameSum+=ms;previewFrameMax=Mathf.Max(previewFrameMax,ms);
+                        if(ms>33.33f)previewSlow33++;
+                        if(ms>50f)previewSlow50++;
+                        if(ms>100f)previewSlow100++;
+                    }
+                }
+            }
             if(now<previewNextSample)return;
             previewNextSample=now+.25;
             previewPlayerDistance+=Vector3.Distance(previewPriorPlayer,previewPlayer.position);
             previewPriorPlayer=previewPlayer.position;
-            var active=previewSpawner.GetComponentsInChildren<NpcCarAgent>(false).Where(a=>a.isActiveAndEnabled).ToArray();
-            var live=new HashSet<NpcCarAgent>(active);
-            foreach(var gone in previewObserved.Keys.Where(a=>!live.Contains(a)).ToArray())previewObserved.Remove(gone);
-            previewPeakNpcs=Mathf.Max(previewPeakNpcs,active.Length);
-            previewWaiting=active.Count(a=>a.IsWaitingForTurnaround);
-            previewJunctionWait=active.Count(a=>a.IsWaitingAtIntersection);
-            previewTrafficWait=active.Count(a=>a.IsWaitingInTraffic);
-            previewStationary=active.Count(a=>a.CurrentSpeedKmh<.5f);
-            previewFaults=Mathf.Max(previewFaults,active.Count(a=>a.HasDistrictPreviewFault));
-            foreach(var npc in active)
+            previewSpawner.CopyDistrictPreviewActiveAgents(previewActive);
+            previewLive.Clear();
+            foreach(var npc in previewActive)previewLive.Add(npc);
+            previewGone.Clear();
+            foreach(var npc in previewObserved.Keys)if(!previewLive.Contains(npc))previewGone.Add(npc);
+            foreach(var gone in previewGone)previewObserved.Remove(gone);
+            previewPeakNpcs=Mathf.Max(previewPeakNpcs,previewActive.Count);
+            previewWaiting=previewJunctionWait=previewTrafficWait=previewStationary=0;
+            int faults=0;
+            foreach(var npc in previewActive)
             {
+                if(npc.IsWaitingForTurnaround)previewWaiting++;
+                if(npc.IsWaitingAtIntersection)previewJunctionWait++;
+                if(npc.IsWaitingInTraffic)previewTrafficWait++;
+                if(npc.CurrentSpeedKmh<.5f)previewStationary++;
+                if(npc.HasDistrictPreviewFault)faults++;
                 if(previewObserved.TryGetValue(npc,out var prior))
                 {
                     float delta=Vector3.Distance(prior.position,npc.transform.position);
@@ -248,6 +275,7 @@ namespace DeliveryDriver.EditorTools
                 }
                 previewObserved[npc]=new PreviewObservation{position=npc.transform.position,road=npc.CurrentRoad};
             }
+            previewFaults=Mathf.Max(previewFaults,faults);
             if(now>=previewNextReport)
             {
                 previewNextReport=now+15;
@@ -269,9 +297,17 @@ namespace DeliveryDriver.EditorTools
                 ", max relative "+NpcCarAgent.DistrictPreviewMaxContactSpeed.ToString("F2")+"m/s"+
                 ", predictive brake steps "+NpcCarAgent.DistrictPreviewPredictiveBrakeSteps+
                 ", saturated safety queries "+NpcCarAgent.DistrictPreviewSaturatedQueries+
-                "; editor frame-time observations avg/max "+
-                (previewFrameCount>0?previewFrameSum/previewFrameCount:0f).ToString("F2")+"/"+previewFrameMax.ToString("F2")+
-                "ms; observational telemetry, not automated physical or performance PASS.");
+                "; observed post-warmup frames "+previewFrameCount+
+                ", avg/max "+(previewFrameCount>0?previewFrameSum/previewFrameCount:0f).ToString("F2")+"/"+previewFrameMax.ToString("F2")+
+                "ms, >33/50/100ms "+previewSlow33+"/"+previewSlow50+"/"+previewSlow100+
+                ", first 5s max "+previewWarmupMax.ToString("F2")+"ms"+
+                "; NPC controller per-agent fixed avg/max "+
+                (NpcCarAgent.DistrictPreviewFixedSamples>0?NpcCarAgent.DistrictPreviewFixedTotalMs/NpcCarAgent.DistrictPreviewFixedSamples:0d).ToString("F3")+
+                "/"+NpcCarAgent.DistrictPreviewFixedMaxMs.ToString("F3")+"ms"+
+                "; spawn maintenance avg/max "+
+                (previewSpawner.DistrictPreviewMaintenanceSamples>0?previewSpawner.DistrictPreviewMaintenanceTotalMs/previewSpawner.DistrictPreviewMaintenanceSamples:0d).ToString("F3")+
+                "/"+previewSpawner.DistrictPreviewMaintenanceMaxMs.ToString("F3")+"ms"+
+                "; observational telemetry, not automated physical or performance PASS.");
         }
 
         private static void ClearPlayableObservation()
@@ -281,6 +317,8 @@ namespace DeliveryDriver.EditorTools
             previewPlayerDistance=previewNpcDistance=previewFrameMax=previewFrameSum=0f;
             previewFrameCount=previewPeakNpcs=previewTransitions=previewFaults=previewWaiting=0;
             previewJunctionWait=previewTrafficWait=previewStationary=0;
+            previewLastFrame=-1;previewSlow33=previewSlow50=previewSlow100=0;previewWarmupMax=0f;
+            previewActive.Clear();previewLive.Clear();previewGone.Clear();
         }
     }
 }
