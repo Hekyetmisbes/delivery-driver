@@ -15,7 +15,10 @@ namespace DeliveryDriver.EditorTools
         private const string PlayableMenu="Tools/Delivery Driver/City/Play Istanbul District";
         private const string PlayableKey="DeliveryDriver.PlayableDistrict.Source";
         private const string PreviewNpcPrefab="Assets/Prefabs/NPCs/Minivan_NPC.prefab";
+        private const string PreviewRateSavedKey="DeliveryDriver.PlayableDistrict.RateSaved";
+        private const string PreviewRateKey="DeliveryDriver.PlayableDistrict.PreviousRate";
         private static Rigidbody previewPlayer;
+        private static CarController previewController;
         private static NpcSpawner previewSpawner;
         private static string previewSource;
         private static double previewStarted,previewNextSample,previewNextReport;
@@ -88,14 +91,30 @@ namespace DeliveryDriver.EditorTools
             }
             else if(state==PlayModeStateChange.ExitingPlayMode)
             {
-                if(previewPlayer!=null&&previewSpawner!=null)ReportPlayableDistrict("SESSION SUMMARY");
-                ClearPlayableObservation();
+                try
+                {
+                    if(previewPlayer!=null&&previewSpawner!=null)ReportPlayableDistrict("SESSION SUMMARY");
+                }
+                finally
+                {
+                    RestorePreviewFrameRate();
+                    ClearPlayableObservation();
+                }
             }
             else if(state==PlayModeStateChange.EnteredEditMode)
             {
                 SessionState.EraseString(PlayableKey);
+                RestorePreviewFrameRate();
                 ClearPlayableObservation();
             }
+        }
+
+        private static void RestorePreviewFrameRate()
+        {
+            if(!SessionState.GetBool(PreviewRateSavedKey,false))return;
+            Application.targetFrameRate=SessionState.GetInt(PreviewRateKey,-1);
+            SessionState.EraseBool(PreviewRateSavedKey);
+            SessionState.EraseInt(PreviewRateKey);
         }
 
         private static void StartPlayableDistrict(string path)
@@ -136,6 +155,13 @@ namespace DeliveryDriver.EditorTools
             var controller=player.GetComponent<CarController>();
             if(previewPlayer==null||previewPlayer.isKinematic||controller==null||!controller.isActiveAndEnabled)
                 throw new InvalidOperationException("Expected live native player controller and dynamic Rigidbody.");
+            previewController=controller;
+            previewController.EnableDistrictPreviewDriving();
+            // Preview-only requested cap, restore on Play Mode exit.
+            // Leave VSync/quality assets and physics timestep unchanged.
+            SessionState.SetInt(PreviewRateKey,Application.targetFrameRate);
+            SessionState.SetBool(PreviewRateSavedKey,true);
+            Application.targetFrameRate=60;
             var camera=Camera.main;
             if(camera==null)
             {
@@ -165,6 +191,7 @@ namespace DeliveryDriver.EditorTools
             Debug.Log("[ProceduralWorld] V10 PLAYABLE DISTRICT READY: "+path+"; "+roads.Count+
                 " roads, player "+spawnRoad.name+", target 6 NPCs, actual Play Mode, W/A/S/D or arrows; Space handbrake. "+
                 "Traffic safety preview: physical contact telemetry, conservative braking and junction clearance. "+
+                "Requested Game view target "+Application.targetFrameRate+" FPS, VSync count "+QualitySettings.vSyncCount+". "+
                 "Through-route roads "+previewSpawner.DistrictPreviewThroughRoadCount+
                 ", spawn roads "+previewSpawner.DistrictPreviewSpawnRoadCount+". "+
                 "Terminal hold only; automatic turnaround not enabled. Stop Play Mode for session summary. Full Generate locked.");
@@ -307,13 +334,15 @@ namespace DeliveryDriver.EditorTools
                 "; spawn maintenance avg/max "+
                 (previewSpawner.DistrictPreviewMaintenanceSamples>0?previewSpawner.DistrictPreviewMaintenanceTotalMs/previewSpawner.DistrictPreviewMaintenanceSamples:0d).ToString("F3")+
                 "/"+previewSpawner.DistrictPreviewMaintenanceMaxMs.ToString("F3")+"ms"+
+                "; requested FPS "+Application.targetFrameRate+", VSync count "+QualitySettings.vSyncCount+
+                "; "+(previewController!=null?previewController.DistrictPreviewDrivingSummary():"player diagnostics unavailable")+
                 "; observational telemetry, not automated physical or performance PASS.");
         }
 
         private static void ClearPlayableObservation()
         {
             EditorApplication.update-=ObservePlayableDistrict;
-            previewPlayer=null;previewSpawner=null;previewSource=null;previewObserved.Clear();
+            previewPlayer=null;previewController=null;previewSpawner=null;previewSource=null;previewObserved.Clear();
             previewPlayerDistance=previewNpcDistance=previewFrameMax=previewFrameSum=0f;
             previewFrameCount=previewPeakNpcs=previewTransitions=previewFaults=previewWaiting=0;
             previewJunctionWait=previewTrafficWait=previewStationary=0;
