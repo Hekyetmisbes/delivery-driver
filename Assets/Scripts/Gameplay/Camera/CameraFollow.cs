@@ -80,10 +80,12 @@ public class CameraFollow : MonoBehaviour
     public static bool IsCinematicOverridden { get; set; }
     private Camera mainCamera;
     private Rigidbody targetRb;
-    private CarController carController;
     private float currentYaw;
     private float yawVelocity;
-    private Vector3 positionVelocity;
+    private float currentFollowDistance;
+    private float followDistanceVelocity;
+    private bool isReversing;
+    private const float MaxFollowDistanceChangePerSecond = 1.2f;
     private float currentFov;
     private CameraFollowExternalControllerCoordinator externalControllerCoordinator;
     private bool isInitialized;
@@ -163,7 +165,6 @@ public class CameraFollow : MonoBehaviour
         VehicleCameraBinding binding = VehicleCameraTargetResolver.Resolve(newTarget);
         target = binding.Target;
         targetRb = binding.Rigidbody;
-        carController = binding.CarController;
 
         if (targetRb != null)
         {
@@ -174,7 +175,7 @@ public class CameraFollow : MonoBehaviour
         {
             currentYaw = target.eulerAngles.y;
             yawVelocity = 0f;
-            positionVelocity = Vector3.zero;
+            ResetFollowDistance();
         }
 
         EnsureExternalControllers();
@@ -196,11 +197,12 @@ public class CameraFollow : MonoBehaviour
 
         currentYaw = target.eulerAngles.y;
         yawVelocity = 0f;
-        positionVelocity = Vector3.zero;
+        ResetFollowDistance();
 
         Quaternion yawRot = Quaternion.Euler(0f, currentYaw, 0f);
         Vector3 targetPos = target.position;
-        Vector3 desiredPos = targetPos + (yawRot * offset);
+        Vector3 desiredPos = targetPos + yawRot *
+            new Vector3(offset.x, Mathf.Max(offset.y, minHeightAboveTarget), -currentFollowDistance);
 
         transform.position = desiredPos;
 
@@ -214,6 +216,13 @@ public class CameraFollow : MonoBehaviour
             pitch = Mathf.Clamp(pitch, minPitchAngle, maxPitchAngle);
             transform.rotation = Quaternion.Euler(pitch, targetRot.eulerAngles.y, 0f);
         }
+    }
+
+    private void ResetFollowDistance()
+    {
+        currentFollowDistance = Mathf.Max(Mathf.Abs(offset.z), minHorizontalDistance);
+        followDistanceVelocity = 0f;
+        isReversing = false;
     }
 
     private void TryResolveTarget()
@@ -245,9 +254,10 @@ public class CameraFollow : MonoBehaviour
         float speedKmh = velocity.magnitude * 3.6f;
         float localVelZ = target.InverseTransformDirection(velocity).z;
 
-        bool reverseInput = carController != null && carController.IsReverseInputActive;
-        bool isMovingReverse = localVelZ < -0.25f;
-        bool isReversing = reverseInput || isMovingReverse;
+        // S/Down is also the normal forward brake in CarController.
+        // Only measured backward motion changes chase-camera mode.
+        // A small hysteresis prevents mode chatter near standstill.
+        isReversing = isReversing ? localVelZ < -0.05f : localVelZ < -0.25f;
 
         // 1. YAW (Yatay Dönüş Açısı)
         // Kural: "Geri giderken hareket etmesin kamera"
@@ -269,20 +279,18 @@ public class CameraFollow : MonoBehaviour
         float targetHeight = Mathf.Max(offset.y, minHeightAboveTarget);
 
         Quaternion yawRotation = Quaternion.Euler(0f, currentYaw, 0f);
-        Vector3 desiredPosition = targetPos + (yawRotation * new Vector3(offset.x, targetHeight, -targetDistance));
-
-        // 3. POZİSYON TAKİBİ (Sarsıntısız, saf SmoothDamp interpolasyonu)
-        if (isReversing)
-        {
-            // Geri giderken araba kameraya çarpmasın diye kamera araçla tam senkronize geri çekilir
-            transform.position = Vector3.SmoothDamp(transform.position, desiredPosition, ref positionVelocity, 0.04f, Mathf.Infinity, deltaTime);
-        }
-        else
-        {
-            float smoothT = Mathf.InverseLerp(40f, 130f, speedKmh);
-            float currentSmoothTime = Mathf.Lerp(translateSmoothTime, minTranslateSmoothTime, smoothT);
-            transform.position = Vector3.SmoothDamp(transform.position, desiredPosition, ref positionVelocity, currentSmoothTime, Mathf.Infinity, deltaTime);
-        }
+        // Smooth the relative camera distance, not a lagging world-space
+        // position. The interpolated vehicle root supplies translation;
+        // hard braking cannot collapse the gap through accumulated velocity.
+        float smoothT = Mathf.InverseLerp(40f, 130f, speedKmh);
+        float zoomSmoothTime = Mathf.Max(.45f, Mathf.Lerp(translateSmoothTime, minTranslateSmoothTime, smoothT));
+        float previousDistance = currentFollowDistance;
+        float smoothedDistance = Mathf.SmoothDamp(currentFollowDistance, targetDistance,
+            ref followDistanceVelocity, zoomSmoothTime, MaxFollowDistanceChangePerSecond, deltaTime);
+        currentFollowDistance = Mathf.Max(minHorizontalDistance, Mathf.MoveTowards(previousDistance,
+            smoothedDistance, MaxFollowDistanceChangePerSecond * deltaTime));
+        transform.position = targetPos + yawRotation *
+            new Vector3(offset.x, targetHeight, -currentFollowDistance);
 
         // 4. ROTASYON (LOOK AT & PITCH CLAMP)
         // Kameranın arabanın tavanına dik bakması (yere bakması) maxPitchAngle ile engellenir!
@@ -302,12 +310,11 @@ public class CameraFollow : MonoBehaviour
         if (enableSpeedFov && mainCamera != null)
         {
             float targetFov = baseFov;
-            if (speedKmh > 10f)
-            {
-                float t = Mathf.Clamp01(speedKmh / fovMaxSpeedKmh);
-                targetFov = Mathf.Lerp(baseFov, maxSpeedFov, t);
-            }
-            currentFov = Mathf.Lerp(currentFov, targetFov, fovLerpSpeed * deltaTime);
+            float t = Mathf.Clamp01(speedKmh / Mathf.Max(1f, fovMaxSpeedKmh));
+            targetFov = Mathf.Lerp(baseFov, maxSpeedFov, t);
+            // No discontinuous 10km/h threshold or large-frame lerp snap.
+            currentFov = Mathf.Lerp(currentFov, targetFov, 1f - Mathf.Exp(-Mathf.Max(.01f, fovLerpSpeed) * deltaTime));
+            currentFov = Mathf.Clamp(currentFov, Mathf.Min(baseFov, maxSpeedFov), Mathf.Max(baseFov, maxSpeedFov));
             mainCamera.fieldOfView = currentFov;
         }
     }
