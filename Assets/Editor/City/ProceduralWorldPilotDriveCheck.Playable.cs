@@ -22,6 +22,7 @@ namespace DeliveryDriver.EditorTools
         private static Vector3 previewPriorPlayer;
         private static float previewPlayerDistance,previewNpcDistance,previewFrameMax,previewFrameSum;
         private static int previewFrameCount,previewPeakNpcs,previewTransitions,previewFaults,previewWaiting;
+        private static int previewJunctionWait,previewTrafficWait,previewStationary;
         private sealed class PreviewObservation
         {
             public Vector3 position;
@@ -159,6 +160,8 @@ namespace DeliveryDriver.EditorTools
             Debug.Log("[ProceduralWorld] V10 PLAYABLE DISTRICT READY: "+path+"; "+roads.Count+
                 " roads, player "+spawnRoad.name+", target 6 NPCs, actual Play Mode, W/A/S/D or arrows; Space handbrake. "+
                 "Traffic safety preview: physical contact telemetry, conservative braking and junction clearance. "+
+                "Through-route roads "+previewSpawner.DistrictPreviewThroughRoadCount+
+                ", spawn roads "+previewSpawner.DistrictPreviewSpawnRoadCount+". "+
                 "Terminal hold only; automatic turnaround not enabled. Stop Play Mode for session summary. Full Generate locked.");
         }
 
@@ -227,6 +230,9 @@ namespace DeliveryDriver.EditorTools
             foreach(var gone in previewObserved.Keys.Where(a=>!live.Contains(a)).ToArray())previewObserved.Remove(gone);
             previewPeakNpcs=Mathf.Max(previewPeakNpcs,active.Length);
             previewWaiting=active.Count(a=>a.IsWaitingForTurnaround);
+            previewJunctionWait=active.Count(a=>a.IsWaitingAtIntersection);
+            previewTrafficWait=active.Count(a=>a.IsWaitingInTraffic);
+            previewStationary=active.Count(a=>a.CurrentSpeedKmh<.5f);
             previewFaults=Mathf.Max(previewFaults,active.Count(a=>a.HasDistrictPreviewFault));
             foreach(var npc in active)
             {
@@ -255,7 +261,9 @@ namespace DeliveryDriver.EditorTools
                 (EditorApplication.timeSinceStartup-previewStarted).ToString("F1")+"s; player sampled distance "+
                 previewPlayerDistance.ToString("F1")+"m; NPC active "+previewSpawner.ActiveNpcCount+", peak "+previewPeakNpcs+
                 ", sampled distance "+previewNpcDistance.ToString("F1")+"m, observed road changes "+previewTransitions+
-                ", terminal holds "+previewWaiting+", max simultaneous subsurface faults "+previewFaults+
+                ", terminal holds "+previewWaiting+", junction waits "+previewJunctionWait+
+                ", traffic waits "+previewTrafficWait+", stationary "+previewStationary+
+                ", max simultaneous subsurface faults "+previewFaults+
                 "; traffic contact enters NPC-NPC "+NpcCarAgent.DistrictPreviewNpcContacts+
                 ", NPC-player "+NpcCarAgent.DistrictPreviewPlayerContacts+
                 ", max relative "+NpcCarAgent.DistrictPreviewMaxContactSpeed.ToString("F2")+"m/s"+
@@ -272,6 +280,7 @@ namespace DeliveryDriver.EditorTools
             previewPlayer=null;previewSpawner=null;previewSource=null;previewObserved.Clear();
             previewPlayerDistance=previewNpcDistance=previewFrameMax=previewFrameSum=0f;
             previewFrameCount=previewPeakNpcs=previewTransitions=previewFaults=previewWaiting=0;
+            previewJunctionWait=previewTrafficWait=previewStationary=0;
         }
     }
 }
