@@ -163,11 +163,70 @@ namespace TrafficSystem
 
         // Opt-in bounded district preview; production defaults are unchanged.
         private bool districtPreview;
+        private readonly HashSet<SplineRoad> districtThroughRoads = new HashSet<SplineRoad>();
+        private readonly List<SplineRoad> districtSpawnRoads = new List<SplineRoad>();
+        public int DistrictPreviewThroughRoadCount => districtThroughRoads.Count;
+        public int DistrictPreviewSpawnRoadCount => districtSpawnRoads.Count;
+
+        internal bool IsDistrictPreviewThroughRoad(SplineRoad road) =>
+            road != null && road.IsUsable && road.gameObject.activeInHierarchy && districtThroughRoads.Contains(road);
+
+        // Until native runtime turnaround is available, peel the boundary
+        // branches from the audited graph. Every retained endpoint has a
+        // distinct retained continuation. This does not modify the graph.
+        private void BuildDistrictPreviewThroughRoads()
+        {
+            districtThroughRoads.Clear();
+            districtSpawnRoads.Clear();
+            foreach (SplineRoad road in networkManager.roads)
+            {
+                if (road == null || !road.IsUsable || !road.gameObject.activeInHierarchy ||
+                    road.startIntersection == null || road.endIntersection == null ||
+                    road.startIntersection == road.endIntersection ||
+                    !road.startIntersection.isActiveAndEnabled || !road.endIntersection.isActiveAndEnabled ||
+                    road.startIntersection.connectedRoads == null || road.endIntersection.connectedRoads == null ||
+                    !road.startIntersection.connectedRoads.Contains(road) ||
+                    !road.endIntersection.connectedRoads.Contains(road)) continue;
+                districtThroughRoads.Add(road);
+            }
+
+            var degrees = new Dictionary<RoadIntersection, int>();
+            var removed = new List<SplineRoad>();
+            do
+            {
+                degrees.Clear();
+                foreach (SplineRoad road in districtThroughRoads)
+                {
+                    degrees.TryGetValue(road.startIntersection, out int startDegree);
+                    degrees[road.startIntersection] = startDegree + 1;
+                    degrees.TryGetValue(road.endIntersection, out int endDegree);
+                    degrees[road.endIntersection] = endDegree + 1;
+                }
+                removed.Clear();
+                foreach (SplineRoad road in districtThroughRoads)
+                    if (degrees[road.startIntersection] < 2 || degrees[road.endIntersection] < 2)
+                        removed.Add(road);
+                foreach (SplineRoad road in removed) districtThroughRoads.Remove(road);
+            } while (removed.Count > 0);
+
+            // Spawn needs the existing 12m margin at both ends, whereas
+            // shorter links can still be part of a continuous route.
+            foreach (SplineRoad road in networkManager.roads)
+                if (IsDistrictPreviewThroughRoad(road) && road.GetTotalLength() > 24f &&
+                    !districtSpawnRoads.Contains(road)) districtSpawnRoads.Add(road);
+            if (districtSpawnRoads.Count == 0)
+                throw new System.InvalidOperationException("No audited through-route with room for preview NPC spawn.");
+        }
+
         public void ConfigureDistrictPreview(GameObject prefab, Transform player, int count)
         {
             if (!Application.isPlaying || npcContainer != null || prefab == null || player == null ||
                 count < 1 || count > 8 || prefab.GetComponent<NpcCarAgent>() == null)
                 throw new System.InvalidOperationException("Configure the bounded district preview before Start.");
+            networkManager = RoadNetworkManager.Instance;
+            if (networkManager == null || networkManager.roads == null || networkManager.roads.Count == 0)
+                throw new System.InvalidOperationException("District preview needs the audited runtime road network.");
+            BuildDistrictPreviewThroughRoads();
             districtPreview = true;
             npcVehiclePrefabs = new[] { prefab };
             playerTransform = player;
@@ -408,9 +467,11 @@ namespace TrafficSystem
 
                 if (carAgent != null)
                 {
-                    carAgent.InitializeOnRoad(road, t, isForward, false);
+                    // Configure before route initialization so the very first
+                    // plan also respects the through-route restriction.
                     carAgent.SetDistrictPreviewGuard(districtPreview, this,
                         districtPreview && playerTransform != null ? playerTransform.GetComponent<Rigidbody>() : null);
+                    carAgent.InitializeOnRoad(road, t, isForward, false);
                 }
 
                 NpcRecovery recovery = npc.GetComponent<NpcRecovery>();
@@ -1000,6 +1061,12 @@ namespace TrafficSystem
         private SplineRoad GetRoadForSpawn()
         {
             if (networkManager == null) return null;
+            if (districtPreview)
+            {
+                if (districtSpawnRoads.Count == 0) return null;
+                SplineRoad candidate = districtSpawnRoads[Random.Range(0, districtSpawnRoads.Count)];
+                return IsDistrictPreviewThroughRoad(candidate) ? candidate : null;
+            }
 
             // Prioritize roads in the active sector and transition corridor
             if (DeliveryDriver.City.CityStreamingManager.Instance != null)
