@@ -40,6 +40,8 @@ namespace DeliveryDriver.EditorTools
         private string roadClassCounts, roadLengthText;
         private List<(SplineRoad road,float t,Vector3 point)> anchorSamples;
         private bool busy;
+        private bool districtBuildQueued;
+        private string queuedDistrictScene;
 
         [MenuItem("Tools/Delivery Driver/City/Procedural World Generator", false, 1)]
         public static void Open()
@@ -60,6 +62,9 @@ namespace DeliveryDriver.EditorTools
         private void OnDisable()
         {
             CancelQueuedPhysicalPilot();
+            EditorApplication.delayCall -= RunQueuedDistrictBuild;
+            districtBuildQueued = false;
+            queuedDistrictScene = null;
             SceneView.duringSceneGui -= DrawPreview;
             SceneView.duringSceneGui -= PickAnchorInScene;
             anchorSamples=null;pickAnchor=false;
@@ -95,11 +100,11 @@ namespace DeliveryDriver.EditorTools
             {
                 EditorGUILayout.LabelField("Playable district Windows build",EditorStyles.boldLabel);
                 EditorGUILayout.HelpBox("Build only this saved copy as a Windows x64 development player. The production scene list is preserved; the build uses a separate product identity for test saves. No automatic launch.",MessageType.Info);
-                using(new EditorGUI.DisabledScope(busy||physicalPilotQueued||!ProceduralWorldPilotDriveCheck.CanBuildPlayableDistrict()))
+                using(new EditorGUI.DisabledScope(busy||physicalPilotQueued||districtBuildQueued||!ProceduralWorldPilotDriveCheck.CanBuildPlayableDistrict()))
                     if(GUILayout.Button("Build Playable District (Windows x64)",GUILayout.Height(32f)))
-                        Run(()=>SetStatus("District build ready: "+ProceduralWorldPilotDriveCheck.BuildPlayableDistrictWindows(),MessageType.Info));
+                        QueueDistrictBuild();
             }
-            using (new EditorGUI.DisabledScope(busy || physicalPilotQueued || EditorApplication.isPlayingOrWillChangePlaymode))
+            using (new EditorGUI.DisabledScope(busy || physicalPilotQueued || districtBuildQueued || EditorApplication.isPlayingOrWillChangePlaymode))
             {
                 if (GUILayout.Button("Detect Terrain Layout & City Roots", GUILayout.Height(28f))) Run(Detect);
                 if (layout != null)
@@ -269,6 +274,35 @@ namespace DeliveryDriver.EditorTools
             EditorGUILayout.HelpBox(status, statusType);
             EditorGUILayout.HelpBox("Do not run the old Ankara/Istanbul Master Builder on this build. Buildings can be placed later with the existing Roadside Building Placement tool; select only generated roads and disable global clearing. This MVP does not reshape the sea tiles or create water.", MessageType.Info);
             EditorGUILayout.EndScrollView();
+        }
+
+        private void QueueDistrictBuild()
+        {
+            if (busy || physicalPilotQueued || districtBuildQueued ||
+                !ProceduralWorldPilotDriveCheck.CanBuildPlayableDistrict()) return;
+            queuedDistrictScene = SceneManager.GetActiveScene().path;
+            districtBuildQueued = true;
+            EditorApplication.delayCall += RunQueuedDistrictBuild;
+        }
+
+        private void RunQueuedDistrictBuild()
+        {
+            EditorApplication.delayCall -= RunQueuedDistrictBuild;
+            if (!districtBuildQueued) return;
+            districtBuildQueued = false;
+            string scenePath = queuedDistrictScene;
+            queuedDistrictScene = null;
+            // Build outside OnGUI: a synchronous BuildPlayer may invalidate
+            // the current IMGUI layout stack. Recheck the queued scene.
+            if (busy || physicalPilotQueued || SceneManager.GetActiveScene().path != scenePath ||
+                !ProceduralWorldPilotDriveCheck.CanBuildPlayableDistrict())
+            {
+                SetStatus("District build canceled: queued scene or editor state changed.", MessageType.Warning);
+                Repaint();
+                return;
+            }
+            Run(() => SetStatus("District build ready: " +
+                ProceduralWorldPilotDriveCheck.BuildPlayableDistrictWindows(), MessageType.Info));
         }
 
         private void Run(Action action)
