@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using DeliveryDriver.City;
+using UnityEditor.SceneManagement;
 using TrafficSystem;
 using TrafficSystem.Spline;
 using UnityEditor;
@@ -144,45 +146,15 @@ namespace DeliveryDriver.EditorTools
             var playerPrefab=AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath);
             var npcPrefab=AssetDatabase.LoadAssetAtPath<GameObject>(PreviewNpcPrefab);
             if(playerPrefab==null||npcPrefab==null)throw new InvalidOperationException("Missing vehicle prefab.");
-            var network=RoadNetworkManager.Instance;
-            if(network==null)
-                network=new GameObject("PW Playable District Road Network").AddComponent<RoadNetworkManager>();
-            network.RefreshNetwork();
-            if(!new HashSet<SplineRoad>(network.roads).SetEquals(roads))
-                throw new InvalidOperationException("Runtime network differs from audited district.");
-            var player=UnityEngine.Object.Instantiate(playerPrefab,position,rotation);
-            player.name="PW Player Minivan";
-            previewPlayer=player.GetComponent<Rigidbody>();
-            var controller=player.GetComponent<CarController>();
-            if(previewPlayer==null||previewPlayer.isKinematic||controller==null||!controller.isActiveAndEnabled)
-                throw new InvalidOperationException("Expected live native player controller and dynamic Rigidbody.");
-            previewController=controller;
-            previewController.EnableDistrictPreviewDriving();
-            // Preview-only requested cap, restore on Play Mode exit.
-            // Leave VSync/quality assets and physics timestep unchanged.
+            var session=PlayableDistrictBootstrap.Launch(root,playerPrefab,npcPrefab,position,rotation,
+                roads.Count,asphalt.Count);
+            previewPlayer=session.Player;
+            previewController=session.Controller;
+            previewFollow=session.Follow;
+            previewSpawner=session.Spawner;
             SessionState.SetInt(PreviewRateKey,Application.targetFrameRate);
             SessionState.SetBool(PreviewRateSavedKey,true);
             Application.targetFrameRate=60;
-            var camera=Camera.main;
-            if(camera==null)
-            {
-                var cameraObject=new GameObject("PW District Camera");
-                cameraObject.tag="MainCamera";
-                camera=cameraObject.AddComponent<Camera>();
-                if(UnityEngine.Object.FindObjectsByType<AudioListener>(FindObjectsSortMode.None).Length==0)
-                    cameraObject.AddComponent<AudioListener>();
-            }
-            camera.farClipPlane=1000f;
-            var follow=camera.GetComponent<CameraFollow>();
-            if(follow==null)follow=camera.gameObject.AddComponent<CameraFollow>();
-            follow.SetTarget(player.transform);
-            follow.EnableDistrictOrbit();
-            previewFollow=follow;
-            var spawnerObject=new GameObject("PW District Traffic");
-            previewSpawner=spawnerObject.AddComponent<NpcSpawner>();
-            NpcCarAgent.ResetDistrictPreviewTrafficTelemetry();
-            previewSpawner.ConfigureDistrictPreview(npcPrefab,player.transform,6);
-            Physics.SyncTransforms();
             previewSource=path;
             previewStarted=EditorApplication.timeSinceStartup;
             previewNextSample=previewStarted+.25;
@@ -198,6 +170,76 @@ namespace DeliveryDriver.EditorTools
                 "Through-route roads "+previewSpawner.DistrictPreviewThroughRoadCount+
                 ", spawn roads "+previewSpawner.DistrictPreviewSpawnRoadCount+". "+
                 "Terminal hold only; automatic turnaround not enabled. Stop Play Mode for session summary. Full Generate locked.");
+        }
+
+        // A saved playable copy is a new scene, not a modification of the
+        // audited source or the project's normal build scene list.
+        internal static bool CanExportPlayableDistrict()
+        {
+            var scene=SceneManager.GetActiveScene();
+            return CanPlayDistrict()&&SceneManager.sceneCount==1&&!scene.isDirty&&
+                scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal);
+        }
+
+        internal static string ExportPlayableDistrict()
+        {
+            if(!CanExportPlayableDistrict())
+                throw new InvalidOperationException("Open only the clean audited RoadRepairPilot scene.");
+            var source=SceneManager.GetActiveScene();
+            string sourcePath=source.path;
+            var verify=ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(source);
+            if(verify==null)throw new InvalidOperationException("Missing district evidence.");
+            verify();
+            var root=source.GetRootGameObjects().Single(o=>o.name=="PW Physical Pilot - Neighborhood and Buildings");
+            var roads=root.GetComponentsInChildren<SplineRoad>(false).Where(r=>r.IsUsable).ToList();
+            var visuals=root.transform.Find("Roads and junction visuals");
+            if(visuals==null||roads.Count<3)throw new InvalidOperationException("Missing district surfaces.");
+            var asphalt=visuals.GetComponentsInChildren<MeshCollider>(false).Where(c=>c.enabled&&!c.isTrigger&&
+                c.name=="Asphalt"&&c.gameObject.layer==LayerMask.NameToLayer("Road")&&c.sharedMesh!=null).ToList();
+            if(asphalt.Count<roads.Count)throw new InvalidOperationException("Missing asphalt surfaces.");
+            var ground=root.GetComponentsInChildren<TerrainCollider>(false).Single();
+            var playerPrefab=AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath);
+            var npcPrefab=AssetDatabase.LoadAssetAtPath<GameObject>(PreviewNpcPrefab);
+            if(playerPrefab==null||npcPrefab==null)throw new InvalidOperationException("Missing vehicle prefabs.");
+            var cycles=new HashSet<SplineRoad>(FindCycles(roads).SelectMany(c=>c.roads));
+            Physics.SyncTransforms();
+            if(!TryPlayableSpawn(roads,cycles,asphalt,ground,ReadVehicle(),
+                out Vector3 position,out Quaternion rotation,out SplineRoad road))
+                throw new InvalidOperationException("No verified player lane spawn with forward corridor.");
+            int roadCount=roads.Count,asphaltCount=asphalt.Count;
+            string roadName=road.name;
+            if(source.isDirty)throw new InvalidOperationException("Source changed during export preflight.");
+            string folder=sourcePath.Substring(0,sourcePath.LastIndexOf('/'));
+            string destination=AssetDatabase.GenerateUniqueAssetPath(folder+"/PlayableDistrict_"+source.name+".unity");
+            bool copyCreated=false,completed=false;
+            try
+            {
+                if(!EditorSceneManager.SaveScene(source,destination,true))
+                    throw new InvalidOperationException("Could not save independent scene copy.");
+                copyCreated=true;
+                var copy=EditorSceneManager.OpenScene(destination,OpenSceneMode.Single);
+                var copiedRoot=copy.GetRootGameObjects().Single(o=>o.name=="PW Physical Pilot - Neighborhood and Buildings");
+                if(copy.GetRootGameObjects().Any(o=>o.GetComponentsInChildren<PlayableDistrictBootstrap>(true).Length!=0))
+                    throw new InvalidOperationException("Unexpected existing bootstrap in copy.");
+                var entry=new GameObject("PW Playable District Entry").AddComponent<PlayableDistrictBootstrap>();
+                entry.ConfigureExport(copiedRoot,playerPrefab,npcPrefab,position,rotation,roadName,sourcePath,roadCount,asphaltCount);
+                if(!EditorSceneManager.SaveScene(copy))
+                    throw new InvalidOperationException("Could not save playable entry in copy.");
+                completed=true;
+                Debug.Log("[ProceduralWorld] PLAYABLE DISTRICT COPY CREATED: "+destination+
+                    "; source "+sourcePath+" preserved; normal Play enabled; build settings unchanged; Full Generate locked.");
+                return destination;
+            }
+            finally
+            {
+                if(!completed&&copyCreated)
+                {
+                    if(SceneManager.GetActiveScene().path==destination)
+                        EditorSceneManager.OpenScene(sourcePath,OpenSceneMode.Single);
+                    if(SceneManager.GetActiveScene().path!=destination)
+                        AssetDatabase.DeleteAsset(destination);
+                }
+            }
         }
 
         private static bool TryPlayableSpawn(List<SplineRoad> roads,HashSet<SplineRoad> cycleRoads,
