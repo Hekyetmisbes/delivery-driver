@@ -19,6 +19,21 @@ public sealed class VehiclePrefabBuildPreparation : IPreprocessBuildWithReport
 
     public void OnPreprocessBuild(BuildReport report)
     {
+        // The audited district explicitly references the already verified
+        // Resources prefabs. Do not overwrite them from the older source
+        // variants during this one scoped test build.
+        string districtOutput = SessionState.GetString("DeliveryDriver.PlayableDistrict.BuildOutput", "");
+        if (!string.IsNullOrEmpty(districtOutput) &&
+            report.summary.platform == BuildTarget.StandaloneWindows64 &&
+            !string.IsNullOrEmpty(report.summary.outputPath) &&
+            string.Equals(Path.GetFullPath(report.summary.outputPath), Path.GetFullPath(districtOutput),
+                System.StringComparison.OrdinalIgnoreCase))
+        {
+            Debug.Log("[VehiclePrefabBuildPreparation] Preserved audited Resources vehicle prefabs for district-only build.");
+            return;
+        }
+        if (!string.IsNullOrEmpty(districtOutput))
+            throw new UnityEditor.Build.BuildFailedException("District build output scope did not match; refusing to overwrite audited vehicle prefabs.");
         EnsureFolder(ResourcesCompanyFolder);
         EnsureFolder(ResourcesVehiclesFolder);
 
