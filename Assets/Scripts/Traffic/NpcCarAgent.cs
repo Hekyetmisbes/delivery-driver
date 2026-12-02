@@ -918,6 +918,243 @@ namespace TrafficSystem
         private string previewSensor, previewClassification;
         private float previewObstacleDistance;
 
+        // Forward-only directed connector; planning is not ownership.
+        private sealed class PreviewConnector
+        {
+            public SplineRoad Incoming, Outgoing;
+            public RoadIntersection Node;
+            public bool Forward;
+            public float StartRemaining, Wheelbase, RearX, RearZ;
+            public Vector3 Heading;
+            public Vector3[] Rear, Tangent;
+            public NpcTurnaroundClearance Clearance;
+            public int Checked, Progress;
+        }
+        private PreviewConnector previewConnector;
+        private bool previewConnectorGranted, previewConnectorTracking;
+        private int previewConnectorVariant, previewConnectorRejects, previewConnectorCompleted;
+        private float previewConnectorRetry;
+        private string previewConnectorStatus;
+
+        private void ResetPreviewConnector()
+        {
+            previewConnector = null;
+            previewConnectorGranted = previewConnectorTracking = false;
+            previewConnectorVariant = 0;
+            previewConnectorRetry = 0f;
+            previewConnectorStatus = null;
+        }
+
+        private static Vector3 PreviewHorizontal(Vector3 p)
+        {
+            p.y = 0f;
+            return p.normalized;
+        }
+
+        private Vector3 PreviewRearPosition(PreviewConnector c) =>
+            transform.TransformPoint(new Vector3(c.RearX, 0f, c.RearZ));
+
+        private bool TryMakePreviewConnector(RoadIntersection node, SplineRoad outgoing, int variant,
+            out PreviewConnector c)
+        {
+            c = null;
+            if (!TryDirectedEntry(outgoing, node, out bool forward) || !HasRequiredWheelColliders() ||
+                districtPreviewOwner == null || districtPreviewOwner.DistrictPreviewSurfaces == null ||
+                rb == null || !TryGetJunctionFootprint(out _, out _)) return false;
+            BoxCollider body = rb.GetComponent<BoxCollider>();
+            if (body == null) return false;
+            float incomingLength = currentRoad.GetTotalLength(), outgoingLength = outgoing.GetTotalLength();
+            float startRemaining = Mathf.Min(incomingLength * .5f,
+                Mathf.Min(PreviewQueueStopBuffer(incomingLength) - 1.5f, 6f + 3f * (variant / 4)));
+            float endStation = Mathf.Min(outgoingLength * .65f, 8f + 3f * ((variant / 2) % 2));
+            if (startRemaining < 2f || endStation < 3f) return false;
+            float at = currentRoad.DistanceToT(isDrivingForwardOnRoad ? incomingLength - startRemaining : startRemaining);
+            float bt = outgoing.DistanceToT(forward ? endStation : outgoingLength - endStation);
+            Vector3 ah = PreviewHorizontal(currentRoad.GetTangent(at) * (isDrivingForwardOnRoad ? 1f : -1f));
+            Vector3 bh = PreviewHorizontal(outgoing.GetTangent(bt) * (forward ? 1f : -1f));
+            if (ah.sqrMagnitude < .99f || bh.sqrMagnitude < .99f) return false;
+            var wheels = new[] { frontLeftCollider, frontRightCollider, rearLeftCollider, rearRightCollider };
+            NpcTurnaroundClearance clearance;
+            try
+            {
+                clearance = new NpcTurnaroundClearance(Physics.defaultPhysicsScene, rb, body, wheels,
+                    districtPreviewOwner.DistrictPreviewSurfaces.GetCurrentSurfaces(), rb.position, ah);
+            }
+            catch (System.ArgumentException) { return false; }
+            catch (System.InvalidOperationException) { return false; }
+            Vector3 a = currentRoad.GetLanePosition(at, isDrivingForwardOnRoad) + ah * clearance.RearZ +
+                Vector3.Cross(Vector3.up, ah) * clearance.RearX;
+            Vector3 d = outgoing.GetLanePosition(bt, forward) + bh * clearance.RearZ +
+                Vector3.Cross(Vector3.up, bh) * clearance.RearX;
+            float chord = Vector3.Distance(a, d);
+            if (!float.IsFinite(chord) || chord < 2f || chord > 45f) return false;
+            float handle = chord * (variant % 2 == 0 ? .35f : .50f);
+            Vector3 b = a + ah * handle, cc = d - bh * handle;
+            int count = Mathf.Max(12, Mathf.CeilToInt(3f * Mathf.Max(handle, Vector3.Distance(b, cc)) / .65f));
+            if (count > 200) return false;
+            var points = new Vector3[count + 1];
+            var tangents = new Vector3[count + 1];
+            float maxCurvature = .9f * Mathf.Tan(maxSteerAngle * Mathf.Deg2Rad) / clearance.Wheelbase;
+            for (int i = 0; i <= count; i++)
+            {
+                float t = i / (float)count, u = 1f - t;
+                Vector3 p = u*u*u*a + 3f*u*u*t*b + 3f*u*t*t*cc + t*t*t*d;
+                Vector3 v = 3f*u*u*(b-a) + 6f*u*t*(cc-b) + 3f*t*t*(d-cc);
+                Vector3 acc = 6f*u*(cc-2f*b+a) + 6f*t*(d-2f*cc+b);
+                v.y = acc.y = 0f;
+                float speed = v.magnitude;
+                if (!(speed > .1f)) return false;
+                float curvature = Mathf.Abs(Vector3.Cross(v, acc).y) / (speed*speed*speed);
+                if (!float.IsFinite(curvature) || curvature > maxCurvature) return false;
+                points[i] = p;
+                tangents[i] = v / speed;
+            }
+            c = new PreviewConnector { Incoming = currentRoad, Outgoing = outgoing, Node = node, Forward = forward,
+                StartRemaining = startRemaining, Wheelbase = clearance.Wheelbase, RearX = clearance.RearX,
+                RearZ = clearance.RearZ, Heading = ah, Rear = points, Tangent = tangents, Clearance = clearance };
+            return true;
+        }
+
+        private void RejectPreviewConnector(string reason)
+        {
+            previewConnector = null;
+            previewConnectorRejects++;
+            previewConnectorVariant = (previewConnectorVariant + 1) % 12;
+            previewConnectorRetry = Time.time + (previewConnectorVariant == 0 ? 1f : .2f);
+            previewConnectorStatus = reason;
+        }
+
+        private bool PreviewConnectorBodyBlocks(PreviewConnector c, JunctionFootprint own,
+            Rigidbody other, Collider[] colliders)
+        {
+            if (other == null || !other.gameObject.activeInHierarchy) return false;
+            if (!TryGetBodyFootprint(other, other.transform, colliders, out JunctionFootprint foreign,
+                out Vector2 foreignHeading)) return true;
+            for (int i = 0; i < c.Rear.Length; i++)
+            {
+                Vector2 heading = Planar(c.Tangent[i]);
+                Vector2 root = Planar(c.Rear[i]) - heading * c.RearZ - RightOf(heading) * c.RearX;
+                if (Mathf.Abs(other.position.y - c.Rear[i].y) <= 3f &&
+                    FootprintSeparation(own, root, heading, .5f, foreign, Planar(other.position), foreignHeading) <= 0f)
+                    return true;
+            }
+            return false;
+        }
+
+        private bool TryPreparePreviewConnector(RoadIntersection node, SplineRoad outgoing)
+        {
+            if (previewConnectorGranted) return previewConnector != null && previewConnector.Node == node &&
+                previewConnector.Outgoing == outgoing && previewConnector.Incoming == currentRoad;
+            if (previewConnector != null && (previewConnector.Node != node ||
+                previewConnector.Incoming != currentRoad || previewConnector.Outgoing != outgoing))
+                ResetPreviewConnector();
+            if (Time.time < previewConnectorRetry) return false;
+            if (previewConnector == null && !TryMakePreviewConnector(node, outgoing, previewConnectorVariant, out previewConnector))
+            {
+                RejectPreviewConnector("geometry/curvature");
+                return false;
+            }
+            PreviewConnector c = previewConnector;
+            if (c.Checked < c.Rear.Length)
+            {
+                int i = c.Checked;
+                float yaw = Vector3.SignedAngle(c.Heading, c.Tangent[i], Vector3.up) * Mathf.Deg2Rad;
+                int rejection = c.Clearance.CheckPose(c.Rear[i], yaw);
+                if (rejection != 0)
+                {
+                    RejectPreviewConnector(rejection == 1 ? "asphalt support" : "body overlap");
+                    return false;
+                }
+                c.Checked++;
+                previewConnectorStatus = "checking " + c.Checked + "/" + c.Rear.Length;
+                if (c.Checked < c.Rear.Length) return false;
+            }
+            // Recheck live traffic over the sampled connector before admission.
+            if (!TryGetJunctionFootprint(out JunctionFootprint own, out _)) return false;
+            foreach (var go in districtPreviewOwner.DistrictPreviewActiveNpcs)
+            {
+                if (go == null || go == gameObject || !go.activeInHierarchy) continue;
+                var other = go.GetComponent<NpcCarAgent>();
+                if (other == null || other.rb == null) return false;
+                if (PreviewConnectorBodyBlocks(c, own, other.rb, other.obstacleBodyColliders))
+                {
+                    previewExitBlocker = other.rb;
+                    previewConnectorStatus = "live connector occupied";
+                    return false;
+                }
+            }
+            if (PreviewConnectorBodyBlocks(c, own, districtPreviewPlayer, districtPreviewPlayerColliders))
+            {
+                previewExitBlocker = districtPreviewPlayer;
+                previewConnectorStatus = "player occupies connector";
+                return false;
+            }
+            float station = currentRoad.TToDistance(currentT);
+            float remaining = isDrivingForwardOnRoad ? currentRoad.GetTotalLength() - station : station;
+            if (remaining + 1f < c.StartRemaining)
+            {
+                RejectPreviewConnector("passed connector start");
+                return false;
+            }
+            previewConnectorGranted = true;
+            previewConnectorStatus = "granted";
+            return true;
+        }
+
+        private Vector3 PreviewConnectorTarget(float remaining, out bool complete, out bool blocked)
+        {
+            PreviewConnector c = previewConnector;
+            complete = false;
+            blocked = false;
+            previewConnectorTracking = false;
+            Vector3 rear = PreviewRearPosition(c);
+            int last = c.Rear.Length - 1;
+            if (c.Progress == 0 && remaining > c.StartRemaining + 2f)
+            {
+                float station = Mathf.Max(c.StartRemaining, remaining - lookAheadDistance);
+                float t = currentRoad.DistanceToT(isDrivingForwardOnRoad ? currentRoad.GetTotalLength() - station : station);
+                return currentRoad.GetLanePosition(t, isDrivingForwardOnRoad);
+            }
+            previewConnectorTracking = true;
+            int nearest = c.Progress;
+            float best = float.PositiveInfinity;
+            for (int i = c.Progress; i <= Mathf.Min(last, c.Progress + 12); i++)
+            {
+                float sq = (Planar(c.Rear[i]) - Planar(rear)).sqrMagnitude;
+                if (sq < best) { best = sq; nearest = i; }
+            }
+            c.Progress = nearest;
+            Vector3 heading = PreviewHorizontal(transform.forward);
+            float endDistance = Vector2.Distance(Planar(rear), Planar(c.Rear[last]));
+            complete = nearest >= last - 3 && endDistance <= 1.6f &&
+                Vector3.Dot(heading, c.Tangent[last]) >= .90f;
+            if (complete) return c.Rear[last];
+            int target = nearest;
+            float travel = 0f;
+            while (target < last && travel < 4f)
+            {
+                travel += Vector2.Distance(Planar(c.Rear[target]), Planar(c.Rear[target+1]));
+                target++;
+            }
+            Vector3 p = c.Rear[target];
+            if (best > 6.25f || transform.InverseTransformPoint(p).z <= .2f)
+            {
+                blocked = true;
+                previewConnectorStatus = "tracking deviation/target behind";
+            }
+            else previewConnectorStatus = "tracking " + nearest + "/" + last;
+            return p;
+        }
+
+        private float PreviewConnectorSteer(Vector3 target)
+        {
+            PreviewConnector c = previewConnector;
+            Vector3 local = transform.InverseTransformVector(target - PreviewRearPosition(c));
+            float sq = local.x * local.x + local.z * local.z;
+            if (sq < .01f || local.z <= 0f) return 0f;
+            return Mathf.Atan2(2f * c.Wheelbase * local.x, sq) * Mathf.Rad2Deg;
+        }
+
         public string DistrictPreviewTrafficSummary()
         {
             string RoadName(SplineRoad road) => road != null ? road.name : "none";
@@ -936,6 +1173,7 @@ namespace TrafficSystem
                 (queuedIntersection != null && queuedIntersection.HasQueuedEntry(this)) +
                 ", held exit " + RoadName(reservationExitRoad) + ", wait junction/traffic/terminal/fault " +
                 isWaitingAtIntersection + "/" + isWaitingInTraffic + "/" + isWaitingForTurnaround + "/" + districtPreviewFault +
+                ", connector " + (previewConnectorStatus ?? "none") + ", rejects/completed " + previewConnectorRejects + "/" + previewConnectorCompleted +
                 ", exit blocked " + previewExitBlocked + " by " + BodyName(previewExitBlocker) +
                 ", predictive " + previewPredictiveStop + " by " + BodyName(previewPredictiveBlocker) +
                 ", sensor " + (previewSensor ?? "none") + " obstacle " +
@@ -946,7 +1184,7 @@ namespace TrafficSystem
         // Request only enough additional queue setback to leave room for
         // the previous reservation's existing outgoing-road clearance.
         private static float PreviewQueueStopBuffer(float length) =>
-            Mathf.Max(JunctionStopBuffer, Mathf.Min(9f, length - Mathf.Min(IntersectionExitClearance, length * .5f) - 2f));
+            Mathf.Max(JunctionStopBuffer, Mathf.Min(14f, length - Mathf.Min(IntersectionExitClearance, length * .5f) - 2f));
 
         // Admission-only check, called by the existing arbiter before a new
         // grant. Never revoke a live owner, never exempt an obstacle.
@@ -979,6 +1217,7 @@ namespace TrafficSystem
                 previewExitBlocker = districtPreviewPlayer;
                 return false;
             }
+            if (!TryPreparePreviewConnector(node, outgoing)) return false;
             previewExitBlocked = false;
             return true;
         }
@@ -1022,6 +1261,8 @@ namespace TrafficSystem
             districtPreviewFault = false;
             previewStoppedSeconds = previewLongestStop = previewDistance = previewRemaining = previewCommand = previewTargetZ = 0f;
             previewRoadChanges = 0;
+            previewConnectorRejects = previewConnectorCompleted = 0;
+            ResetPreviewConnector();
             previewPositionKnown = previewExitBlocked = previewPredictiveStop = false;
             previewIntendedExit = null;
             previewExitBlocker = previewPredictiveBlocker = null;
@@ -1238,7 +1479,7 @@ namespace TrafficSystem
                 return;
             }
 #endif
-            if (plannedRoute.Count < (districtPreviewGuard ? 4 : 2) && Time.time >= nextPlanTime)
+            if (!previewConnectorGranted && plannedRoute.Count < (districtPreviewGuard ? 4 : 2) && Time.time >= nextPlanTime)
             {
                 PlanRouteToRandomDestination();
             }
@@ -1313,6 +1554,18 @@ namespace TrafficSystem
                 distanceRemaining <= queueStopBuffer + 4f) isApproachingEnd = true;
             if (pendingTurnaround && distanceRemaining <= JunctionStopBuffer + terminalBrakeHorizon + lookAheadDistance)
                 isApproachingEnd = true;
+            if (previewConnectorGranted)
+            {
+                if (previewConnector == null || currentIntersectionReserved == null ||
+                    !currentIntersectionReserved.HasEntry(this) || previewConnector.Node != directedEnd)
+                {
+                    districtPreviewFault = true;
+                    previewConnectorStatus = "lost connector reservation";
+                    SetDriveInputs(0f, braking, 0f);
+                    return;
+                }
+                isApproachingEnd = true;
+            }
             if (isApproachingEnd) approachingIntersection = directedEnd;
 
             if (queuedIntersection != null && queuedIntersection != approachingIntersection)
@@ -1335,7 +1588,7 @@ namespace TrafficSystem
             SplineRoad previewNextRoad = null;
             if (districtPreviewGuard && approachingIntersection != null && !terminalHold && reservationExitRoad == null)
             {
-                previewNextRoad = GetNextRoadForIntersection(approachingIntersection);
+                previewNextRoad = previewConnectorGranted ? previewConnector.Outgoing : GetNextRoadForIntersection(approachingIntersection);
                 if (previewNextRoad == null) terminalHold = true;
             }
             if (districtPreviewGuard) previewIntendedExit = reservationExitRoad != null ? reservationExitRoad : previewNextRoad;
@@ -1344,6 +1597,8 @@ namespace TrafficSystem
                 ClearIntersectionState();
             isWaitingForTurnaround = terminalHold;
             bool yieldForIntersection = false;
+            bool previewConnectorBlocked = false;
+            previewConnectorTracking = false;
             if (approachingIntersection != null && !terminalHold)
             {
                 // Never hold two adjacent junction reservations at once.
@@ -1398,6 +1653,18 @@ namespace TrafficSystem
                                                  (distToEntry < 3.5f) ||
                                                  (distToEntry < distToExit && distanceRemaining < 5.0f);
 
+                        if (districtPreviewGuard)
+                        {
+                            if (!previewConnectorGranted || previewConnector == null)
+                            {
+                                districtPreviewFault = true;
+                                SetDriveInputs(0f, braking, 0f);
+                                return;
+                            }
+                            targetPosition = PreviewConnectorTarget(distanceRemaining, out shouldTransition, out previewConnectorBlocked);
+                        }
+                        else targetPosition = exitPoint;
+
                         if (shouldTransition)
                         {
                             // The approach was granted above; keep ownership
@@ -1408,7 +1675,12 @@ namespace TrafficSystem
                             if (plannedRoute.Count > 0 && plannedRoute[0] == currentRoad)
                                 plannedRoute.RemoveAt(0);
 
-                            if (districtPreviewGuard) previewRoadChanges++;
+                            if (districtPreviewGuard)
+                            {
+                                previewRoadChanges++;
+                                previewConnectorCompleted++;
+                                ResetPreviewConnector();
+                            }
                             currentRoad = nextRoad;
                             isDrivingForwardOnRoad = enterNextForward;
                             currentT = enterNextForward ? 0.02f : 0.98f;
@@ -1416,9 +1688,17 @@ namespace TrafficSystem
                             // Immediate next-road target
                             float newTotalLen = currentRoad.GetTotalLength();
                             float newTargetDist = enterNextForward ? Mathf.Min(newTotalLen, lookAheadDistance) : Mathf.Max(0f, newTotalLen - lookAheadDistance);
+                            if (districtPreviewGuard)
+                            {
+                                currentT = currentRoad.GetPreviewClosestT(transform.position);
+                                distanceOnRoad = currentRoad.TToDistance(currentT);
+                                totalLength = newTotalLen;
+                                distanceRemaining = enterNextForward ? totalLength - distanceOnRoad : distanceOnRoad;
+                                newTargetDist = Mathf.Clamp(distanceOnRoad + (enterNextForward ? lookAheadDistance : -lookAheadDistance), 0f, totalLength);
+                            }
                             targetPosition = currentRoad.GetLanePosition(currentRoad.DistanceToT(newTargetDist), enterNextForward);
                         }
-                        else
+                        else if (!districtPreviewGuard)
                         {
                             // Vehicle is still approaching or traversing the intersection:
                             if (distanceRemaining > 3.0f && distToExit > 3.0f)
@@ -1480,6 +1760,7 @@ namespace TrafficSystem
                 commandedSpeed = Mathf.Min(commandedSpeed, PreviewCruiseKmh);
                 if (distanceRemaining < 22f || currentIntersectionReserved != null)
                     commandedSpeed = Mathf.Min(commandedSpeed, PreviewJunctionKmh);
+                if (previewConnectorGranted) commandedSpeed = Mathf.Min(commandedSpeed, 8f);
                 if (previewJunctionMustStop)
                     commandedSpeed = Mathf.Min(commandedSpeed, PreviewSafeSpeedKmh(previewStopGap));
             }
@@ -1503,6 +1784,7 @@ namespace TrafficSystem
                 (terminalHold && distanceRemaining <= JunctionStopBuffer + Mathf.Max(.8f, terminalBrakeHorizon));
             if (previewJunctionMustStop && previewStopGap <= PreviewStoppingTravel(actualSpeed) + .5f)
                 emergencyStop = true;
+            if (previewConnectorBlocked) emergencyStop = true;
             isWaitingInTraffic = false;
 
             if (CheckObstaclesAhead(targetPosition, junctionOutgoingRoad, out float closestDist, out Rigidbody leadVehicleRb))
@@ -1593,7 +1875,7 @@ namespace TrafficSystem
 
             // ANTI-DONUT SAFEGUARD:
             // If the target point is behind the vehicle's front axle, advance forward along spline
-            if (localTarget.z < 0.5f)
+            if (localTarget.z < 0.5f && !previewConnectorTracking)
             {
                 float forwardLookahead = distanceOnRoad + (isDrivingForwardOnRoad ? (lookAheadDistance + 8f) : -(lookAheadDistance + 8f));
                 forwardLookahead = Mathf.Clamp(forwardLookahead, 0f, totalLength);
@@ -1609,7 +1891,8 @@ namespace TrafficSystem
             // Using Mathf.Max(0.1f, localTarget.z) ensures the steering angle is always calculated
             // in the forward hemisphere, preventing 360-degree donut orbits.
             float forwardZ = Mathf.Max(0.1f, localTarget.z);
-            float targetAngle = Mathf.Atan2(localTarget.x, forwardZ) * Mathf.Rad2Deg;
+            float targetAngle = previewConnectorTracking ? PreviewConnectorSteer(targetPosition) :
+                Mathf.Atan2(localTarget.x, forwardZ) * Mathf.Rad2Deg;
             currentSteerAngle = Mathf.Clamp(targetAngle, -maxSteerAngle, maxSteerAngle);
 
             frontLeftCollider.steerAngle = currentSteerAngle;
@@ -2103,7 +2386,8 @@ namespace TrafficSystem
             Vector3 localTarget = transform.InverseTransformPoint(targetPosition);
             // Same steering command as the real controller; earlier gate
             // requires z >= .5, so its anti-donut alternate target is inactive.
-            float steer = Mathf.Clamp(Mathf.Atan2(localTarget.x, Mathf.Max(.1f, localTarget.z)) * Mathf.Rad2Deg,
+            float steer = Mathf.Clamp(previewConnectorTracking ? PreviewConnectorSteer(targetPosition) :
+                Mathf.Atan2(localTarget.x, Mathf.Max(.1f, localTarget.z)) * Mathf.Rad2Deg,
                 -maxSteerAngle, maxSteerAngle) * Mathf.Deg2Rad;
             float curvature = Mathf.Tan(steer) / wheelbase;
             Vector2 rearOffset = root - rear;
@@ -2207,6 +2491,7 @@ namespace TrafficSystem
 
         private void ClearIntersectionState()
         {
+            ResetPreviewConnector();
             if (queuedIntersection != null && queuedIntersection != currentIntersectionReserved)
                 queuedIntersection.ExitIntersection(this);
             if (currentIntersectionReserved != null)
