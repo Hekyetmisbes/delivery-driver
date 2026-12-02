@@ -563,6 +563,19 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundResumeMenu,true)]
         private static bool CanRunWideNpcTurnaroundResume()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundReverseResumeMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Reverse Safe Resume Pilot";
+        [MenuItem(NpcTurnaroundReverseResumeMenu,false,50)]
+        private static void RunWideNpcTurnaroundReverseResume()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true,turnaroundPhysical:true,turnaroundAgent:true,
+                turnaroundBraking:true,turnaroundReverseBraking:true,turnaroundResume:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e4j5 REVERSE SAFE RESUME CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e4j5 REVERSE SAFE RESUME STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundReverseResumeMenu,true)]
+        private static bool CanRunWideNpcTurnaroundReverseResume()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
             bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false,bool terminalRecovery=false,
             bool turnaroundClearance=false,bool turnaroundBudget=false,bool turnaroundGuarded=false,bool turnaroundRecheck=false,
@@ -1056,7 +1069,7 @@ namespace DeliveryDriver.EditorTools
             Vector3 heading,float steer,float dt,Action<bool> tick,float brake,bool reverse=false,
             bool resume=false,float[] angles=null)
         {
-            string stage=resume?"V9.2e4j4":reverse?"V9.2e4j3":"V9.2e4j2";
+            string stage=resume?(reverse?"V9.2e4j5":"V9.2e4j4"):reverse?"V9.2e4j3":"V9.2e4j2";
             int direction=reverse?-1:1,targetPhase=reverse?1:0;
             steer*=direction;
             var start=rb.position;
@@ -1106,7 +1119,7 @@ namespace DeliveryDriver.EditorTools
                     rb.linearVelocity.magnitude>=.05f||rb.angularVelocity.magnitude>=.05f||
                     Vector3.Distance(start,rb.position)<1f)
                     throw new InvalidOperationException("Forward phase did not physically finish at a native stop.");
-                Debug.Log("[ProceduralWorld] V9.2e4j3 FORWARD PHASE AND REVERSE ENTRY PASS: "+
+                Debug.Log("[ProceduralWorld] "+stage+" FORWARD PHASE AND REVERSE ENTRY PASS: "+
                     forwardSteps+" physics steps; native stop before reverse; route unchanged.");
                 start=rb.position;
             }
@@ -1196,7 +1209,7 @@ namespace DeliveryDriver.EditorTools
                     if(agent.EditorPilotTurnaroundResumeRejection!=2||agent.EditorPilotTurnaroundResumeSamples<=1)
                         throw new InvalidOperationException("Remaining path did not reject retained obstacle.");
                     tick(true);
-                    Debug.Log("[ProceduralWorld] V9.2e4j4 EARLY AND BLOCKED RESUME PASS: moving request denied, retained blocker rejected.");
+                    Debug.Log("[ProceduralWorld] "+stage+" EARLY AND BLOCKED RESUME PASS: moving request denied, retained blocker rejected.");
                 }
                 obstacle.enabled=false;Physics.SyncTransforms();
                 var stopped=rb.position;
@@ -1213,7 +1226,7 @@ namespace DeliveryDriver.EditorTools
                     maxDrift.ToString("F3")+" m, route 3 occurrences and original direction retained.");
                 if(resume)
                     return VerifyExplicitTurnaroundResume(source,agent,rb,body,wheels,road,forward,clearance,
-                        heading,steer,angles,dt,tick,obstacle,foreign);
+                        heading,steer,angles,dt,tick,obstacle,foreign,reverse);
                 return "[ProceduralWorld] "+stage+" NPC TURNAROUND "+(reverse?"REVERSE":"NATIVE")+" BRAKING PILOT PASS: "+source.path+
                     "; moving speed "+speed.ToString("F3")+" m/s, sampled horizon "+horizon.ToString("F3")+
                     " m, physical braking travel "+stopDistance.ToString("F3")+" m, stable "+stable+
@@ -1231,19 +1244,26 @@ namespace DeliveryDriver.EditorTools
         // explicitly resume and finish with the same native controller.
         private static string VerifyExplicitTurnaroundResume(Scene source,NpcCarAgent agent,Rigidbody rb,
             BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,NpcTurnaroundClearance clearance,
-            Vector3 heading,float steer,float[] angles,float dt,Action<bool> tick,BoxCollider obstacle,Rigidbody foreign)
+            Vector3 heading,float steer,float[] angles,float dt,Action<bool> tick,BoxCollider obstacle,Rigidbody foreign,
+            bool reverse)
         {
+            string stage=reverse?"V9.2e4j5":"V9.2e4j4";
+            int phase=reverse?1:0,direction=reverse?-1:1;
+            if(agent.EditorPilotTurnaroundPhase!=phase||!agent.EditorPilotTurnaroundOccupancyAborted)
+                throw new InvalidOperationException("Unexpected interrupted phase before explicit resume.");
             var start=rb.position;
             var h=Vector3.ProjectOnPlane(rb.rotation*Vector3.forward,Vector3.up).normalized;
             var right=Vector3.Cross(Vector3.up,heading);
             float yaw=Vector3.SignedAngle(heading,h,Vector3.up)*Mathf.Deg2Rad;
-            int side=steer<0f?-1:1;
+            int side=steer*direction<0f?-1:1;
             float k=Mathf.Tan(Mathf.Abs(steer)*Mathf.Deg2Rad)/clearance.Wheelbase;
             var rear=start+h*clearance.RearZ+Vector3.Cross(Vector3.up,h)*clearance.RearX;
             var end=rear;float endYaw=yaw;
-            for(int i=0;i<3;i++)
+            float completedGoal=0f;
+            for(int i=0;i<phase;i++)completedGoal+=angles[i];
+            for(int i=phase;i<3;i++)
             {
-                float remaining=i==0?angles[i]-side*yaw*Mathf.Rad2Deg:angles[i];
+                float remaining=i==phase?completedGoal+angles[i]-side*yaw*Mathf.Rad2Deg:angles[i];
                 float sign=i==1?-1f:1f;
                 NpcTurnaroundGeometry.AdvanceRearAxle(heading,right,end,endYaw,
                     remaining*Mathf.Deg2Rad/k*sign,k*side*sign,out Vector3 next,out float nextYaw);
@@ -1258,7 +1278,7 @@ namespace DeliveryDriver.EditorTools
             foreign.position=endpoint+endRotation*body.center;foreign.rotation=endRotation;
             obstacle.enabled=true;Physics.SyncTransforms();
             if(clearance.CheckPose(end,endYaw)!=2||
-                !NpcTurnaroundGeometry.CheckBrakingHorizon(heading,rear,yaw,0f,1,steer,clearance.Wheelbase,
+                !NpcTurnaroundGeometry.CheckBrakingHorizon(heading,rear,yaw,0f,direction,steer,clearance.Wheelbase,
                     clearance.CheckPose,out _,out _,out _))
                 throw new InvalidOperationException("Distal blocker did not isolate remaining path from short horizon.");
             void Step(bool allowCommit)
@@ -1283,10 +1303,11 @@ namespace DeliveryDriver.EditorTools
             if(!agent.RequestEditorPilotTurnaroundResume())throw new InvalidOperationException("Distal resume request denied prematurely.");
             Step(false);
             if(!agent.EditorPilotTurnaroundOccupancyAborted||agent.EditorPilotTurnaroundResumeRejection!=2||
+                agent.EditorPilotTurnaroundPhase!=phase||
                 agent.EditorPilotTurnaroundResumeSamples<=2||wheels.Any(w=>Mathf.Abs(w.motorTorque)>.001f||w.brakeTorque<=0f))
                 throw new InvalidOperationException("Distal blocker failed to prevent resume.");
             tick(true);
-            Debug.Log("[ProceduralWorld] V9.2e4j4 DISTAL OCCUPANCY RESUME REJECTION PASS: "+
+            Debug.Log("[ProceduralWorld] "+stage+" DISTAL OCCUPANCY RESUME REJECTION PASS: "+
                 agent.EditorPilotTurnaroundResumeSamples+" samples; short horizon clear, remaining path blocked.");
             obstacle.enabled=false;Physics.SyncTransforms();
             // Request alone must not change pose or wheel commands.
@@ -1295,22 +1316,51 @@ namespace DeliveryDriver.EditorTools
                 throw new InvalidOperationException("Explicit resume request lifecycle failed.");
             Step(false);
             if(agent.EditorPilotTurnaroundOccupancyAborted||agent.EditorPilotTurnaroundResumeRejection!=0||
-                agent.EditorPilotTurnaroundResumeSamples<=2||!wheels.Any(w=>w.motorTorque>.001f))
+                agent.EditorPilotTurnaroundPhase!=phase||
+                agent.EditorPilotTurnaroundResumeSamples<=2||!wheels.Any(w=>w.motorTorque*direction>.001f))
                 throw new InvalidOperationException("Clear remaining path did not authorize native resume.");
-            int samples=agent.EditorPilotTurnaroundResumeSamples,steps=0;float travel=0f;
+            int samples=agent.EditorPilotTurnaroundResumeSamples,steps=0,lastPhase=phase;
+            float travel=0f,reverseTravel=0f;bool reverseMotion=false,reverseExit=false;
             for(int i=0;i<Mathf.CeilToInt(140f/dt);i++)
             {
-                var prior=rb.position;tick(true);steps++;
+                var prior=rb.position;
+                var priorHeading=Vector3.ProjectOnPlane(rb.rotation*Vector3.forward,Vector3.up).normalized;
+                int beforePhase=agent.EditorPilotTurnaroundPhase;
+                tick(true);steps++;
                 travel+=Vector3.Distance(prior,rb.position);
+                if(reverse&&beforePhase==1)
+                {
+                    reverseTravel+=Mathf.Max(0f,-Vector3.Dot(rb.position-prior,priorHeading));
+                    if(Vector3.Dot(rb.linearVelocity,priorHeading)<-.35f&&wheels.Any(w=>w.motorTorque<-.001f))
+                        reverseMotion=true;
+                }
                 Step(true);
-                if(agent.EditorPilotTurnaroundCompleted)break;
+                if(agent.EditorPilotTurnaroundCompleted)
+                {
+                    if(lastPhase!=3)throw new InvalidOperationException("Resume skipped final native stop phase.");
+                    break;
+                }
                 if(agent.EditorPilotTurnaroundOccupancyAborted)throw new InvalidOperationException("Unexpected abort after clear resume.");
+                int afterPhase=agent.EditorPilotTurnaroundPhase;
+                if(afterPhase<lastPhase||afterPhase>lastPhase+1)
+                    throw new InvalidOperationException("Resume reset or skipped maneuver phase.");
+                if(reverse&&beforePhase==1&&afterPhase==2)
+                {
+                    if(!reverseMotion||reverseTravel<.25f||rb.linearVelocity.magnitude>=.05f||
+                        rb.angularVelocity.magnitude>=.05f)
+                        throw new InvalidOperationException("Reverse resume lacked actual reverse travel or native phase stop.");
+                    reverseExit=true;
+                    Debug.Log("[ProceduralWorld] V9.2e4j5 REVERSE MOTION AND PHASE EXIT PASS: "+
+                        reverseTravel.ToString("F3")+" m signed reverse travel after resume; native stop before final forward phase.");
+                }
+                lastPhase=afterPhase;
             }
+            if(reverse&&!reverseExit)throw new InvalidOperationException("Reverse resume did not complete reverse phase.");
             if(!agent.EditorPilotTurnaroundCompleted||travel<5f)
                 throw new InvalidOperationException("Resumed maneuver did not physically finish.");
-            Debug.Log("[ProceduralWorld] V9.2e4j4 PHYSICAL RESUME AND ROUTE COMMIT PASS: "+steps+
+            Debug.Log("[ProceduralWorld] "+stage+" PHYSICAL RESUME AND ROUTE COMMIT PASS: "+steps+
                 " physics steps, "+travel.ToString("F3")+" m after resume; route 3 -> 2; "+agent.EditorPilotTurnaroundSummary);
-            return "[ProceduralWorld] V9.2e4j4 NPC TURNAROUND SAFE RESUME PILOT PASS: "+source.path+
+            return "[ProceduralWorld] "+stage+" NPC TURNAROUND "+(reverse?"REVERSE ":"")+"SAFE RESUME PILOT PASS: "+source.path+
                 "; early/retained/distal rejection, explicit clear resume "+samples+" samples, "+
                 travel.ToString("F3")+" m after resume, exact native route commit; no runtime activation";
         }
