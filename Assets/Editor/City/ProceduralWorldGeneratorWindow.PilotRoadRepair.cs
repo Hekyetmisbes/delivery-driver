@@ -399,7 +399,7 @@ namespace DeliveryDriver.EditorTools
         }
         private static RoadRepairReport roadRepairPreview;
         private static int roadGapView=-1;
-        [MenuItem("Tools/Delivery Driver/City/Repair Wide Pilot Road Curbs and Inspect Gaps",false,21)]
+        [MenuItem("Tools/Delivery Driver/City/District Validation/Repair Wide Pilot Road Curbs and Inspect Gaps",false,21)]
         private static void RunWideRoadRepair()
         {
             try{BuildWideRoadRepair();}
@@ -527,7 +527,7 @@ namespace DeliveryDriver.EditorTools
             Selection.activeObject=AssetDatabase.LoadAssetAtPath<SceneAsset>(dest);
         }
 
-        [MenuItem("Tools/Delivery Driver/City/Next Wide Road Gap Review",false,22)]
+        [MenuItem("Tools/Delivery Driver/City/District Validation/Next Wide Road Gap Review",false,22)]
         private static void NextWideRoadGapReview()
         {
             var scene=SceneManager.GetActiveScene();

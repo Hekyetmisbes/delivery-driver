@@ -29,7 +29,7 @@ namespace DeliveryDriver.EditorTools
         private bool hasHoverPoint;
         private bool handledSceneClick;
 
-        [MenuItem("Tools/Delivery Driver/City/Castle Builder")]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Castle Builder")]
         public static void Open()
         {
             CastleBuilderTool window = GetWindow<CastleBuilderTool>("Castle Builder");

@@ -11,7 +11,7 @@ namespace DeliveryDriver.EditorTools
 {
     internal static partial class ProceduralWorldPilotDriveCheck
     {
-        private const string NpcFrameSchedulerMenu="Tools/Delivery Driver/City/Run NPC Play Mode Turnaround Scheduler Pilot";
+        private const string NpcFrameSchedulerMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run NPC Play Mode Turnaround Scheduler Pilot";
         private static NpcFrameSchedulerProbe activeFrameSchedulerProbe;
 
         [MenuItem(NpcFrameSchedulerMenu,true)]

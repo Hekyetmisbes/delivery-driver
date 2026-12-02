@@ -10,9 +10,9 @@ namespace DeliveryDriver.EditorTools
 {
     internal static partial class ProceduralWorldPilotDriveCheck
     {
-        private const string DynamicMenu="Tools/Delivery Driver/City/Run Pilot Minivan Physics Test";
-        private const string LoopMenu="Tools/Delivery Driver/City/Run Pilot Minivan Closed Loop Physics Test";
-        private const string ManualMenu="Tools/Delivery Driver/City/Open Pilot Manual Drive";
+        private const string DynamicMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Run Pilot Minivan Physics Test";
+        private const string LoopMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Run Pilot Minivan Closed Loop Physics Test";
+        private const string ManualMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Open Pilot Manual Drive";
         private const float Step=.02f,TestMass=1500f,TargetSpeed=10f/3.6f;
         private sealed class DynamicStats
         {
@@ -267,7 +267,7 @@ namespace DeliveryDriver.EditorTools
 
         // Replay the measured V9.1l collision pose without a vehicle, simulation,
         // mesh modification, or scene save. Rounded Console pose is diagnostic only.
-        private const string CurbPoseDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Node 1793 Curb Contact";
+        private const string CurbPoseDiagnosticMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Diagnose Node 1793 Curb Contact";
         [MenuItem(CurbPoseDiagnosticMenu,false,23)]
         private static void DiagnoseNode1793CurbContact()
         {
@@ -403,10 +403,10 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(CurbPoseDiagnosticMenu,true)]
         private static bool CanDiagnoseNode1793CurbContact()=>CanDiagnoseWideDynamics();
 
-        private const string DynamicsDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan Dynamics";
-        private const string ComDiagnosticMenu="Tools/Delivery Driver/City/Diagnose Wide Minivan COM Candidate";
-        private const string KeyboardDiagnosticMenu="Tools/Delivery Driver/City/Verify Wide Minivan Keyboard Handling";
-        private const string SuspensionDiagnosticMenu="Tools/Delivery Driver/City/Verify Wide Minivan Adopted Suspension";
+        private const string DynamicsDiagnosticMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Diagnose Wide Minivan Dynamics";
+        private const string ComDiagnosticMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Diagnose Wide Minivan COM Candidate";
+        private const string KeyboardDiagnosticMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Verify Wide Minivan Keyboard Handling";
+        private const string SuspensionDiagnosticMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Verify Wide Minivan Adopted Suspension";
         [MenuItem(SuspensionDiagnosticMenu,false,27)]
         private static void VerifyWideAdoptedSuspension()=>RunFlatDynamicsDiagnostic(false,true,true);
         [MenuItem(SuspensionDiagnosticMenu,true)]

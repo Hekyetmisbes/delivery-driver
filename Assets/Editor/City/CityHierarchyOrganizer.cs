@@ -17,7 +17,7 @@ namespace DeliveryDriver.EditorTools
         private const string PlacedRoadsName = "Placed Roads";
         private const string RoadsideBuildingsName = "Generated Roadside Buildings";
 
-        [MenuItem("Tools/Delivery Driver/City/Organize World Hierarchy", false, 5)]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Organize World Hierarchy", false, 5)]
         public static void ShowWindow()
         {
             CityHierarchyOrganizer window = GetWindow<CityHierarchyOrganizer>("Hierarchy Organizer");
@@ -25,7 +25,7 @@ namespace DeliveryDriver.EditorTools
             window.Show();
         }
 
-        [MenuItem("Tools/Delivery Driver/City/Quick Auto-Organize Hierarchy", false, 6)]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Quick Auto-Organize Hierarchy", false, 6)]
         public static void QuickOrganize()
         {
             OrganizeHierarchyInScene();

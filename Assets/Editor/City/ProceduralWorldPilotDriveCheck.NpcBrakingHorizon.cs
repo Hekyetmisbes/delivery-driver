@@ -11,7 +11,7 @@ namespace DeliveryDriver.EditorTools
 {
     internal static partial class ProceduralWorldPilotDriveCheck
     {
-        private const string NpcBrakingHorizonMenu="Tools/Delivery Driver/City/Run NPC Play Mode Turnaround Braking Horizon Pilot";
+        private const string NpcBrakingHorizonMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run NPC Play Mode Turnaround Braking Horizon Pilot";
         private static NpcBrakingHorizonProbe activeBrakingHorizonProbe;
 
         [MenuItem(NpcBrakingHorizonMenu,true)]

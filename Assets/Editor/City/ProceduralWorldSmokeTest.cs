@@ -11,7 +11,7 @@ namespace DeliveryDriver.EditorTools
 {
     internal static class ProceduralWorldSmokeTest
     {
-        [MenuItem("Tools/Delivery Driver/City/Run Procedural Planner Smoke Test", false, 2)]
+        [MenuItem("Tools/Delivery Driver/City/Developer Diagnostics/World Generation/Run Procedural Planner Smoke Test", false, 2)]
         private static void Run()
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode) return;

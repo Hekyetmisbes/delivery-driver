@@ -10,7 +10,7 @@ namespace DeliveryDriver.EditorTools
 {
     internal static partial class ProceduralWorldPilotDriveCheck
     {
-        private const string WideLoopMenu="Tools/Delivery Driver/City/Run Wide District Minivan Closed Loop";
+        private const string WideLoopMenu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Run Wide District Minivan Closed Loop";
         private const string WideManualMenu="Tools/Delivery Driver/City/Open Wide District Manual Drive";
 
         [MenuItem(WideLoopMenu,false,19)]

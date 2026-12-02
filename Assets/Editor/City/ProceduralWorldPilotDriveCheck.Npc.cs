@@ -12,7 +12,7 @@ namespace DeliveryDriver.EditorTools
 {
     internal static partial class ProceduralWorldPilotDriveCheck
     {
-        private const string NpcPoolLifecycleMenu="Tools/Delivery Driver/City/Run NPC Play Mode Pool Lifecycle Pilot";
+        private const string NpcPoolLifecycleMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Traffic and Lifecycle/Run NPC Play Mode Pool Lifecycle Pilot";
         private static NpcPoolLifecycleProbe activePoolProbe;
 
         [MenuItem(NpcPoolLifecycleMenu,true)]
@@ -243,7 +243,7 @@ namespace DeliveryDriver.EditorTools
             }
         }
 
-        private const string NpcPilotMenu="Tools/Delivery Driver/City/Run Wide District Single NPC Pilot";
+        private const string NpcPilotMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Traffic and Lifecycle/Run Wide District Single NPC Pilot";
         private const string NpcPilotPrefab="Assets/Prefabs/NPCs/Minivan_NPC.prefab";
 
         [MenuItem(NpcPilotMenu,false,29)]
@@ -258,7 +258,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcPilotMenu,true)]
         private static bool CanRunWideSingleNpc()=>CanAuditWideTraffic();
 
-        private const string NpcPairMenu="Tools/Delivery Driver/City/Run Wide District Two NPC Following Pilot";
+        private const string NpcPairMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Traffic and Lifecycle/Run Wide District Two NPC Following Pilot";
         [MenuItem(NpcPairMenu,false,30)]
         private static void RunWideNpcPair()
         {
@@ -270,7 +270,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcPairMenu,true)]
         private static bool CanRunWideNpcPair()=>CanRunWideSingleNpc();
 
-        private const string NpcJunctionMenu="Tools/Delivery Driver/City/Run Wide District NPC Junction Priority Pilot";
+        private const string NpcJunctionMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Traffic and Lifecycle/Run Wide District NPC Junction Priority Pilot";
         [MenuItem(NpcJunctionMenu,false,31)]
         private static void RunWideNpcJunction()
         {
@@ -282,7 +282,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcJunctionMenu,true)]
         private static bool CanRunWideNpcJunction()=>CanRunWideSingleNpc();
 
-        private const string NpcTerminalMenu="Tools/Delivery Driver/City/Run Wide District NPC Route and Terminal Pilot";
+        private const string NpcTerminalMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Traffic and Lifecycle/Run Wide District NPC Route and Terminal Pilot";
         [MenuItem(NpcTerminalMenu,false,32)]
         private static void RunWideNpcTerminal()
         {
@@ -294,7 +294,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTerminalMenu,true)]
         private static bool CanRunWideNpcTerminal()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundGeometryMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Geometry Pilot";
+        private const string NpcTurnaroundGeometryMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Geometry Pilot";
         [MenuItem(NpcTurnaroundGeometryMenu,false,33)]
         private static void RunWideNpcTurnaroundGeometry()
         {
@@ -306,7 +306,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundGeometryMenu,true)]
         private static bool CanRunWideNpcTurnaroundGeometry()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundPhysicalMenu="Tools/Delivery Driver/City/Run Wide District NPC Physical Turnaround Pilot";
+        private const string NpcTurnaroundPhysicalMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Physical Turnaround Pilot";
         [MenuItem(NpcTurnaroundPhysicalMenu,false,34)]
         private static void RunWideNpcTurnaroundPhysical()
         {
@@ -318,7 +318,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundPhysicalMenu,true)]
         private static bool CanRunWideNpcTurnaroundPhysical()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundAgentMenu="Tools/Delivery Driver/City/Run Wide District NPC Agent Turnaround and Resume Pilot";
+        private const string NpcTurnaroundAgentMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Agent Turnaround and Resume Pilot";
         [MenuItem(NpcTurnaroundAgentMenu,false,35)]
         private static void RunWideNpcTurnaroundAgent()
         {
@@ -330,7 +330,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundAgentMenu,true)]
         private static bool CanRunWideNpcTurnaroundAgent()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundJunctionMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Junction Pilot";
+        private const string NpcTurnaroundJunctionMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Junction Pilot";
         [MenuItem(NpcTurnaroundJunctionMenu,false,36)]
         private static void RunWideNpcTurnaroundJunction()
         {
@@ -342,7 +342,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundJunctionMenu,true)]
         private static bool CanRunWideNpcTurnaroundJunction()=>CanRunWideSingleNpc();
 
-        private const string NpcTerminalRecoveryMenu="Tools/Delivery Driver/City/Run Wide District NPC Terminal Recovery Guard Pilot";
+        private const string NpcTerminalRecoveryMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Traffic and Lifecycle/Run Wide District NPC Terminal Recovery Guard Pilot";
         [MenuItem(NpcTerminalRecoveryMenu,false,37)]
         private static void RunWideNpcTerminalRecovery()
         {
@@ -354,7 +354,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTerminalRecoveryMenu,true)]
         private static bool CanRunWideNpcTerminalRecovery()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundClearanceMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Clearance Pilot";
+        private const string NpcTurnaroundClearanceMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Clearance Pilot";
         [MenuItem(NpcTurnaroundClearanceMenu,false,39)]
         private static void RunWideNpcTurnaroundClearance()
         {
@@ -366,7 +366,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundClearanceMenu,true)]
         private static bool CanRunWideNpcTurnaroundClearance()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundBudgetMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Budget Pilot";
+        private const string NpcTurnaroundBudgetMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Budget Pilot";
         [MenuItem(NpcTurnaroundBudgetMenu,false,40)]
         private static void RunWideNpcTurnaroundBudget()
         {
@@ -378,7 +378,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundBudgetMenu,true)]
         private static bool CanRunWideNpcTurnaroundBudget()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundSurfaceMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Surface Source Pilot";
+        private const string NpcTurnaroundSurfaceMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Surface Source Pilot";
         [MenuItem(NpcTurnaroundSurfaceMenu,false,41)]
         private static void RunWideNpcTurnaroundSurface()
         {
@@ -501,7 +501,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundSurfaceMenu,true)]
         private static bool CanRunWideNpcTurnaroundSurface()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundGuardedMenu="Tools/Delivery Driver/City/Run Wide District NPC Guarded Turnaround Planning Pilot";
+        private const string NpcTurnaroundGuardedMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Guarded Turnaround Planning Pilot";
         [MenuItem(NpcTurnaroundGuardedMenu,false,42)]
         private static void RunWideNpcGuardedTurnaround()
         {
@@ -513,7 +513,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundGuardedMenu,true)]
         private static bool CanRunWideNpcGuardedTurnaround()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundRecheckMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Revalidation Pilot";
+        private const string NpcTurnaroundRecheckMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Revalidation Pilot";
         [MenuItem(NpcTurnaroundRecheckMenu,false,44)]
         private static void RunWideNpcTurnaroundRecheck()
         {
@@ -525,7 +525,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundRecheckMenu,true)]
         private static bool CanRunWideNpcTurnaroundRecheck()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundBrakingMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Native Braking Pilot";
+        private const string NpcTurnaroundBrakingMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Native Braking Pilot";
         [MenuItem(NpcTurnaroundBrakingMenu,false,47)]
         private static void RunWideNpcTurnaroundBraking()
         {
@@ -537,7 +537,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundBrakingMenu,true)]
         private static bool CanRunWideNpcTurnaroundBraking()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundReverseBrakingMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Reverse Braking Pilot";
+        private const string NpcTurnaroundReverseBrakingMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Reverse Braking Pilot";
         [MenuItem(NpcTurnaroundReverseBrakingMenu,false,48)]
         private static void RunWideNpcTurnaroundReverseBraking()
         {
@@ -550,7 +550,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundReverseBrakingMenu,true)]
         private static bool CanRunWideNpcTurnaroundReverseBraking()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundResumeMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Safe Resume Pilot";
+        private const string NpcTurnaroundResumeMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Safe Resume Pilot";
         [MenuItem(NpcTurnaroundResumeMenu,false,49)]
         private static void RunWideNpcTurnaroundResume()
         {
@@ -563,7 +563,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundResumeMenu,true)]
         private static bool CanRunWideNpcTurnaroundResume()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundReverseResumeMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Reverse Safe Resume Pilot";
+        private const string NpcTurnaroundReverseResumeMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Reverse Safe Resume Pilot";
         [MenuItem(NpcTurnaroundReverseResumeMenu,false,50)]
         private static void RunWideNpcTurnaroundReverseResume()
         {
@@ -576,7 +576,7 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundReverseResumeMenu,true)]
         private static bool CanRunWideNpcTurnaroundReverseResume()=>CanRunWideSingleNpc();
 
-        private const string NpcTurnaroundPoseBoundsMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Clearance Performance Pilot";
+        private const string NpcTurnaroundPoseBoundsMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run Wide District NPC Turnaround Clearance Performance Pilot";
         [MenuItem(NpcTurnaroundPoseBoundsMenu,false,51)]
         private static void RunWideNpcTurnaroundPoseBounds()
         {

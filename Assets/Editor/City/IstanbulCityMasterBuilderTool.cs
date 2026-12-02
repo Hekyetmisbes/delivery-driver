@@ -60,7 +60,7 @@ namespace DeliveryDriver.EditorTools
             public Vector3 Position;
         }
 
-        [MenuItem("Tools/Delivery Driver/City/Istanbul Master City Builder")]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Istanbul Master City Builder")]
         public static void Open()
         {
             IstanbulCityMasterBuilderTool window = GetWindow<IstanbulCityMasterBuilderTool>("Istanbul Master Builder");

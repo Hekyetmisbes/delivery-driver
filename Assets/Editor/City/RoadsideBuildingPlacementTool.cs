@@ -70,7 +70,7 @@ namespace DeliveryDriver.EditorTools
 
         private Vector2 scrollPosition;
 
-        [MenuItem("Tools/Delivery Driver/City/Roadside Building Placement")]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Roadside Building Placement")]
         public static void Open()
         {
             RoadsideBuildingPlacementTool window = GetWindow<RoadsideBuildingPlacementTool>("Roadside Buildings");

@@ -36,7 +36,7 @@ namespace DeliveryDriver.EditorTools
         [SerializeField] private int smoothPasses = 1;
         [SerializeField] private float blendStrength = 1f;
 
-        [MenuItem("Tools/Delivery Driver/City/Coastal Terrain Shaper")]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Coastal Terrain Shaper")]
         public static void Open()
         {
             CoastalTerrainShaperTool window = GetWindow<CoastalTerrainShaperTool>("Coastal Terrain");

@@ -13,7 +13,7 @@ namespace DeliveryDriver.EditorTools
     // instantiation, save/load systems, scene writes or global physics changes.
     internal static partial class ProceduralWorldPilotDriveCheck
     {
-        private const string Menu="Tools/Delivery Driver/City/Validate Pilot Minivan Loop";
+        private const string Menu="Tools/Delivery Driver/City/Developer Diagnostics/Player and Physics/Validate Pilot Minivan Loop";
         private const string PrefabPath="Assets/Resources/Company/Vehicles/Minivan.prefab";
         private const float Spacing=.25f;
         private sealed class Vehicle

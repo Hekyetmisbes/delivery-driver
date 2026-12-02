@@ -41,7 +41,7 @@ namespace DeliveryDriver.EditorTools
         private static DistrictAuditReport districtPreview;
         private static int districtViewIndex=-1;
 
-        [MenuItem("Tools/Delivery Driver/City/Audit Final Mixed Use District",false,17)]
+        [MenuItem("Tools/Delivery Driver/City/District Validation/Audit Final Mixed Use District",false,17)]
         private static void RunDistrictAudit()
         {
             try{districtPreview=null;districtViewIndex=-1;BuildCourtLandscape(mixed:true,audit:true);}
@@ -358,7 +358,7 @@ namespace DeliveryDriver.EditorTools
             return Verify;
         }
 
-        [MenuItem("Tools/Delivery Driver/City/Next District Review View",false,18)]
+        [MenuItem("Tools/Delivery Driver/City/District Validation/Next District Review View",false,18)]
         private static void NextDistrictReviewView()
         {
             var scene=SceneManager.GetActiveScene();

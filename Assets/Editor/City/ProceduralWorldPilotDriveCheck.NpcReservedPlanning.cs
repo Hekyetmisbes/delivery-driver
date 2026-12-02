@@ -11,7 +11,7 @@ namespace DeliveryDriver.EditorTools
 {
     internal static partial class ProceduralWorldPilotDriveCheck
     {
-        private const string NpcReservedPlanningMenu="Tools/Delivery Driver/City/Run NPC Play Mode Reserved Turnaround Planning Pilot";
+        private const string NpcReservedPlanningMenu="Tools/Delivery Driver/City/Developer Diagnostics/NPC/Turnaround and Planning/Run NPC Play Mode Reserved Turnaround Planning Pilot";
         private static NpcReservedPlanningProbe activeReservedPlanningProbe;
 
         [MenuItem(NpcReservedPlanningMenu,true)]
