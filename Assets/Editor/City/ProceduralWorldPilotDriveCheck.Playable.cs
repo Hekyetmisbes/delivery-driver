@@ -19,6 +19,7 @@ namespace DeliveryDriver.EditorTools
         private const string PreviewRateKey="DeliveryDriver.PlayableDistrict.PreviousRate";
         private static Rigidbody previewPlayer;
         private static CarController previewController;
+        private static CameraFollow previewFollow;
         private static NpcSpawner previewSpawner;
         private static string previewSource;
         private static double previewStarted,previewNextSample,previewNextReport;
@@ -175,7 +176,8 @@ namespace DeliveryDriver.EditorTools
             var follow=camera.GetComponent<CameraFollow>();
             if(follow==null)follow=camera.gameObject.AddComponent<CameraFollow>();
             follow.SetTarget(player.transform);
-            follow.WarpToTarget();
+            follow.EnableDistrictOrbit();
+            previewFollow=follow;
             var spawnerObject=new GameObject("PW District Traffic");
             previewSpawner=spawnerObject.AddComponent<NpcSpawner>();
             NpcCarAgent.ResetDistrictPreviewTrafficTelemetry();
@@ -192,6 +194,7 @@ namespace DeliveryDriver.EditorTools
                 " roads, player "+spawnRoad.name+", target 6 NPCs, actual Play Mode, W/A/S/D or arrows; Space handbrake. "+
                 "Traffic safety preview: physical contact telemetry, conservative braking and junction clearance. "+
                 "Requested Game view target "+Application.targetFrameRate+" FPS, VSync count "+QualitySettings.vSyncCount+". "+
+                "Continuous chase orbit with fixed base FOV; input transition timing. "+
                 "Through-route roads "+previewSpawner.DistrictPreviewThroughRoadCount+
                 ", spawn roads "+previewSpawner.DistrictPreviewSpawnRoadCount+". "+
                 "Terminal hold only; automatic turnaround not enabled. Stop Play Mode for session summary. Full Generate locked.");
@@ -336,13 +339,14 @@ namespace DeliveryDriver.EditorTools
                 "/"+previewSpawner.DistrictPreviewMaintenanceMaxMs.ToString("F3")+"ms"+
                 "; requested FPS "+Application.targetFrameRate+", VSync count "+QualitySettings.vSyncCount+
                 "; "+(previewController!=null?previewController.DistrictPreviewDrivingSummary():"player diagnostics unavailable")+
+                "; "+(previewFollow!=null?previewFollow.DistrictCameraSummary():"camera diagnostics unavailable")+
                 "; observational telemetry, not automated physical or performance PASS.");
         }
 
         private static void ClearPlayableObservation()
         {
             EditorApplication.update-=ObservePlayableDistrict;
-            previewPlayer=null;previewController=null;previewSpawner=null;previewSource=null;previewObserved.Clear();
+            previewPlayer=null;previewController=null;previewFollow=null;previewSpawner=null;previewSource=null;previewObserved.Clear();
             previewPlayerDistance=previewNpcDistance=previewFrameMax=previewFrameSum=0f;
             previewFrameCount=previewPeakNpcs=previewTransitions=previewFaults=previewWaiting=0;
             previewJunctionWait=previewTrafficWait=previewStationary=0;
