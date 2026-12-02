@@ -332,6 +332,13 @@ namespace TrafficSystem
                 " " + avg.ToString("F3") + "/" + DistrictPreviewMaintenanceMaxMs.ToString("F3") + "ms";
         }
 
+        internal NpcTurnaroundSurfaceSource DistrictPreviewSurfaces { get; private set; }
+
+        internal void CaptureDistrictPreviewSurfaces(Transform visuals)
+        {
+            DistrictPreviewSurfaces = NpcTurnaroundSurfaceSource.Capture(visuals);
+        }
+
         public void ConfigureDistrictPreview(GameObject prefab, Transform player, int count)
         {
             if (!Application.isPlaying || npcContainer != null || prefab == null || player == null ||
