@@ -257,7 +257,7 @@ namespace TrafficSystem
             maxSpawnsPerTick = 1;
             // Spread expensive asphalt/clearance probes across frames;
             // approximately the previous attempt throughput, smaller bursts.
-            maxSpawnAttemptsPerTick = 4;
+            maxSpawnAttemptsPerTick = 2;
             dynamicSpawnInterval = .1f;
             initialSpawnDelay = 1f;
             enablePooling = true;
@@ -453,9 +453,15 @@ namespace TrafficSystem
             int neededSpawns = targetActiveNpcCount - currentActive;
             int spawnsThisTick = 0;
             int attempts = 0;
+            long budgetStart = districtPreview ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
             while (spawnsThisTick < neededSpawns && spawnsThisTick < maxSpawnsPerTick && attempts < maxSpawnAttemptsPerTick)
             {
+                // Do not start another expensive candidate after a 2ms
+                // maintenance slice. A single native call is not preemptible.
+                if (districtPreview && attempts > 0 &&
+                    (System.Diagnostics.Stopwatch.GetTimestamp() - budgetStart) * 1000d /
+                    System.Diagnostics.Stopwatch.Frequency >= 2d) break;
                 attempts++;
 
                 SplineRoad road = GetRoadForSpawn();
@@ -474,6 +480,10 @@ namespace TrafficSystem
                 float maxSq = playerSpawnMaxDistance * playerSpawnMaxDistance;
 
                 if (distToPlayerSqr < minSq || distToPlayerSqr > maxSq) continue;
+
+                // Cheap preliminary rejections before the 15 asphalt rays.
+                // Keep the existing exact grounded-position checks below.
+                if (districtPreview && (IsSpawnVisibleToPlayer(spawnPos) || !IsSpacingValid(spawnPos))) continue;
 
                 Vector3 groundSpawnPos;
                 if (districtPreview ? !TryDistrictPreviewGround(road, t, spawnPos, forward, out groundSpawnPos) :
