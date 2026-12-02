@@ -295,6 +295,20 @@ public class CarController : MonoBehaviour
     private string districtLastCurb = "none";
     private Vector3 districtLastCurbPoint, districtLastCurbNormal;
     private float districtLastCurbImpact, districtLastCurbSpeed;
+    private int districtInputState, districtInputChanges;
+    private int districtTransitionFrames, districtTransitionSlow, districtSteadyFrames, districtSteadySlow;
+    private float districtTransitionMax, districtSteadyMax;
+    private double districtLastInputChange;
+    private int districtPlayerFixedCalls;
+    private double districtPlayerFixedTotalMs, districtPlayerFixedMaxMs;
+
+    private int DistrictInputState()
+    {
+        int state = moveInput.x > .1f ? 1 : moveInput.x < -.1f ? 2 : 0;
+        state |= moveInput.y > .1f ? 4 : moveInput.y < -.1f ? 8 : 0;
+        if (isHandbraking) state |= 16;
+        return state;
+    }
 
     public void EnableDistrictPreviewDriving()
     {
@@ -309,6 +323,12 @@ public class CarController : MonoBehaviour
         districtLastCurb = "none";
         districtLastCurbPoint = districtLastCurbNormal = Vector3.zero;
         districtLastCurbImpact = districtLastCurbSpeed = 0f;
+        districtInputState = DistrictInputState();
+        districtInputChanges = districtTransitionFrames = districtTransitionSlow = districtSteadyFrames = districtSteadySlow = 0;
+        districtTransitionMax = districtSteadyMax = 0f;
+        districtLastInputChange = double.NegativeInfinity;
+        districtPlayerFixedCalls = 0;
+        districtPlayerFixedTotalMs = districtPlayerFixedMaxMs = 0d;
     }
 
     public string DistrictPreviewDrivingSummary()
@@ -324,7 +344,13 @@ public class CarController : MonoBehaviour
             districtLastCurb + " at " + districtLastCurbPoint.ToString("F3") +
             ", normal " + districtLastCurbNormal.ToString("F3") +
             ", pre-step speed " + districtLastCurbSpeed.ToString("F1") + "km/h, relative " +
-            districtLastCurbImpact.ToString("F2") + "m/s";
+            districtLastCurbImpact.ToString("F2") + "m/s; input changes " + districtInputChanges +
+            ", after input change (150ms) frames/>33ms/max " + districtTransitionFrames + "/" +
+            districtTransitionSlow + "/" + districtTransitionMax.ToString("F2") +
+            "ms, steady frames/>33ms/max " + districtSteadyFrames + "/" + districtSteadySlow +
+            "/" + districtSteadyMax.ToString("F2") + "ms; player controller fixed avg/max " +
+            (districtPlayerFixedCalls > 0 ? districtPlayerFixedTotalMs / districtPlayerFixedCalls : 0d).ToString("F3") +
+            "/" + districtPlayerFixedMaxMs.ToString("F3") + "ms";
     }
 
     private void ObserveDistrictFrame()
@@ -338,6 +364,21 @@ public class CarController : MonoBehaviour
         if (ms > 33.33f) districtSlow33++;
         if (ms > 50f) districtSlow50++;
         if (ms > 100f) districtSlow100++;
+        // Observe the completed interval before reading this frame's new
+        // input. Classify by the preceding observed input transition, not
+        // by a key first received after the interval has already elapsed.
+        if (Time.realtimeSinceStartupAsDouble - districtLastInputChange <= .15d + ms / 1000d)
+        {
+            districtTransitionFrames++;
+            if (ms > 33.33f) districtTransitionSlow++;
+            districtTransitionMax = Mathf.Max(districtTransitionMax, ms);
+        }
+        else
+        {
+            districtSteadyFrames++;
+            if (ms > 33.33f) districtSteadySlow++;
+            districtSteadyMax = Mathf.Max(districtSteadyMax, ms);
+        }
         if (ms > districtFrameMax)
         {
             districtFrameMax = ms;
@@ -377,11 +418,40 @@ public class CarController : MonoBehaviour
 
     private void Update()
     {
-        HandleInput();
         if (districtPreviewDriving) ObserveDistrictFrame();
+        HandleInput();
+        if (districtPreviewDriving)
+        {
+            int state = DistrictInputState();
+            if (state != districtInputState)
+            {
+                districtInputState = state;
+                districtInputChanges++;
+                districtLastInputChange = Time.realtimeSinceStartupAsDouble;
+            }
+        }
     }
 
     private void FixedUpdate()
+    {
+        if (!districtPreviewDriving)
+        {
+            TickPlayerPhysics();
+            return;
+        }
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { TickPlayerPhysics(); }
+        finally
+        {
+            double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) *
+                (1000d / System.Diagnostics.Stopwatch.Frequency);
+            districtPlayerFixedCalls++;
+            districtPlayerFixedTotalMs += ms;
+            districtPlayerFixedMaxMs = System.Math.Max(districtPlayerFixedMaxMs, ms);
+        }
+    }
+
+    private void TickPlayerPhysics()
     {
         if (districtPreviewDriving) districtPreStepSpeed = rb.linearVelocity.magnitude * 3.6f;
         UpdateSmoothedInputs(Time.fixedDeltaTime);
