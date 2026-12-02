@@ -908,6 +908,103 @@ namespace TrafficSystem
         public static double DistrictPreviewFixedMaxMs { get; private set; }
         private static readonly double PreviewTickToMs = 1000d / System.Diagnostics.Stopwatch.Frequency;
         public bool HasDistrictPreviewFault => districtPreviewFault;
+        private float previewStoppedSeconds, previewLongestStop, previewDistance, previewRemaining, previewCommand, previewTargetZ;
+        private int previewRoadChanges;
+        private bool previewPositionKnown, previewExitBlocked, previewPredictiveStop;
+        private Vector3 previewLastPosition;
+        private SplineRoad previewIntendedExit;
+        private Rigidbody previewExitBlocker, previewPredictiveBlocker;
+        private Collider previewObstacle;
+        private string previewSensor, previewClassification;
+        private float previewObstacleDistance;
+
+        public string DistrictPreviewTrafficSummary()
+        {
+            string RoadName(SplineRoad road) => road != null ? road.name : "none";
+            string NodeName(RoadIntersection node) => node != null ? node.name : "none";
+            string BodyName(Rigidbody body) => body != null ? body.name + "#" + body.GetInstanceID() : "none";
+            return "agent " + name + "#" + GetInstanceID() + " pos " + transform.position.ToString("F1") +
+                " road " + RoadName(currentRoad) + (isDrivingForwardOnRoad ? " forward" : " reverse") +
+                " remaining " + previewRemaining.ToString("F1") + "m, next " + RoadName(previewIntendedExit) +
+                ", speed/command " + CurrentSpeedKmh.ToString("F1") + "/" + previewCommand.ToString("F1") +
+                ", targetZ " + previewTargetZ.ToString("F1") + ", stopped/max " +
+                previewStoppedSeconds.ToString("F1") + "/" + previewLongestStop.ToString("F1") + "s, moved " +
+                previewDistance.ToString("F1") + "m, road changes " + previewRoadChanges +
+                ", owner " + NodeName(currentIntersectionReserved) + "/" +
+                (currentIntersectionReserved != null && currentIntersectionReserved.HasEntry(this)) +
+                ", queued " + NodeName(queuedIntersection) + "/" +
+                (queuedIntersection != null && queuedIntersection.HasQueuedEntry(this)) +
+                ", held exit " + RoadName(reservationExitRoad) + ", wait junction/traffic/terminal/fault " +
+                isWaitingAtIntersection + "/" + isWaitingInTraffic + "/" + isWaitingForTurnaround + "/" + districtPreviewFault +
+                ", exit blocked " + previewExitBlocked + " by " + BodyName(previewExitBlocker) +
+                ", predictive " + previewPredictiveStop + " by " + BodyName(previewPredictiveBlocker) +
+                ", sensor " + (previewSensor ?? "none") + " obstacle " +
+                (previewObstacle != null ? previewObstacle.name + "/" + BodyName(previewObstacle.attachedRigidbody) : "none") +
+                " " + previewObstacleDistance.ToString("F1") + "m " + (previewClassification ?? "");
+        }
+
+        // Request only enough additional queue setback to leave room for
+        // the previous reservation's existing outgoing-road clearance.
+        private static float PreviewQueueStopBuffer(float length) =>
+            Mathf.Max(JunctionStopBuffer, Mathf.Min(9f, length - Mathf.Min(IntersectionExitClearance, length * .5f) - 2f));
+
+        // Admission-only check, called by the existing arbiter before a new
+        // grant. Never revoke a live owner, never exempt an obstacle.
+        internal bool CanEnterDistrictPreviewExit(RoadIntersection node, SplineRoad outgoing)
+        {
+            previewExitBlocked = true;
+            previewExitBlocker = null;
+            if (!districtPreviewGuard || districtPreviewOwner == null || districtPreviewPlayer == null ||
+                outgoing == null || outgoing == currentRoad || !districtPreviewOwner.IsDistrictPreviewThroughRoad(outgoing) ||
+                !TryDirectedEntry(outgoing, node, out bool forward) ||
+                !TryGetJunctionFootprint(out JunctionFootprint own, out _)) return false;
+            float length = outgoing.GetTotalLength();
+            float clear = Mathf.Min(IntersectionExitClearance, length * .5f);
+            Vector3 entry = outgoing.GetLanePosition(forward ? 0f : 1f, forward);
+            var active = districtPreviewOwner.DistrictPreviewActiveNpcs;
+            for (int i = 0; i < active.Count; i++)
+            {
+                GameObject go = active[i];
+                if (go == null || go == gameObject || !go.activeInHierarchy) continue;
+                NpcCarAgent other = go.GetComponent<NpcCarAgent>();
+                if (other == null || other.rb == null) return false;
+                if (PreviewExitBodyBlocks(outgoing, forward, length, clear, entry, own, other.rb, other.obstacleBodyColliders))
+                {
+                    previewExitBlocker = other.rb;
+                    return false;
+                }
+            }
+            if (PreviewExitBodyBlocks(outgoing, forward, length, clear, entry, own, districtPreviewPlayer, districtPreviewPlayerColliders))
+            {
+                previewExitBlocker = districtPreviewPlayer;
+                return false;
+            }
+            previewExitBlocked = false;
+            return true;
+        }
+
+        private bool PreviewExitBodyBlocks(SplineRoad road, bool forward, float length, float clear,
+            Vector3 entry, JunctionFootprint own, Rigidbody other, Collider[] colliders)
+        {
+            if (other == null || !other.gameObject.activeInHierarchy) return false;
+            if (!TryGetBodyFootprint(other, other.transform, colliders, out JunctionFootprint foreign, out Vector2 foreignHeading))
+                return true;
+            Vector2 otherRoot = Planar(other.position);
+            float reach = clear + own.Radius + foreign.Radius + 1f;
+            if ((otherRoot - Planar(entry)).sqrMagnitude > reach * reach || Mathf.Abs(other.position.y - entry.y) > 3f)
+                return false;
+            int steps = Mathf.Max(1, Mathf.CeilToInt(clear));
+            for (int i = 0; i <= steps; i++)
+            {
+                float station = clear * i / steps;
+                float t = road.DistanceToT(forward ? station : length - station);
+                Vector2 heading = Planar(road.GetTangent(t) * (forward ? 1f : -1f)).normalized;
+                if (heading.sqrMagnitude < .99f) return true;
+                if (FootprintSeparation(own, Planar(road.GetLanePosition(t, forward)), heading, .5f,
+                    foreign, otherRoot, foreignHeading) <= 0f) return true;
+            }
+            return false;
+        }
 
         public static void ResetDistrictPreviewTrafficTelemetry()
         {
@@ -923,6 +1020,14 @@ namespace TrafficSystem
         {
             districtPreviewGuard = enabled;
             districtPreviewFault = false;
+            previewStoppedSeconds = previewLongestStop = previewDistance = previewRemaining = previewCommand = previewTargetZ = 0f;
+            previewRoadChanges = 0;
+            previewPositionKnown = previewExitBlocked = previewPredictiveStop = false;
+            previewIntendedExit = null;
+            previewExitBlocker = previewPredictiveBlocker = null;
+            previewObstacle = null;
+            previewSensor = previewClassification = null;
+            previewObstacleDistance = 0f;
             districtPreviewOwner = enabled ? owner : null;
             districtPreviewPlayer = enabled ? player : null;
             districtPreviewPlayerColliders = districtPreviewPlayer != null ?
@@ -1000,9 +1105,14 @@ namespace TrafficSystem
                 NpcCarAgent other = go.GetComponent<NpcCarAgent>();
                 if (other == null || other.rb == null) continue;
                 if (PreviewBodyConflict(own, root, heading, velocity, other.rb, other.obstacleBodyColliders))
+                {
+                    previewPredictiveBlocker = other.rb;
                     return true;
+                }
             }
-            return PreviewBodyConflict(own, root, heading, velocity, districtPreviewPlayer, districtPreviewPlayerColliders);
+            bool conflict = PreviewBodyConflict(own, root, heading, velocity, districtPreviewPlayer, districtPreviewPlayerColliders);
+            if (conflict) previewPredictiveBlocker = districtPreviewPlayer;
+            return conflict;
         }
 
         private bool PreviewBodyConflict(JunctionFootprint own, Vector2 root, Vector2 heading, Vector2 velocity,
@@ -1051,7 +1161,21 @@ namespace TrafficSystem
                 return;
             }
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
-            try { TickDriving(); }
+            try
+            {
+                previewExitBlocked = previewPredictiveStop = false;
+                previewExitBlocker = previewPredictiveBlocker = null;
+                if (rb != null)
+                {
+                    Vector3 position = rb.position;
+                    if (previewPositionKnown) previewDistance += Vector3.Distance(position, previewLastPosition);
+                    previewLastPosition = position;
+                    previewPositionKnown = true;
+                    previewStoppedSeconds = CurrentSpeedKmh < .9f ? previewStoppedSeconds + Time.fixedDeltaTime : 0f;
+                    previewLongestStop = Mathf.Max(previewLongestStop, previewStoppedSeconds);
+                }
+                TickDriving();
+            }
             finally
             {
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * PreviewTickToMs;
@@ -1151,6 +1275,7 @@ namespace TrafficSystem
             float distanceOnRoad = currentRoad.TToDistance(currentT);
             float totalLength = currentRoad.GetTotalLength();
             float distanceRemaining = isDrivingForwardOnRoad ? (totalLength - distanceOnRoad) : distanceOnRoad;
+            if (districtPreviewGuard) previewRemaining = distanceRemaining;
 
             // Release only after physical progress on the outgoing road,
             // not when the navigation state changes to that road.
@@ -1182,6 +1307,10 @@ namespace TrafficSystem
                 (plannedRoute.Count > 1 && plannedRoute[0] == currentRoad && plannedRoute[1] == currentRoad);
             float actualSpeed = rb.linearVelocity.magnitude;
             float terminalBrakeHorizon = .5f + actualSpeed * .25f + actualSpeed * actualSpeed / 4f;
+            float queueStopBuffer = districtPreviewGuard && !pendingTurnaround && reservationExitRoad == null ?
+                PreviewQueueStopBuffer(totalLength) : JunctionStopBuffer;
+            if (districtPreviewGuard && !pendingTurnaround && reservationExitRoad == null &&
+                distanceRemaining <= queueStopBuffer + 4f) isApproachingEnd = true;
             if (pendingTurnaround && distanceRemaining <= JunctionStopBuffer + terminalBrakeHorizon + lookAheadDistance)
                 isApproachingEnd = true;
             if (isApproachingEnd) approachingIntersection = directedEnd;
@@ -1203,6 +1332,14 @@ namespace TrafficSystem
             // direction toggle. Hold the incoming lane until a physical
             // turnaround controller is implemented and validated.
             bool terminalHold = isApproachingEnd && pendingTurnaround;
+            SplineRoad previewNextRoad = null;
+            if (districtPreviewGuard && approachingIntersection != null && !terminalHold && reservationExitRoad == null)
+            {
+                previewNextRoad = GetNextRoadForIntersection(approachingIntersection);
+                if (previewNextRoad == null) terminalHold = true;
+            }
+            if (districtPreviewGuard) previewIntendedExit = reservationExitRoad != null ? reservationExitRoad : previewNextRoad;
+            if (terminalHold) queueStopBuffer = JunctionStopBuffer;
             if (terminalHold && reservationExitRoad == null)
                 ClearIntersectionState();
             isWaitingForTurnaround = terminalHold;
@@ -1210,7 +1347,9 @@ namespace TrafficSystem
             if (approachingIntersection != null && !terminalHold)
             {
                 // Never hold two adjacent junction reservations at once.
-                bool canEnter = reservationExitRoad == null && approachingIntersection.RequestEntry(this);
+                bool canEnter = reservationExitRoad == null && (districtPreviewGuard ?
+                    approachingIntersection.RequestDistrictPreviewEntry(this, previewNextRoad) :
+                    approachingIntersection.RequestEntry(this));
                 if (canEnter)
                 {
                     currentIntersectionReserved = approachingIntersection;
@@ -1241,7 +1380,7 @@ namespace TrafficSystem
             {
                 if (approachingIntersection != null)
                 {
-                    SplineRoad nextRoad = GetNextRoadForIntersection(approachingIntersection);
+                    SplineRoad nextRoad = districtPreviewGuard ? previewNextRoad : GetNextRoadForIntersection(approachingIntersection);
 
                     if (nextRoad != null)
                     {
@@ -1269,6 +1408,7 @@ namespace TrafficSystem
                             if (plannedRoute.Count > 0 && plannedRoute[0] == currentRoad)
                                 plannedRoute.RemoveAt(0);
 
+                            if (districtPreviewGuard) previewRoadChanges++;
                             currentRoad = nextRoad;
                             isDrivingForwardOnRoad = enterNextForward;
                             currentT = enterNextForward ? 0.02f : 0.98f;
@@ -1334,7 +1474,7 @@ namespace TrafficSystem
 
             bool previewJunctionMustStop = districtPreviewGuard && reservationExitRoad == null &&
                 (terminalHold || yieldForIntersection || currentIntersectionReserved == null);
-            float previewStopGap = Mathf.Max(0f, distanceRemaining - JunctionStopBuffer);
+            float previewStopGap = Mathf.Max(0f, distanceRemaining - queueStopBuffer);
             if (districtPreviewGuard)
             {
                 commandedSpeed = Mathf.Min(commandedSpeed, PreviewCruiseKmh);
@@ -1347,7 +1487,7 @@ namespace TrafficSystem
             if (yieldForIntersection || terminalHold)
             {
                 // Decelerate smoothly to the stop line before intersection
-                float stopBuffer = Mathf.Max(0f, distanceRemaining - JunctionStopBuffer);
+                float stopBuffer = Mathf.Max(0f, distanceRemaining - queueStopBuffer);
                 if (stopBuffer <= 0.8f)
                 {
                     commandedSpeed = 0f;
@@ -1359,7 +1499,7 @@ namespace TrafficSystem
             }
 
             // 6. Multi-Sensor Obstacle Avoidance & Adaptive Cruise Control (ACC)
-            bool emergencyStop = (yieldForIntersection && distanceRemaining <= JunctionStopBuffer + .8f) ||
+            bool emergencyStop = (yieldForIntersection && distanceRemaining <= queueStopBuffer + .8f) ||
                 (terminalHold && distanceRemaining <= JunctionStopBuffer + Mathf.Max(.8f, terminalBrakeHorizon));
             if (previewJunctionMustStop && previewStopGap <= PreviewStoppingTravel(actualSpeed) + .5f)
                 emergencyStop = true;
@@ -1499,6 +1639,12 @@ namespace TrafficSystem
                 emergencyStop = true;
                 isWaitingInTraffic = true;
                 DistrictPreviewPredictiveBrakeSteps++;
+                previewPredictiveStop = true;
+            }
+            if (districtPreviewGuard)
+            {
+                previewCommand = emergencyStop ? 0f : commandedSpeed;
+                previewTargetZ = localTarget.z;
             }
 
             float speedDiff = commandedSpeed - CurrentSpeedKmh;
@@ -1547,6 +1693,12 @@ namespace TrafficSystem
             leadVehicleRb = null;
             crossApproachSensorFiltered = false;
             crossApproachSpeedLimit = JunctionCreepSpeed;
+            if (districtPreviewGuard)
+            {
+                previewSensor = previewClassification = null;
+                previewObstacle = null;
+                previewObstacleDistance = 0f;
+            }
 #if UNITY_EDITOR
             editorObstacleSensor = null;
             editorObstacleCollider = null;
@@ -1698,6 +1850,13 @@ namespace TrafficSystem
 
         private void RecordObstacle(string sensor, Collider collider, float distance, string classification)
         {
+            if (districtPreviewGuard)
+            {
+                previewSensor = sensor;
+                previewObstacle = collider;
+                previewObstacleDistance = distance;
+                previewClassification = classification;
+            }
 #if UNITY_EDITOR
             if (!editorPilotRoute) return;
             editorObstacleSensor = sensor;
