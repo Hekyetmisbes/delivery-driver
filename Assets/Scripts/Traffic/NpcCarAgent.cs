@@ -1015,14 +1015,35 @@ namespace TrafficSystem
             return true;
         }
 
-        private void RejectPreviewConnector(string reason)
+        private void RejectPreviewConnector(RoadIntersection node, SplineRoad outgoing, string reason)
         {
             previewConnector = null;
             previewConnectorRejects++;
             previewConnectorVariant = (previewConnectorVariant + 1) % 12;
             previewConnectorRetry = Time.time + (previewConnectorVariant == 0 ? 1f : .2f);
             previewConnectorStatus = reason;
+            // A different through-route may be feasible. Only change intent
+            // before ownership, after all bounded variants failed; never U-turn.
+            if (previewConnectorVariant != 0 || currentIntersectionReserved != null ||
+                previewConnectorGranted || districtPreviewOwner == null || node == null ||
+                node.connectedRoads == null) return;
+            foreach (var alternative in node.connectedRoads)
+            {
+                if (alternative == currentRoad || alternative == outgoing ||
+                    !TryDirectedEntry(alternative, node, out _) ||
+                    !districtPreviewOwner.IsDistrictPreviewThroughRoad(alternative)) continue;
+                plannedRoute.Clear();
+                plannedRoute.Add(currentRoad);
+                plannedRoute.Add(alternative);
+                finalDestinationRoad = null;
+                previewConnectorStatus = reason + "; alternate through-route";
+                break;
+            }
         }
+
+        internal bool ProtectsDistrictPreviewJunction(RoadIntersection node) =>
+            districtPreviewGuard && node != null && currentIntersectionReserved == node &&
+            (previewConnectorGranted || reservationExitRoad != null);
 
         private bool PreviewConnectorBodyBlocks(PreviewConnector c, JunctionFootprint own,
             Rigidbody other, Collider[] colliders)
@@ -1051,7 +1072,7 @@ namespace TrafficSystem
             if (Time.time < previewConnectorRetry) return false;
             if (previewConnector == null && !TryMakePreviewConnector(node, outgoing, previewConnectorVariant, out previewConnector))
             {
-                RejectPreviewConnector("geometry/curvature");
+                RejectPreviewConnector(node, outgoing, "geometry/curvature");
                 return false;
             }
             PreviewConnector c = previewConnector;
@@ -1062,7 +1083,7 @@ namespace TrafficSystem
                 int rejection = c.Clearance.CheckPose(c.Rear[i], yaw);
                 if (rejection != 0)
                 {
-                    RejectPreviewConnector(rejection == 1 ? "asphalt support" : "body overlap");
+                    RejectPreviewConnector(node, outgoing, rejection == 1 ? "asphalt support" : "body overlap");
                     return false;
                 }
                 c.Checked++;
@@ -1093,7 +1114,7 @@ namespace TrafficSystem
             float remaining = isDrivingForwardOnRoad ? currentRoad.GetTotalLength() - station : station;
             if (remaining + 1f < c.StartRemaining)
             {
-                RejectPreviewConnector("passed connector start");
+                RejectPreviewConnector(node, outgoing, "passed connector start");
                 return false;
             }
             previewConnectorGranted = true;
