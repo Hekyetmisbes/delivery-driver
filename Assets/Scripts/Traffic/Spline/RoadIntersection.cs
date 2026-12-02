@@ -181,7 +181,8 @@ namespace TrafficSystem.Spline
             // Terminal owners require explicit cancellation/lifecycle cleanup.
             // Distance is not evidence of maneuver clearance.
             vehiclesInIntersection.RemoveWhere(v => v == null || !v.gameObject.activeInHierarchy ||
-                (v != terminalOwner && Vector3.Distance(transform.position, v.transform.position) > 25f));
+                (v != terminalOwner && !v.ProtectsDistrictPreviewJunction(this) &&
+                    Vector3.Distance(transform.position, v.transform.position) > 25f));
             if (terminalOwner == null || !vehiclesInIntersection.Contains(terminalOwner))
                 terminalOwner = null;
 
