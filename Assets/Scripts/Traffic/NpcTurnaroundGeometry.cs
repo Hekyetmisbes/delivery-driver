@@ -635,8 +635,11 @@ namespace TrafficSystem
         private readonly BoxCollider body;
         private readonly MeshCollider[] asphalt;
         private readonly Bounds[] asphaltBounds;
-        private readonly bool useBoundsBroadphase;
+        private readonly bool useBoundsBroadphase,usePoseBroadphase;
+        private readonly int[] poseCandidates;
+        private readonly Vector3[] gridPoints;
         private const float BoundsPadding=.01f;
+        public long AsphaltBoundsTests { get; private set; }
         public long AsphaltRaycastCalls { get; private set; }
         public long AsphaltHeightSamples { get; private set; }
         private readonly Collider[] hits=new Collider[128];
@@ -654,10 +657,12 @@ namespace TrafficSystem
             c.gameObject.scene.GetPhysicsScene().Equals(physics);
 
         public NpcTurnaroundClearance(PhysicsScene physics,Rigidbody rb,BoxCollider body,
-            WheelCollider[] wheels,IEnumerable<MeshCollider> asphalt,Vector3 start,Vector3 heading,bool useBoundsBroadphase=true)
+            WheelCollider[] wheels,IEnumerable<MeshCollider> asphalt,Vector3 start,Vector3 heading,
+            bool useBoundsBroadphase=true,bool usePoseBroadphase=true)
         {
             this.physics=physics;this.rb=rb;this.body=body;this.heading=heading;
             this.useBoundsBroadphase=useBoundsBroadphase;
+            this.usePoseBroadphase=useBoundsBroadphase&&usePoseBroadphase;
             right=Vector3.Cross(Vector3.up,heading);
             if(!physics.IsValid()||rb==null||body==null||body.attachedRigidbody!=rb||
                 body.transform!=rb.transform||!InScene(body)||body.isTrigger||
@@ -671,6 +676,7 @@ namespace TrafficSystem
                 throw new ArgumentException("Unsupported turnaround clearance configuration.");
             this.asphalt=asphalt.Distinct().ToArray();
             asphaltBounds=new Bounds[this.asphalt.Length];
+            poseCandidates=new int[this.asphalt.Length];
             if(this.asphalt.Length==0||this.asphalt.Any(c=>!InScene(c)||c.isTrigger||
                 c.attachedRigidbody!=null||c.sharedMesh==null))
                 throw new ArgumentException("Expected active static asphalt colliders in the same physics scene.");
@@ -695,6 +701,9 @@ namespace TrafficSystem
                 minX=Mathf.Min(minX,wheelLocal[i].x-wr);maxX=Mathf.Max(maxX,wheelLocal[i].x+wr);
                 minZ=Mathf.Min(minZ,wheelLocal[i].z-wr);maxZ=Mathf.Max(maxZ,wheelLocal[i].z+wr);
             }
+            int nx=Mathf.CeilToInt((maxX-minX+2*Margin)/.4f);
+            int nz=Mathf.CeilToInt((maxZ-minZ+2*Margin)/.4f);
+            gridPoints=this.usePoseBroadphase?new Vector3[(nx+1)*(nz+1)]:null;
         }
 
         // Refresh once per atomic pose check. No cached hit heights or stale
@@ -720,17 +729,20 @@ namespace TrafficSystem
             return SampleAsphaltHeight(point,out height);
         }
 
-        private bool SampleAsphaltHeight(Vector3 point,out float height)
+        private bool SampleAsphaltHeight(Vector3 point,out float height,int candidateCount=-1)
         {
             height=float.NegativeInfinity;
             AsphaltHeightSamples++;
             if(!physics.IsValid()||!Finite(point))return false;
             var ray=new Ray(point+Vector3.up*5f,Vector3.down);
-            for(int i=0;i<asphalt.Length;i++)
+            int count=candidateCount<0?asphalt.Length:candidateCount;
+            for(int j=0;j<count;j++)
             {
+                int i=candidateCount<0?j:poseCandidates[j];
                 var c=asphalt[i];
                 if(useBoundsBroadphase)
                 {
+                    AsphaltBoundsTests++;
                     // A vertical ray cannot hit a mesh outside its world AABB
                     // in X/Z. Keep boundary padding; use exact native Raycast
                     // for every remaining collider, including overlaps.
@@ -762,11 +774,45 @@ namespace TrafficSystem
             var rotation=Quaternion.LookRotation(heading*Mathf.Cos(yaw)+right*Mathf.Sin(yaw),Vector3.up);
             int nx=Mathf.CeilToInt((maxX-minX+2*Margin)/.4f);
             int nz=Mathf.CeilToInt((maxZ-minZ+2*Margin)/.4f);
-            for(int x=0;x<=nx;x++)for(int z=0;z<=nz;z++)
+            if(usePoseBroadphase)
             {
-                var point=root+rotation*new Vector3(Mathf.Lerp(minX-Margin,maxX+Margin,x/(float)nx),0f,
-                    Mathf.Lerp(minZ-Margin,maxZ+Margin,z/(float)nz));
-                if(!SampleAsphaltHeight(point,out float ground)||Mathf.Abs(ground-surface)>.10f)return 1;
+                // Bound the actual generated sample points, not an approximate
+                // rotated box. Preserve point order and every native raycast.
+                // Candidate indices live only within this atomic pose call;
+                // all asphalt validity and bounds were refreshed above.
+                int n=0;
+                var lo=new Vector3(float.PositiveInfinity,0f,float.PositiveInfinity);
+                var hi=new Vector3(float.NegativeInfinity,0f,float.NegativeInfinity);
+                for(int x=0;x<=nx;x++)for(int z=0;z<=nz;z++)
+                {
+                    var point=root+rotation*new Vector3(Mathf.Lerp(minX-Margin,maxX+Margin,x/(float)nx),0f,
+                        Mathf.Lerp(minZ-Margin,maxZ+Margin,z/(float)nz));
+                    if(!Finite(point))return 1;
+                    gridPoints[n++]=point;
+                    lo.x=Mathf.Min(lo.x,point.x);lo.z=Mathf.Min(lo.z,point.z);
+                    hi.x=Mathf.Max(hi.x,point.x);hi.z=Mathf.Max(hi.z,point.z);
+                }
+                int candidates=0;
+                for(int i=0;i<asphalt.Length;i++)
+                {
+                    AsphaltBoundsTests++;
+                    var bounds=asphaltBounds[i];
+                    var bLo=bounds.min;var bHi=bounds.max;
+                    if(hi.x<bLo.x-BoundsPadding||lo.x>bHi.x+BoundsPadding||
+                        hi.z<bLo.z-BoundsPadding||lo.z>bHi.z+BoundsPadding)continue;
+                    poseCandidates[candidates++]=i;
+                }
+                for(int i=0;i<n;i++)
+                    if(!SampleAsphaltHeight(gridPoints[i],out float ground,candidates)||Mathf.Abs(ground-surface)>.10f)return 1;
+            }
+            else
+            {
+                for(int x=0;x<=nx;x++)for(int z=0;z<=nz;z++)
+                {
+                    var point=root+rotation*new Vector3(Mathf.Lerp(minX-Margin,maxX+Margin,x/(float)nx),0f,
+                        Mathf.Lerp(minZ-Margin,maxZ+Margin,z/(float)nz));
+                    if(!SampleAsphaltHeight(point,out float ground)||Mathf.Abs(ground-surface)>.10f)return 1;
+                }
             }
             Vector3 extents=body.size*.5f+new Vector3(Margin,0f,Margin);
             int count=physics.OverlapBox(root+rotation*body.center,extents,hits,rotation,~0,QueryTriggerInteraction.Ignore);

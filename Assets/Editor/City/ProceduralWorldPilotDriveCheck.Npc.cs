@@ -576,10 +576,22 @@ namespace DeliveryDriver.EditorTools
         [MenuItem(NpcTurnaroundReverseResumeMenu,true)]
         private static bool CanRunWideNpcTurnaroundReverseResume()=>CanRunWideSingleNpc();
 
+        private const string NpcTurnaroundPoseBoundsMenu="Tools/Delivery Driver/City/Run Wide District NPC Turnaround Clearance Performance Pilot";
+        [MenuItem(NpcTurnaroundPoseBoundsMenu,false,51)]
+        private static void RunWideNpcTurnaroundPoseBounds()
+        {
+            try{CheckWideSingleNpc(terminal:true,turnaroundGeometry:true,turnaroundPoseBounds:true);}
+            catch(OperationCanceledException){Debug.Log("[ProceduralWorld] V9.2e4k1 CLEARANCE PERFORMANCE CANCELLED; cleanup attempted.");}
+            catch(Exception ex){Debug.LogError("[ProceduralWorld] V9.2e4k1 CLEARANCE PERFORMANCE STOPPED: "+ex.Message);Debug.LogException(ex);}
+            finally{EditorUtility.ClearProgressBar();}
+        }
+        [MenuItem(NpcTurnaroundPoseBoundsMenu,true)]
+        private static bool CanRunWideNpcTurnaroundPoseBounds()=>CanRunWideSingleNpc();
+
         private static void CheckWideSingleNpc(bool pair=false,bool crossTraffic=false,bool terminal=false,bool turnaroundGeometry=false,
             bool turnaroundPhysical=false,bool turnaroundAgent=false,bool turnaroundJunction=false,bool terminalRecovery=false,
             bool turnaroundClearance=false,bool turnaroundBudget=false,bool turnaroundGuarded=false,bool turnaroundRecheck=false,
-            bool turnaroundBraking=false,bool turnaroundReverseBraking=false,bool turnaroundResume=false)
+            bool turnaroundBraking=false,bool turnaroundReverseBraking=false,bool turnaroundResume=false,bool turnaroundPoseBounds=false)
         {
             var source=SceneManager.GetActiveScene();
             if(!CanRunWideSingleNpc()||SceneManager.sceneCount!=1||source.isDirty||
@@ -1012,7 +1024,7 @@ namespace DeliveryDriver.EditorTools
                     {
                         Debug.Log(result);
                         result=AuditTerminalTurnaroundGeometry(source,physics,agent,rb,body,wheels,a,forward,asphalt,remaining,
-                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation,turnaroundJunction,turnaroundClearance,turnaroundBudget,turnaroundBraking,turnaroundReverseBraking,turnaroundResume);
+                            turnaroundPhysical,dt,Tick,turnaroundAgent,continuation,turnaroundJunction,turnaroundClearance,turnaroundBudget,turnaroundBraking,turnaroundReverseBraking,turnaroundResume,turnaroundPoseBounds);
                         if(turnaroundPhysical)
                             result+="; total "+stepsTaken+" physics steps including approach, total traveled "+distance.ToString("F2")+
                                 " m, asphalt wheels "+minGrounded+"/4 ("+groundSamples+" samples), minimum clearance "+
@@ -1598,6 +1610,169 @@ namespace DeliveryDriver.EditorTools
                 "no maneuver or route commit, no NPC pose mutation; consecutive Edit Mode slices only, no runtime scheduling or moving traffic certification.";
         }
 
+        // Compare the new pose-level candidate filter to the previous
+        // per-point bounds broadphase, not to the slower exhaustive path.
+        private static string VerifyTurnaroundPoseBounds(Scene source,PhysicsScene physics,NpcCarAgent agent,Rigidbody rb,
+            BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,List<MeshCollider> asphalt,
+            Vector3 start,Vector3 heading,NpcTurnaroundClearance optimized,float maxSteer,float remaining)
+        {
+            var reference=new NpcTurnaroundClearance(physics,rb,body,wheels,asphalt,start,heading,true,false);
+            var heldRotation=rb.rotation;var heldV=rb.linearVelocity;var heldAV=rb.angularVelocity;
+            var verdicts=new List<int>();
+            long rr=reference.AsphaltRaycastCalls,rs=reference.AsphaltHeightSamples,rt=reference.AsphaltBoundsTests;
+            long or=optimized.AsphaltRaycastCalls,os=optimized.AsphaltHeightSamples,ot=optimized.AsphaltBoundsTests;
+            // Warm the two identical current-pose paths outside timing.
+            var right=Vector3.Cross(Vector3.up,heading);
+            var initialRear=start+right*optimized.RearX+heading*optimized.RearZ;
+            if(reference.CheckPose(initialRear,0f)!=0||optimized.CheckPose(initialRear,0f)!=0)
+                throw new InvalidOperationException("Held initial footprint not clear.");
+            rr=reference.AsphaltRaycastCalls;rs=reference.AsphaltHeightSamples;rt=reference.AsphaltBoundsTests;
+            or=optimized.AsphaltRaycastCalls;os=optimized.AsphaltHeightSamples;ot=optimized.AsphaltBoundsTests;
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            var baseline=NpcTurnaroundGeometry.Search(road,forward,start,heading,reference.Wheelbase,reference.RearX,
+                reference.RearZ,maxSteer,remaining,(rear,yaw)=>{int v=reference.CheckPose(rear,yaw);verdicts.Add(v);return v;});
+            double referenceMs=clock.Elapsed.TotalMilliseconds;
+            int index=0;
+            clock.Restart();
+            var measured=NpcTurnaroundGeometry.Search(road,forward,start,heading,optimized.Wheelbase,optimized.RearX,
+                optimized.RearZ,maxSteer,remaining,(rear,yaw)=>
+                {
+                    int v=optimized.CheckPose(rear,yaw);
+                    if(index>=verdicts.Count||v!=verdicts[index++])
+                        throw new InvalidOperationException("Pose broadphase verdict mismatch at "+index);
+                    return v;
+                });
+            double optimizedMs=clock.Elapsed.TotalMilliseconds;
+            long refTests=reference.AsphaltBoundsTests-rt,optTests=optimized.AsphaltBoundsTests-ot;
+            long refRays=reference.AsphaltRaycastCalls-rr,optRays=optimized.AsphaltRaycastCalls-or;
+            long refSamples=reference.AsphaltHeightSamples-rs,optSamples=optimized.AsphaltHeightSamples-os;
+            if(index!=verdicts.Count||baseline.Total!=1782||baseline.Passed!=7||baseline.GoalRejected!=1661||
+                baseline.AsphaltRejected!=114||baseline.OverlapRejected!=0||baseline.Steer!=35f||baseline.Side!=-1||
+                baseline.Angles==null||!baseline.Angles.SequenceEqual(new[]{50f,30f,100f})||
+                measured.Total!=baseline.Total||measured.Passed!=baseline.Passed||
+                measured.GoalRejected!=baseline.GoalRejected||measured.AsphaltRejected!=baseline.AsphaltRejected||
+                measured.OverlapRejected!=baseline.OverlapRejected||measured.Steer!=baseline.Steer||measured.Side!=baseline.Side||
+                measured.Angles==null||!measured.Angles.SequenceEqual(baseline.Angles)||
+                Mathf.Abs(measured.Length-baseline.Length)>.0001f||Mathf.Abs(measured.GoalError-baseline.GoalError)>.0001f||
+                Mathf.Abs(measured.HeadingError-baseline.HeadingError)>.0001f||
+                refRays!=optRays||refSamples!=optSamples||optTests>=refTests||refTests<=0)
+                throw new InvalidOperationException("Full search parity or broadphase work reduction failed.");
+            Debug.Log("[ProceduralWorld] V9.2e4k1 FULL SEARCH PARITY PASS: "+index+" identical pose verdicts, "+
+                refSamples+" height samples, "+refRays+" exact native rays unchanged, bounds tests "+
+                refTests+" -> "+optTests+"; synchronous search "+referenceMs.ToString("F3")+" -> "+
+                optimizedMs.ToString("F3")+" ms (single measurement).");
+            var poses=new List<Vector3>();var yaws=new List<float>();
+            Vector3 rearAt=initialRear;float yawAt=0f;
+            float k=Mathf.Tan(measured.Steer*Mathf.Deg2Rad)/optimized.Wheelbase;
+            for(int i=0;i<3;i++)
+            {
+                float sign=i==1?-1f:1f,dist=measured.Angles[i]*Mathf.Deg2Rad/k*sign;
+                int intervals=Mathf.Max(1,Mathf.CeilToInt(Mathf.Abs(dist)/.20f));
+                for(int j=0;j<=intervals;j++)
+                {
+                    NpcTurnaroundGeometry.AdvanceRearAxle(heading,right,rearAt,yawAt,dist*j/intervals,k*measured.Side*sign,
+                        out Vector3 sample,out float yaw);
+                    poses.Add(sample);yaws.Add(yaw);
+                }
+                NpcTurnaroundGeometry.AdvanceRearAxle(heading,right,rearAt,yawAt,dist,k*measured.Side*sign,
+                    out Vector3 next,out float nextYaw);
+                rearAt=next;yawAt=nextYaw;
+            }
+            int Probe(NpcTurnaroundClearance c,out int samples)
+            {
+                samples=0;
+                for(int i=0;i<poses.Count;i++)
+                {
+                    samples++;
+                    int verdict=c.CheckPose(poses[i],yaws[i]);
+                    if(verdict!=0)return verdict;
+                }
+                return 0;
+            }
+            double Compare(string label,int expected,out int samples)
+            {
+                const int repeats=9;
+                var beforeTimes=new double[repeats];var afterTimes=new double[repeats];
+                samples=0;
+                for(int i=0;i<repeats;i++)
+                {
+                    int a,b,sa,sb;
+                    if(i%2==0)
+                    {
+                        clock.Restart();a=Probe(reference,out sa);beforeTimes[i]=clock.Elapsed.TotalMilliseconds;
+                        clock.Restart();b=Probe(optimized,out sb);afterTimes[i]=clock.Elapsed.TotalMilliseconds;
+                    }
+                    else
+                    {
+                        clock.Restart();b=Probe(optimized,out sb);afterTimes[i]=clock.Elapsed.TotalMilliseconds;
+                        clock.Restart();a=Probe(reference,out sa);beforeTimes[i]=clock.Elapsed.TotalMilliseconds;
+                    }
+                    if(a!=expected||b!=expected||sa!=sb||(i>0&&sa!=samples))
+                        throw new InvalidOperationException("Selected path "+label+" parity failed.");
+                    samples=sa;
+                }
+                Array.Sort(beforeTimes);Array.Sort(afterTimes);
+                double median=afterTimes[repeats/2];
+                Debug.Log("[ProceduralWorld] V9.2e4k1 "+label+" PARITY PASS: "+samples+" samples, reason "+expected+
+                    ", "+repeats+" alternating paired runs; median "+beforeTimes[repeats/2].ToString("F3")+" -> "+
+                    median.ToString("F3")+" ms; optimized max "+afterTimes[repeats-1].ToString("F3")+" ms; soft target 2ms.");
+                return median;
+            }
+            double clearMs=Compare("CLEAR PATH",0,out int clearSamples);
+            double blockedMs,restoredMs;
+            var blocker=new GameObject("PW pose bounds late occupancy");
+            SceneManager.MoveGameObjectToScene(blocker,rb.gameObject.scene);
+            try
+            {
+                var endRoot=optimized.RootAt(rearAt,yawAt);
+                if(!optimized.TryAsphaltHeight(endRoot,out float endHeight)||
+                    !optimized.TryAsphaltHeight(start,out float startHeight))
+                    throw new InvalidOperationException("Missing endpoint asphalt.");
+                endRoot.y=endHeight+start.y-startHeight;
+                var rotation=Quaternion.LookRotation(heading*Mathf.Cos(yawAt)+right*Mathf.Sin(yawAt),Vector3.up);
+                blocker.transform.SetPositionAndRotation(endRoot+rotation*body.center,rotation);
+                var foreign=blocker.AddComponent<Rigidbody>();foreign.isKinematic=true;foreign.useGravity=false;
+                var collider=blocker.AddComponent<BoxCollider>();collider.size=Vector3.one*.5f;
+                Physics.SyncTransforms();
+                if(reference.CheckPose(initialRear,0f)!=0||optimized.CheckPose(initialRear,0f)!=0)
+                    throw new InvalidOperationException("Late blocker touched starting footprint.");
+                blockedMs=Compare("LATE OCCUPANCY",2,out int blockedSamples);
+                if(blockedSamples<=1||blockedSamples>clearSamples)throw new InvalidOperationException("Unexpected late overlap sample.");
+                collider.enabled=false;Physics.SyncTransforms();
+                restoredMs=Compare("RESTORED PATH",0,out int restoredSamples);
+                if(restoredSamples!=clearSamples)throw new InvalidOperationException("Restored sample count differs.");
+                var surface=asphalt[0];
+                surface.enabled=false;
+                try
+                {
+                    if(reference.CheckPose(initialRear,0f)!=1||optimized.CheckPose(initialRear,0f)!=1)
+                        throw new InvalidOperationException("Disabled asphalt did not fail closed.");
+                }
+                finally{surface.enabled=true;Physics.SyncTransforms();}
+                if(reference.CheckPose(initialRear,0f)!=0||optimized.CheckPose(initialRear,0f)!=0)
+                    throw new InvalidOperationException("Asphalt restoration failed.");
+                var off=initialRear+Vector3.right*(asphalt.Max(c=>c.bounds.max.x)-initialRear.x+20f);
+                if(reference.CheckPose(off,0f)!=1||optimized.CheckPose(off,0f)!=1)
+                    throw new InvalidOperationException("Outside asphalt did not reject.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(blocker);
+                Physics.SyncTransforms();
+            }
+            if(Vector3.Distance(start,rb.position)>.001f||Quaternion.Angle(heldRotation,rb.rotation)>.05f||
+                Vector3.Distance(heldV,rb.linearVelocity)>.001f||Vector3.Distance(heldAV,rb.angularVelocity)>.001f||
+                agent.CurrentRoad!=road||agent.IsDrivingForwardOnRoad!=forward||!agent.IsWaitingForTurnaround||
+                agent.EditorPilotRouteCount!=2||agent.IsControlledExternally)
+                throw new InvalidOperationException("Performance pilot changed held vehicle or route.");
+            Debug.Log("[ProceduralWorld] V9.2e4k1 FRESH SURFACE VALIDITY PASS: disabled/restored asphalt and off-asphalt rejection.");
+            return "[ProceduralWorld] V9.2e4k1 NPC TURNAROUND CLEARANCE PERFORMANCE PILOT PASS: "+source.path+
+                "; identical search and selected path verdicts, native rays and height samples unchanged, bounds tests "+
+                refTests+" -> "+optTests+", selected clear/blocked/restored median "+clearMs.ToString("F3")+"/"+
+                blockedMs.ToString("F3")+"/"+restoredMs.ToString("F3")+" ms; structural work reduction and parity only; "+
+                "no movement after hold, no frame-budget certification, no runtime activation";
+        }
+
         private static string VerifyTurnaroundBudget(Scene source,NpcCarAgent agent,Rigidbody rb,SplineRoad road,bool forward,
             Vector3 start,Vector3 heading,float wheelbase,float rearX,float rearZ,float maxSteer,float remaining,
             NpcTurnaroundClearance clearance,NpcTurnaroundGeometry.SearchResult baseline,int baselineCalls,double syncMilliseconds,
@@ -1700,7 +1875,7 @@ namespace DeliveryDriver.EditorTools
             Rigidbody rb,BoxCollider body,WheelCollider[] wheels,SplineRoad road,bool forward,
             List<MeshCollider> asphalt,float remaining,bool executePhysical,float dt,Action<bool> tick,
             bool executeAgent=false,SplineRoad continuation=null,bool traverseReturnJunction=false,bool testClearance=false,bool testBudget=false,
-            bool testBraking=false,bool testReverseBraking=false,bool testResume=false)
+            bool testBraking=false,bool testReverseBraking=false,bool testResume=false,bool testPoseBounds=false)
         {
             const float goalError=.60f, goalHeading=10f;
             var settings=new SerializedObject(agent);
@@ -1713,6 +1888,9 @@ namespace DeliveryDriver.EditorTools
             var right=Vector3.Cross(Vector3.up,heading);
             var clearance=new NpcTurnaroundClearance(physics,rb,body,wheels,asphalt,start,heading);
             float rearX=clearance.RearX,rearZ=clearance.RearZ,wheelbase=clearance.Wheelbase;
+            if(testPoseBounds)
+                return VerifyTurnaroundPoseBounds(source,physics,agent,rb,body,wheels,road,forward,asphalt,
+                    start,heading,clearance,maxSteer,remaining);
             float radius=wheelbase/Mathf.Tan(maxSteer*Mathf.Deg2Rad);
             if(!TrafficFinite(radius)||radius<=0f)throw new InvalidOperationException("Invalid bicycle radius.");
             float length=road.GetTotalLength();
