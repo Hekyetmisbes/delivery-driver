@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
+using UnityEditor.Build.Profile;
+using UnityEditor.Build.Reporting;
 using DeliveryDriver.City;
 using UnityEditor.SceneManagement;
 using TrafficSystem;
@@ -240,6 +243,144 @@ namespace DeliveryDriver.EditorTools
                         AssetDatabase.DeleteAsset(destination);
                 }
             }
+        }
+
+        private const string DistrictBuildScopeKey="DeliveryDriver.PlayableDistrict.BuildOutput";
+        private const string DistrictBuildProductSuffix=" - District Preview";
+        internal static bool CanBuildPlayableDistrict()
+        {
+            var scene=SceneManager.GetActiveScene();
+            return CanPlayDistrict()&&!BuildPipeline.isBuildingPlayer&&SceneManager.sceneCount==1&&
+                scene.IsValid()&&scene.isLoaded&&!scene.isDirty&&
+                scene.name.StartsWith("PlayableDistrict_RoadRepairPilot_",StringComparison.Ordinal)&&
+                scene.path.StartsWith("Assets/ProceduralPilotTests/",StringComparison.Ordinal);
+        }
+
+        private static string BuildSceneListSignature()
+        {
+            return string.Join("\n",EditorBuildSettings.scenes.Select(s=>s.path+"|"+s.enabled));
+        }
+
+        internal static string BuildPlayableDistrictWindows()
+        {
+            if(!CanBuildPlayableDistrict())
+                throw new InvalidOperationException("Open one saved playable district copy in Edit Mode.");
+            if(Application.platform!=RuntimePlatform.WindowsEditor||
+                !BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.Standalone,BuildTarget.StandaloneWindows64)||
+                EditorUserBuildSettings.activeBuildTarget!=BuildTarget.StandaloneWindows64)
+                throw new InvalidOperationException("Windows x64 build support and active Windows x64 platform are required. No platform switch was performed.");
+            if(BuildProfile.GetActiveBuildProfile()!=null)
+                throw new InvalidOperationException("Use the Windows platform profile, not a custom active build profile. No profile switch was performed.");
+
+            var scene=SceneManager.GetActiveScene();
+            string scenePath=scene.path;
+            var entries=scene.GetRootGameObjects().SelectMany(o=>o.GetComponentsInChildren<PlayableDistrictBootstrap>(true)).ToArray();
+            if(entries.Length!=1||!entries[0].isActiveAndEnabled)
+                throw new InvalidOperationException("Expected exactly one active exported bootstrap.");
+            var entry=new SerializedObject(entries[0]);
+            var root=entry.FindProperty("districtRoot").objectReferenceValue as GameObject;
+            var player=entry.FindProperty("playerPrefab").objectReferenceValue as GameObject;
+            var npc=entry.FindProperty("npcPrefab").objectReferenceValue as GameObject;
+            string source=entry.FindProperty("sourceScene").stringValue;
+            int roads=entry.FindProperty("expectedRoads").intValue,asphalt=entry.FindProperty("expectedAsphalt").intValue;
+            if(root==null||root.scene!=scene||root.name!="PW Physical Pilot - Neighborhood and Buildings"||
+                !root.activeInHierarchy||player==null||npc==null||
+                AssetDatabase.GetAssetPath(player)!=PrefabPath||AssetDatabase.GetAssetPath(npc)!=PreviewNpcPrefab||
+                string.IsNullOrEmpty(source)||!source.StartsWith("Assets/ProceduralPilotTests/",StringComparison.Ordinal)||
+                !Path.GetFileNameWithoutExtension(source).StartsWith("RoadRepairPilot_",StringComparison.Ordinal)||
+                AssetDatabase.LoadAssetAtPath<SceneAsset>(source)==null||roads<3||asphalt<roads)
+                throw new InvalidOperationException("Exported district source or prefab metadata is invalid.");
+            var visuals=root.transform.Find("Roads and junction visuals");
+            if(visuals==null||root.GetComponentsInChildren<SplineRoad>(false).Count(r=>r.IsUsable)!=roads||
+                visuals.GetComponentsInChildren<MeshCollider>(false).Count(c=>c.enabled&&!c.isTrigger&&
+                    c.name=="Asphalt"&&c.gameObject.layer==LayerMask.NameToLayer("Road")&&c.sharedMesh!=null)!=asphalt||
+                root.GetComponentsInChildren<TerrainCollider>(false).Length!=1)
+                throw new InvalidOperationException("Exported structural counts no longer match. Re-export the audited source.");
+            if(scene.GetRootGameObjects().Any(o=>o.GetComponentsInChildren<CarController>(true).Length!=0||
+                o.GetComponentsInChildren<NpcSpawner>(true).Length!=0||o.GetComponentsInChildren<NpcCarAgent>(true).Length!=0))
+                throw new InvalidOperationException("Unexpected preplaced gameplay vehicles or spawner.");
+            if(!File.Exists("Assets/Plugins/x86_64/sqlite3.dll")||
+                !File.Exists("Assets/StreamingAssets/Database/schema.sql")||
+                !File.Exists("Assets/StreamingAssets/Database/seed.sql"))
+                throw new InvalidOperationException("Native SQLite plugin or database bootstrap files are missing.");
+            if(!string.IsNullOrEmpty(SessionState.GetString(DistrictBuildScopeKey,"")))
+                throw new InvalidOperationException("Another district build scope is active.");
+
+            string product=PlayerSettings.productName,company=PlayerSettings.companyName;
+            if(string.IsNullOrWhiteSpace(product)||string.IsNullOrWhiteSpace(company)||
+                product.EndsWith(DistrictBuildProductSuffix,StringComparison.Ordinal))
+                throw new InvalidOperationException("Check the original Player Settings product/company identity before building.");
+            string testProduct=product+DistrictBuildProductSuffix;
+            string sceneList=BuildSceneListSignature();
+            var originalScenes=EditorBuildSettings.scenes;
+            string folder=Path.GetFullPath(Path.Combine(Application.dataPath,"..","Builds","PlayableDistrict",
+                DateTime.UtcNow.ToString("yyyyMMdd_HHmmss")+"_"+Guid.NewGuid().ToString("N").Substring(0,8)));
+            Directory.CreateDirectory(folder);
+            const string exeName="DeliveryDriverDistrict";
+            string exe=Path.Combine(folder,exeName+".exe");
+            BuildReport report;
+            Debug.Log("[ProceduralWorld] DISTRICT WINDOWS BUILD START: "+scenePath+" -> "+exe+
+                "; development x64, no profiler auto-connect, isolated product '"+testProduct+"'.");
+            try
+            {
+                // Exact output-scoped marker for the existing prefab-copy
+                // callback. Normal production builds keep that callback.
+                SessionState.SetString(DistrictBuildScopeKey,exe);
+                PlayerSettings.productName=testProduct;
+                report=BuildPipeline.BuildPlayer(new BuildPlayerOptions
+                {
+                    scenes=new[]{scenePath},
+                    locationPathName=exe,
+                    target=BuildTarget.StandaloneWindows64,
+                    options=BuildOptions.Development|BuildOptions.StrictMode
+                });
+            }
+            finally
+            {
+                PlayerSettings.productName=product;
+                SessionState.EraseString(DistrictBuildScopeKey);
+                if(BuildSceneListSignature()!=sceneList)
+                {
+                    EditorBuildSettings.scenes=originalScenes;
+                    Debug.LogWarning("[ProceduralWorld] Restored scene list changed by a build callback.");
+                }
+            }
+            if(PlayerSettings.productName!=product||PlayerSettings.companyName!=company||
+                BuildSceneListSignature()!=sceneList)
+                throw new InvalidOperationException("Build settings identity or scene list restoration could not be verified.");
+            if(report==null||report.summary.result!=BuildResult.Succeeded||report.summary.totalErrors!=0)
+                throw new InvalidOperationException("District build did not succeed: "+(report==null?"no report":report.summary.result.ToString())+
+                    ". See Unity Console; do not launch partial files: "+folder);
+            string data=Path.Combine(folder,exeName+"_Data");
+            string info=Path.Combine(data,"app.info");
+            if(!File.Exists(exe)||!Directory.Exists(data)||!File.Exists(Path.Combine(folder,"UnityPlayer.dll"))||
+                !File.Exists(Path.Combine(folder,"sqlite3.dll"))||
+                !File.Exists(Path.Combine(data,"Plugins","x86_64","sqlite3.dll"))||
+                !File.Exists(Path.Combine(data,"StreamingAssets","Database","schema.sql"))||
+                !File.Exists(Path.Combine(data,"StreamingAssets","Database","seed.sql")))
+                throw new InvalidOperationException("Build output is incomplete. Do not launch: "+folder);
+            // Fail closed if the generated Windows player does not expose
+            // the separate product identity. The production save must not
+            // be used by a district test executable.
+            if(!File.Exists(info))
+                throw new InvalidOperationException("Cannot verify generated app.info identity. Do not launch: "+folder);
+            var identity=File.ReadAllLines(info);
+            if(identity.Length<2||identity[0].Trim()!=company||identity[1].Trim()!=testProduct)
+                throw new InvalidOperationException("Built product identity did not match isolated preview. Do not launch: "+folder);
+            File.WriteAllText(Path.Combine(folder,"RunDistrict.cmd"),
+                "@echo off\r\ncd /d \"%~dp0\"\r\nstart \"\" /wait \"%~dp0"+exeName+".exe\" -logFile \"%~dp0Player.log\"\r\n");
+            string summary="Scene: "+scenePath+"\nProduct: "+testProduct+
+                "\nUnity: "+Application.unityVersion+"\nTarget: Windows x64 Development\nBuild result: "+report.summary.result+
+                "\nErrors: "+report.summary.totalErrors+"\nWarnings: "+report.summary.totalWarnings+
+                "\nBytes: "+report.summary.totalSize+"\nBuild seconds: "+report.summary.totalTime.TotalSeconds.ToString("F2")+
+                "\nOriginal product and scene list restored; runtime acceptance pending.\n";
+            File.WriteAllText(Path.Combine(folder,"BuildSummary.txt"),summary);
+            Debug.Log("[ProceduralWorld] DISTRICT WINDOWS BUILD READY: "+exe+"; errors "+report.summary.totalErrors+
+                ", warnings "+report.summary.totalWarnings+", bytes "+report.summary.totalSize+
+                "; isolated identity verified in app.info, original product and scene list restored. "+
+                "RunDistrict.cmd writes Player.log. Runtime acceptance pending. Full Generate locked.");
+            EditorUtility.RevealInFinder(folder);
+            return folder;
         }
 
         private static bool TryPlayableSpawn(List<SplineRoad> roads,HashSet<SplineRoad> cycleRoads,
