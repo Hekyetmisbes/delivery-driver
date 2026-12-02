@@ -903,6 +903,10 @@ namespace TrafficSystem
         public static int DistrictPreviewPredictiveBrakeSteps { get; private set; }
         public static int DistrictPreviewSaturatedQueries { get; private set; }
         public static float DistrictPreviewMaxContactSpeed { get; private set; }
+        public static long DistrictPreviewFixedSamples { get; private set; }
+        public static double DistrictPreviewFixedTotalMs { get; private set; }
+        public static double DistrictPreviewFixedMaxMs { get; private set; }
+        private static readonly double PreviewTickToMs = 1000d / System.Diagnostics.Stopwatch.Frequency;
         public bool HasDistrictPreviewFault => districtPreviewFault;
 
         public static void ResetDistrictPreviewTrafficTelemetry()
@@ -910,6 +914,8 @@ namespace TrafficSystem
             DistrictPreviewNpcContacts = DistrictPreviewPlayerContacts = 0;
             DistrictPreviewPredictiveBrakeSteps = DistrictPreviewSaturatedQueries = 0;
             DistrictPreviewMaxContactSpeed = 0f;
+            DistrictPreviewFixedSamples = 0;
+            DistrictPreviewFixedTotalMs = DistrictPreviewFixedMaxMs = 0d;
             previewLastContactStep.Clear();
         }
 
@@ -1039,6 +1045,24 @@ namespace TrafficSystem
 
         private void FixedUpdate()
         {
+            if (!districtPreviewGuard)
+            {
+                TickDriving();
+                return;
+            }
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { TickDriving(); }
+            finally
+            {
+                double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * PreviewTickToMs;
+                DistrictPreviewFixedSamples++;
+                DistrictPreviewFixedTotalMs += ms;
+                DistrictPreviewFixedMaxMs = System.Math.Max(DistrictPreviewFixedMaxMs, ms);
+            }
+        }
+
+        private void TickDriving()
+        {
             if (districtPreviewGuard && districtPreviewFault)
             {
                 if (HasRequiredWheelColliders()) SetDriveInputs(0f, braking, 0f);
@@ -1096,7 +1120,8 @@ namespace TrafficSystem
             }
 
             // 1. Position on spline
-            currentT = currentRoad.GetClosestT(transform.position);
+            currentT = districtPreviewGuard ? currentRoad.GetPreviewClosestT(transform.position) :
+                currentRoad.GetClosestT(transform.position);
 
             // Subsurface anti-fall protection: if car sinks below the road lane, rescue it immediately
             Vector3 expectedLanePos = currentRoad.GetLanePosition(currentT, isDrivingForwardOnRoad);
@@ -1466,7 +1491,10 @@ namespace TrafficSystem
                 commandedSpeed = Mathf.Min(commandedSpeed, 4f);
             }
 
-            if (districtPreviewGuard && PreviewMovingConflict(commandedSpeed))
+            // When full native safety braking is already requested, the
+            // prediction cannot make the wheel command any safer this tick.
+            // All normal sensors and stop logic still execute each step.
+            if (districtPreviewGuard && !emergencyStop && PreviewMovingConflict(commandedSpeed))
             {
                 emergencyStop = true;
                 isWaitingInTraffic = true;
@@ -1726,7 +1754,9 @@ namespace TrafficSystem
                 (other.isDrivingForwardOnRoad ? other.currentRoad.endIntersection : other.currentRoad.startIntersection) != junction)
                 return false;
 
-            float station = other.currentRoad.TToDistance(other.currentRoad.GetClosestT(otherRb.position));
+            float otherT = other.districtPreviewGuard ? other.currentRoad.GetPreviewClosestT(otherRb.position) :
+                other.currentRoad.GetClosestT(otherRb.position);
+            float station = other.currentRoad.TToDistance(otherT);
             float remaining = other.isDrivingForwardOnRoad ? other.currentRoad.GetTotalLength() - station : station;
             classification = "other inside 5m stop buffer";
             if (remaining < JunctionStopBuffer - 1f) return false;
