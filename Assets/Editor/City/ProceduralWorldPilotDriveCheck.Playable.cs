@@ -146,6 +146,7 @@ namespace DeliveryDriver.EditorTools
             follow.WarpToTarget();
             var spawnerObject=new GameObject("PW District Traffic");
             previewSpawner=spawnerObject.AddComponent<NpcSpawner>();
+            NpcCarAgent.ResetDistrictPreviewTrafficTelemetry();
             previewSpawner.ConfigureDistrictPreview(npcPrefab,player.transform,6);
             Physics.SyncTransforms();
             previewSource=path;
@@ -157,6 +158,7 @@ namespace DeliveryDriver.EditorTools
             EditorApplication.ExecuteMenuItem("Window/General/Game");
             Debug.Log("[ProceduralWorld] V10 PLAYABLE DISTRICT READY: "+path+"; "+roads.Count+
                 " roads, player "+spawnRoad.name+", target 6 NPCs, actual Play Mode, W/A/S/D or arrows; Space handbrake. "+
+                "Traffic safety preview: physical contact telemetry, conservative braking and junction clearance. "+
                 "Terminal hold only; automatic turnaround not enabled. Stop Play Mode for session summary. Full Generate locked.");
         }
 
@@ -254,6 +256,11 @@ namespace DeliveryDriver.EditorTools
                 previewPlayerDistance.ToString("F1")+"m; NPC active "+previewSpawner.ActiveNpcCount+", peak "+previewPeakNpcs+
                 ", sampled distance "+previewNpcDistance.ToString("F1")+"m, observed road changes "+previewTransitions+
                 ", terminal holds "+previewWaiting+", max simultaneous subsurface faults "+previewFaults+
+                "; traffic contact enters NPC-NPC "+NpcCarAgent.DistrictPreviewNpcContacts+
+                ", NPC-player "+NpcCarAgent.DistrictPreviewPlayerContacts+
+                ", max relative "+NpcCarAgent.DistrictPreviewMaxContactSpeed.ToString("F2")+"m/s"+
+                ", predictive brake steps "+NpcCarAgent.DistrictPreviewPredictiveBrakeSteps+
+                ", saturated safety queries "+NpcCarAgent.DistrictPreviewSaturatedQueries+
                 "; editor frame-time observations avg/max "+
                 (previewFrameCount>0?previewFrameSum/previewFrameCount:0f).ToString("F2")+"/"+previewFrameMax.ToString("F2")+
                 "ms; observational telemetry, not automated physical or performance PASS.");
