@@ -91,6 +91,36 @@ public class CameraFollow : MonoBehaviour
     private CameraFollowExternalControllerCoordinator externalControllerCoordinator;
     private bool isInitialized;
 
+    // Isolate the district chase camera from the old world-space spring.
+    // Keep the ordinary gameplay camera unchanged until verified locally.
+    private bool districtOrbit;
+    private float districtAnchorY, districtAnchorVelocity;
+    private float districtOrbitSpeed, districtOrbitSpeedVelocity;
+    private float districtMinGap, districtMaxGap, districtMaxGapChange;
+    private float districtPreviousGap;
+    private int districtCameraFrames;
+    private double districtCameraTotalMs, districtCameraMaxMs;
+
+    public void EnableDistrictOrbit()
+    {
+        districtOrbit = true;
+        districtCameraFrames = 0;
+        districtCameraTotalMs = districtCameraMaxMs = 0d;
+        districtMinGap = float.PositiveInfinity;
+        districtMaxGap = districtMaxGapChange = districtPreviousGap = 0f;
+        if (target != null) WarpToTarget();
+    }
+
+    public string DistrictCameraSummary()
+    {
+        return "camera orbit frames " + districtCameraFrames +
+            ", horizontal root gap min/max " + (districtCameraFrames > 0 ? districtMinGap : 0f).ToString("F3") +
+            "/" + districtMaxGap.ToString("F3") + "m, max one-frame gap change " +
+            districtMaxGapChange.ToString("F3") + "m, camera LateUpdate avg/max " +
+            (districtCameraFrames > 0 ? districtCameraTotalMs / districtCameraFrames : 0d).ToString("F3") +
+            "/" + districtCameraMaxMs.ToString("F3") + "ms";
+    }
+
     private void Awake()
     {
         InitializeCamera();
@@ -225,6 +255,15 @@ public class CameraFollow : MonoBehaviour
         followDistanceVelocity = 0f;
         positionVelocity = Vector3.zero;
         isReversing = false;
+        districtAnchorY = target != null ? target.position.y : 0f;
+        districtAnchorVelocity = districtOrbitSpeedVelocity = 0f;
+        districtOrbitSpeed = targetRb != null ?
+            Vector3.ProjectOnPlane(targetRb.linearVelocity, Vector3.up).magnitude * 3.6f : 0f;
+        if (districtOrbit && mainCamera != null)
+        {
+            currentFov = baseFov;
+            mainCamera.fieldOfView = baseFov;
+        }
     }
 
     private void TryResolveTarget()
@@ -248,6 +287,18 @@ public class CameraFollow : MonoBehaviour
 
         float deltaTime = Time.deltaTime;
         if (deltaTime <= 0.00001f) return;
+
+        if (districtOrbit)
+        {
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            StepDistrictOrbit(Mathf.Min(deltaTime, .05f));
+            double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) *
+                (1000d / System.Diagnostics.Stopwatch.Frequency);
+            districtCameraFrames++;
+            districtCameraTotalMs += ms;
+            districtCameraMaxMs = System.Math.Max(districtCameraMaxMs, ms);
+            return;
+        }
 
         Vector3 targetPos = target.position;
 
@@ -340,6 +391,64 @@ public class CameraFollow : MonoBehaviour
             currentFov = Mathf.Clamp(currentFov, Mathf.Min(baseFov, maxSpeedFov), Mathf.Max(baseFov, maxSpeedFov));
             mainCamera.fieldOfView = currentFov;
         }
+    }
+
+    private void StepDistrictOrbit(float dt)
+    {
+        Vector3 root = target.position; // interpolated render pose
+        Vector3 heading = Vector3.ProjectOnPlane(target.forward, Vector3.up);
+        // A single continuous yaw response, no steering/brake/reverse
+        // transition changes the camera spring or resets its momentum.
+        if (heading.sqrMagnitude > .01f)
+        {
+            float desiredYaw = Mathf.Atan2(heading.x, heading.z) * Mathf.Rad2Deg;
+            currentYaw = Mathf.SmoothDampAngle(currentYaw, desiredYaw, ref yawVelocity,
+                Mathf.Max(.16f, yawSmoothTime), 360f, dt);
+        }
+
+        float planarSpeed = targetRb != null ?
+            Vector3.ProjectOnPlane(targetRb.linearVelocity, Vector3.up).magnitude * 3.6f : 0f;
+        districtOrbitSpeed = Mathf.SmoothDamp(districtOrbitSpeed, planarSpeed,
+            ref districtOrbitSpeedVelocity, .4f, Mathf.Infinity, dt);
+        float desiredDistance = Mathf.Max(minHorizontalDistance, Mathf.Abs(offset.z) +
+            Mathf.Clamp01(districtOrbitSpeed / Mathf.Max(1f, forwardZoomOutSpeedKmh)) * Mathf.Max(0f, forwardZoomOutExtra));
+        float previous = currentFollowDistance;
+        float next = Mathf.SmoothDamp(previous, desiredDistance, ref followDistanceVelocity,
+            .55f, .8f, dt);
+        currentFollowDistance = Mathf.Max(Mathf.Max(minHorizontalDistance, Mathf.Abs(offset.z)),
+            Mathf.MoveTowards(previous, next, .8f * dt));
+
+        // Smooth height independently; never interpolate the camera along a
+        // chord inside the horizontal orbit on direction changes.
+        districtAnchorY = Mathf.SmoothDamp(districtAnchorY, root.y, ref districtAnchorVelocity,
+            .16f, Mathf.Infinity, dt);
+        districtAnchorY = Mathf.Clamp(districtAnchorY, root.y - .2f, root.y + .2f);
+        float height = Mathf.Max(root.y + minHeightAboveTarget,
+            districtAnchorY + Mathf.Max(offset.y, minHeightAboveTarget));
+        Quaternion orbit = Quaternion.Euler(0f, currentYaw, 0f);
+        Vector3 radial = orbit * new Vector3(offset.x, 0f, -currentFollowDistance);
+        transform.position = new Vector3(root.x, height, root.z) + radial;
+        // Orientation follows the same solved orbit, not a second lagging
+        // world-space rotation. Yaw and height still have natural easing.
+        Vector3 look = new Vector3(root.x, districtAnchorY + lookAtHeight, root.z) - transform.position;
+        if (look.sqrMagnitude > .001f)
+        {
+            Quaternion rotation = Quaternion.LookRotation(look, Vector3.up);
+            float pitch = Mathf.DeltaAngle(0f, rotation.eulerAngles.x);
+            transform.rotation = Quaternion.Euler(Mathf.Clamp(pitch, minPitchAngle, maxPitchAngle),
+                rotation.eulerAngles.y, 0f);
+        }
+
+        // Hold the existing base FOV for this preview isolation test, so
+        // apparent zoom cannot be confused with physical radius or stalls.
+        if (mainCamera != null && !Mathf.Approximately(mainCamera.fieldOfView, baseFov))
+            mainCamera.fieldOfView = baseFov;
+        float gap = radial.magnitude;
+        districtMinGap = Mathf.Min(districtMinGap, gap);
+        districtMaxGap = Mathf.Max(districtMaxGap, gap);
+        if (districtCameraFrames > 0)
+            districtMaxGapChange = Mathf.Max(districtMaxGapChange, Mathf.Abs(gap - districtPreviousGap));
+        districtPreviousGap = gap;
     }
 
     private void EnsureExternalControllers()
