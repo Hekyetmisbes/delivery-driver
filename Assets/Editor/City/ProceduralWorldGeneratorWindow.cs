@@ -82,7 +82,15 @@ namespace DeliveryDriver.EditorTools
         {
             scroll = EditorGUILayout.BeginScrollView(scroll);
             EditorGUILayout.LabelField("Procedural World Generator V7.2 - Local Optimization Preview", EditorStyles.boldLabel);
-            EditorGUILayout.HelpBox("Preview iteration only. No scene, mesh or terrain asset changes. Generation is intentionally locked until the road layout is approved.", MessageType.Info);
+            EditorGUILayout.HelpBox("Layout preview does not modify scene, mesh or terrain assets. Full generation remains locked.", MessageType.Info);
+            if(SceneManager.GetActiveScene().name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
+            {
+                EditorGUILayout.LabelField("Audited district to gameplay",EditorStyles.boldLabel);
+                EditorGUILayout.HelpBox("Create a separate playable scene from the clean audited district. Normal Play uses the same native player, camera and traffic as Play Istanbul District. Source assets and build scene list stay unchanged; runtime acceptance remains open.",MessageType.Info);
+                using(new EditorGUI.DisabledScope(busy||physicalPilotQueued||!ProceduralWorldPilotDriveCheck.CanExportPlayableDistrict()))
+                    if(GUILayout.Button("Create Playable District Copy",GUILayout.Height(32f)))
+                        Run(()=>SetStatus("Playable copy opened: "+ProceduralWorldPilotDriveCheck.ExportPlayableDistrict(),MessageType.Info));
+            }
             using (new EditorGUI.DisabledScope(busy || physicalPilotQueued || EditorApplication.isPlayingOrWillChangePlaymode))
             {
                 if (GUILayout.Button("Detect Terrain Layout & City Roots", GUILayout.Height(28f))) Run(Detect);
