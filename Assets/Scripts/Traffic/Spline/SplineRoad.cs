@@ -23,6 +23,8 @@ namespace TrafficSystem.Spline
         // Cached distance lookup for constant speed traversal
         [SerializeField, HideInInspector]
         private float[] distances;
+        private Vector3[] previewClosestCoarse;
+        private const int PreviewClosestResolution = 100;
 
         public int ControlPointCount => controlPoints.Count;
         public int SegmentCount => (controlPoints.Count - 1) / 3;
@@ -247,6 +249,7 @@ namespace TrafficSystem.Spline
 
         public void CalculateDistances()
         {
+            previewClosestCoarse = null;
             int resolution = SegmentCount * 10;
             if (!HasValidControlPoints() || resolution < 2)
             {
@@ -385,6 +388,50 @@ namespace TrafficSystem.Spline
         /// <summary>
         /// Projects a world position onto the spline center line to find the closest t [0..1]
         /// </summary>
+        // Audited preview roads are static. Reuse the exact original 101
+        // coarse samples, then evaluate the identical 11 fine samples live.
+        // All public geometry mutations call CalculateDistances to invalidate.
+        internal float GetPreviewClosestT(Vector3 worldPosition)
+        {
+            if (!HasValidControlPoints()) return 0f;
+            if (previewClosestCoarse == null)
+            {
+                previewClosestCoarse = new Vector3[PreviewClosestResolution + 1];
+                for (int i = 0; i <= PreviewClosestResolution; i++)
+                    previewClosestCoarse[i] = GetPoint(i / (float)PreviewClosestResolution);
+            }
+            float bestT = 0f, minDistSq = float.MaxValue;
+            for (int i = 0; i <= PreviewClosestResolution; i++)
+            {
+                float distance = (previewClosestCoarse[i] - worldPosition).sqrMagnitude;
+                if (distance < minDistSq)
+                {
+                    minDistSq = distance;
+                    bestT = i / (float)PreviewClosestResolution;
+                }
+            }
+            float step = 1f / PreviewClosestResolution;
+            float start = Mathf.Max(0f, bestT - step), end = Mathf.Min(1f, bestT + step);
+            minDistSq = float.MaxValue;
+            for (int i = 0; i <= 10; i++)
+            {
+                float t = Mathf.Lerp(start, end, i / 10f);
+                float distance = (GetPoint(t) - worldPosition).sqrMagnitude;
+                if (distance < minDistSq)
+                {
+                    minDistSq = distance;
+                    bestT = t;
+                }
+            }
+            return bestT;
+        }
+
+        private void OnValidate()
+        {
+            // Inspector/serialized geometry edits must not reuse coarse samples.
+            previewClosestCoarse = null;
+        }
+
         public float GetClosestT(Vector3 worldPosition, int resolution = 100)
         {
             if (!HasValidControlPoints())

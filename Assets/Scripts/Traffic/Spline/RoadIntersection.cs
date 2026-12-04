@@ -14,13 +14,13 @@ namespace TrafficSystem.Spline
         [Tooltip("Is this a 3-way or 4-way intersection?")]
         public bool isStopSignControlled = true;
 
-        // Maximum time a single vehicle can block the intersection before being auto-evicted (deadlock prevention)
-        private const float MaxOccupancyDuration = 7.0f;
-        private float lastEntryTime;
-
         // Runtime data for traffic yield logic
         private readonly HashSet<NpcCarAgent> vehiclesInIntersection = new HashSet<NpcCarAgent>();
         private readonly Queue<NpcCarAgent> waitingVehicles = new Queue<NpcCarAgent>();
+        // Mode tags for the existing exclusive owner set and FIFO, not a
+        // second reservation arbiter.
+        private NpcCarAgent terminalOwner;
+        private readonly HashSet<NpcCarAgent> terminalWaiters = new HashSet<NpcCarAgent>();
 
         private void Awake()
         {
@@ -63,36 +63,84 @@ namespace TrafficSystem.Spline
             }
         }
 
+        internal bool HasEntry(NpcCarAgent vehicle) => vehicle != null && vehiclesInIntersection.Contains(vehicle);
+        internal bool HasQueuedEntry(NpcCarAgent vehicle) => vehicle != null && waitingVehicles.Contains(vehicle);
+
+#if UNITY_EDITOR
+        // Read-only evidence for the isolated NPC pilot; no reservation mutation.
+        public bool HasEditorPilotEntry(NpcCarAgent vehicle) => HasEntry(vehicle);
+#endif
+
         public bool RequestEntry(NpcCarAgent vehicle)
         {
             if (vehicle == null) return true;
+            return RequestEntry(vehicle, false);
+        }
+
+        internal bool RequestDistrictPreviewEntry(NpcCarAgent vehicle, SplineRoad outgoing)
+        {
+            if (vehicle == null || !vehicle.isActiveAndEnabled || !isActiveAndEnabled ||
+                vehicle.gameObject.scene != gameObject.scene) return false;
+            return RequestEntry(vehicle, false, true, outgoing);
+        }
+
+        internal bool HasTerminalEntry(NpcCarAgent vehicle) =>
+            vehicle != null && terminalOwner == vehicle && HasEntry(vehicle);
+
+        internal bool HasQueuedTerminalEntry(NpcCarAgent vehicle) =>
+            vehicle != null && terminalWaiters.Contains(vehicle) && HasQueuedEntry(vehicle);
+
+        internal bool RequestTerminalEntry(NpcCarAgent vehicle)
+        {
+            if (vehicle == null || !vehicle.isActiveAndEnabled || !isActiveAndEnabled ||
+                vehicle.gameObject.scene != gameObject.scene ||
+                !(Vector3.Distance(transform.position, vehicle.transform.position) < 35f))
+                return false;
+            return RequestEntry(vehicle, true);
+        }
+
+        private bool RequestEntry(NpcCarAgent vehicle, bool terminal, bool districtPreview = false, SplineRoad outgoing = null)
+        {
 
             // 1. Purge stale/destroyed/inactive vehicles
             CleanStaleVehicles();
 
-            // 2. Deadlock timeout check: If a car has been inside for too long, evict it
-            if (vehiclesInIntersection.Count > 0 && Time.time - lastEntryTime > MaxOccupancyDuration)
-            {
-                vehiclesInIntersection.Clear();
-            }
+            // Do not grant a second vehicle entry merely because time
+            // elapsed. A live nearby owner may still occupy the junction.
+            // Stale/inactive/distant owners are removed above; explicit
+            // exit, reinitialization and disable release live ownership.
 
             // 3. If this vehicle is already inside/approved, allow it to continue
             if (vehiclesInIntersection.Contains(vehicle))
             {
-                return true;
+                return (terminalOwner == vehicle) == terminal;
             }
+
+            // Retrying in a different mode must not convert an existing
+            // request or change its FIFO position.
+            if (waitingVehicles.Contains(vehicle) && terminalWaiters.Contains(vehicle) != terminal)
+                return false;
 
             // 4. If empty and either queue is empty or this vehicle is first in queue
             if (vehiclesInIntersection.Count == 0)
             {
                 if (waitingVehicles.Count == 0 || waitingVehicles.Peek() == vehicle)
                 {
+                    // Only check when a new grant could actually be issued.
+                    // An unavailable exit must not monopolize the empty node's
+                    // FIFO; a blocked approach can retry on the next tick.
+                    if (districtPreview && !vehicle.CanEnterDistrictPreviewExit(this, outgoing))
+                    {
+                        RemoveFromQueue(vehicle);
+                        return false;
+                    }
                     if (waitingVehicles.Count > 0 && waitingVehicles.Peek() == vehicle)
                     {
                         waitingVehicles.Dequeue();
                     }
+                    terminalWaiters.Remove(vehicle);
                     vehiclesInIntersection.Add(vehicle);
-                    lastEntryTime = Time.time;
+                    if (terminal) terminalOwner = vehicle;
                     return true;
                 }
             }
@@ -101,6 +149,7 @@ namespace TrafficSystem.Spline
             if (!waitingVehicles.Contains(vehicle))
             {
                 waitingVehicles.Enqueue(vehicle);
+                if (terminal) terminalWaiters.Add(vehicle);
             }
 
             return false;
@@ -110,33 +159,46 @@ namespace TrafficSystem.Spline
         {
             if (vehicle == null) return;
 
+            // Ordinary junction cleanup must not cancel terminal ownership.
+            if (HasTerminalEntry(vehicle) || HasQueuedTerminalEntry(vehicle)) return;
             vehiclesInIntersection.Remove(vehicle);
             RemoveFromQueue(vehicle);
+        }
 
-            if (vehiclesInIntersection.Count == 0)
+        internal void CancelTerminalEntry(NpcCarAgent vehicle)
+        {
+            if (vehicle == null) return;
+            if (HasTerminalEntry(vehicle))
             {
-                lastEntryTime = 0f;
+                vehiclesInIntersection.Remove(vehicle);
+                terminalOwner = null;
             }
+            if (terminalWaiters.Remove(vehicle)) RemoveFromQueue(vehicle);
         }
 
         private void CleanStaleVehicles()
         {
-            vehiclesInIntersection.RemoveWhere(v => v == null || !v.gameObject.activeInHierarchy || Vector3.Distance(transform.position, v.transform.position) > 25f);
+            // Terminal owners require explicit cancellation/lifecycle cleanup.
+            // Distance is not evidence of maneuver clearance.
+            vehiclesInIntersection.RemoveWhere(v => v == null || !v.gameObject.activeInHierarchy ||
+                (v != terminalOwner && !v.ProtectsDistrictPreviewJunction(this) &&
+                    Vector3.Distance(transform.position, v.transform.position) > 25f));
+            if (terminalOwner == null || !vehiclesInIntersection.Contains(terminalOwner))
+                terminalOwner = null;
 
             if (waitingVehicles.Count > 0)
             {
-                Queue<NpcCarAgent> validQueue = new Queue<NpcCarAgent>(waitingVehicles.Count);
-                while (waitingVehicles.Count > 0)
+                // Rotate the original FIFO exactly once. Preserve order
+                // without allocating a temporary queue on every request.
+                int count = waitingVehicles.Count;
+                for (int i = 0; i < count; i++)
                 {
                     var v = waitingVehicles.Dequeue();
-                    if (v != null && v.gameObject.activeInHierarchy && Vector3.Distance(transform.position, v.transform.position) < 35f)
-                    {
-                        validQueue.Enqueue(v);
-                    }
-                }
-                while (validQueue.Count > 0)
-                {
-                    waitingVehicles.Enqueue(validQueue.Dequeue());
+                    if (v != null && v.gameObject.activeInHierarchy &&
+                        (!terminalWaiters.Contains(v) || v.isActiveAndEnabled) &&
+                        Vector3.Distance(transform.position, v.transform.position) < 35f)
+                        waitingVehicles.Enqueue(v);
+                    else terminalWaiters.Remove(v);
                 }
             }
         }
@@ -145,15 +207,11 @@ namespace TrafficSystem.Spline
         {
             if (!waitingVehicles.Contains(vehicle)) return;
 
-            Queue<NpcCarAgent> newQueue = new Queue<NpcCarAgent>(waitingVehicles.Count);
-            while (waitingVehicles.Count > 0)
+            int count = waitingVehicles.Count;
+            for (int i = 0; i < count; i++)
             {
                 var v = waitingVehicles.Dequeue();
-                if (v != vehicle) newQueue.Enqueue(v);
-            }
-            while (newQueue.Count > 0)
-            {
-                waitingVehicles.Enqueue(newQueue.Dequeue());
+                if (v != vehicle) waitingVehicles.Enqueue(v);
             }
         }
 

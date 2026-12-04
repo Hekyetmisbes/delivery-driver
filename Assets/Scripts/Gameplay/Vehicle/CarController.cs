@@ -283,13 +283,177 @@ public class CarController : MonoBehaviour
         }
     }
 
+    // Opt-in for the audited playable district only.
+    private bool districtPreviewDriving;
+    private double districtPreviewStarted;
+    private int districtFrames, districtSlow33, districtSlow50, districtSlow100;
+    private float districtFrameSum, districtFrameMax, districtWorstAt;
+    private bool districtWorstFocused;
+    private int districtWorstFrame, districtRolloverCount, districtCurbContacts;
+    private float districtMaxTilt, districtMaxCurbSpeed, districtPreStepSpeed;
+    private bool districtWasRolled;
+    private string districtLastCurb = "none";
+    private Vector3 districtLastCurbPoint, districtLastCurbNormal;
+    private float districtLastCurbImpact, districtLastCurbSpeed;
+    private int districtInputState, districtInputChanges;
+    private int districtTransitionFrames, districtTransitionSlow, districtSteadyFrames, districtSteadySlow;
+    private float districtTransitionMax, districtSteadyMax;
+    private double districtLastInputChange;
+    private int districtPlayerFixedCalls;
+    private double districtPlayerFixedTotalMs, districtPlayerFixedMaxMs;
+
+    private int DistrictInputState()
+    {
+        int state = moveInput.x > .1f ? 1 : moveInput.x < -.1f ? 2 : 0;
+        state |= moveInput.y > .1f ? 4 : moveInput.y < -.1f ? 8 : 0;
+        if (isHandbraking) state |= 16;
+        return state;
+    }
+
+    public void EnableDistrictPreviewDriving()
+    {
+        districtPreviewDriving = true;
+        districtPreviewStarted = Time.realtimeSinceStartupAsDouble;
+        districtFrames = districtSlow33 = districtSlow50 = districtSlow100 = 0;
+        districtFrameSum = districtFrameMax = districtWorstAt = 0f;
+        districtWorstFrame = districtRolloverCount = districtCurbContacts = 0;
+        districtWorstFocused = false;
+        districtMaxTilt = districtMaxCurbSpeed = 0f;
+        districtWasRolled = false;
+        districtLastCurb = "none";
+        districtLastCurbPoint = districtLastCurbNormal = Vector3.zero;
+        districtLastCurbImpact = districtLastCurbSpeed = 0f;
+        districtInputState = DistrictInputState();
+        districtInputChanges = districtTransitionFrames = districtTransitionSlow = districtSteadyFrames = districtSteadySlow = 0;
+        districtTransitionMax = districtSteadyMax = 0f;
+        districtLastInputChange = double.NegativeInfinity;
+        districtPlayerFixedCalls = 0;
+        districtPlayerFixedTotalMs = districtPlayerFixedMaxMs = 0d;
+    }
+
+    public string DistrictPreviewDrivingSummary()
+    {
+        return "runtime Update frames " + districtFrames + ", avg/max " +
+            (districtFrames > 0 ? districtFrameSum / districtFrames : 0f).ToString("F2") + "/" +
+            districtFrameMax.ToString("F2") + "ms, >33/50/100ms " + districtSlow33 + "/" +
+            districtSlow50 + "/" + districtSlow100 + ", worst frame " + districtWorstFrame +
+            " at " + districtWorstAt.ToString("F2") + "s, app focused " + districtWorstFocused +
+            "; player tilt max " + districtMaxTilt.ToString("F1") + "deg, rollover events " +
+            districtRolloverCount + ", curb/sidewalk body contacts " + districtCurbContacts +
+            ", max curb relative " + districtMaxCurbSpeed.ToString("F2") + "m/s; last curb " +
+            districtLastCurb + " at " + districtLastCurbPoint.ToString("F3") +
+            ", normal " + districtLastCurbNormal.ToString("F3") +
+            ", pre-step speed " + districtLastCurbSpeed.ToString("F1") + "km/h, relative " +
+            districtLastCurbImpact.ToString("F2") + "m/s; input changes " + districtInputChanges +
+            ", after input change (150ms) frames/>33ms/max " + districtTransitionFrames + "/" +
+            districtTransitionSlow + "/" + districtTransitionMax.ToString("F2") +
+            "ms, steady frames/>33ms/max " + districtSteadyFrames + "/" + districtSteadySlow +
+            "/" + districtSteadyMax.ToString("F2") + "ms; player controller fixed avg/max " +
+            (districtPlayerFixedCalls > 0 ? districtPlayerFixedTotalMs / districtPlayerFixedCalls : 0d).ToString("F3") +
+            "/" + districtPlayerFixedMaxMs.ToString("F3") + "ms";
+    }
+
+    private void ObserveDistrictFrame()
+    {
+        double elapsed = Time.realtimeSinceStartupAsDouble - districtPreviewStarted;
+        if (elapsed < 5d) return;
+        float ms = Time.unscaledDeltaTime * 1000f;
+        if (!float.IsFinite(ms) || ms <= 0f) return;
+        districtFrames++;
+        districtFrameSum += ms;
+        if (ms > 33.33f) districtSlow33++;
+        if (ms > 50f) districtSlow50++;
+        if (ms > 100f) districtSlow100++;
+        // Observe the completed interval before reading this frame's new
+        // input. Classify by the preceding observed input transition, not
+        // by a key first received after the interval has already elapsed.
+        if (Time.realtimeSinceStartupAsDouble - districtLastInputChange <= .15d + ms / 1000d)
+        {
+            districtTransitionFrames++;
+            if (ms > 33.33f) districtTransitionSlow++;
+            districtTransitionMax = Mathf.Max(districtTransitionMax, ms);
+        }
+        else
+        {
+            districtSteadyFrames++;
+            if (ms > 33.33f) districtSteadySlow++;
+            districtSteadyMax = Mathf.Max(districtSteadyMax, ms);
+        }
+        if (ms > districtFrameMax)
+        {
+            districtFrameMax = ms;
+            districtWorstFrame = Time.frameCount;
+            districtWorstAt = (float)elapsed;
+            districtWorstFocused = Application.isFocused;
+        }
+    }
+
+    private void OnCollisionEnter(Collision collision)
+    {
+        if (!districtPreviewDriving || collision.collider == null) return;
+        Transform hit = collision.collider.transform;
+        bool curb = false;
+        for (Transform p = hit; p != null; p = p.parent)
+        {
+            if (p.name.IndexOf("Sidewalk", System.StringComparison.OrdinalIgnoreCase) >= 0 ||
+                p.name.IndexOf("Curb", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                curb = true;
+                break;
+            }
+        }
+        if (!curb) return;
+        districtCurbContacts++;
+        districtLastCurbImpact = collision.relativeVelocity.magnitude;
+        districtMaxCurbSpeed = Mathf.Max(districtMaxCurbSpeed, districtLastCurbImpact);
+        districtLastCurbSpeed = districtPreStepSpeed;
+        districtLastCurb = (hit.parent != null ? hit.parent.name + "/" : "") + hit.name;
+        if (collision.contactCount > 0)
+        {
+            ContactPoint contact = collision.GetContact(0);
+            districtLastCurbPoint = contact.point;
+            districtLastCurbNormal = contact.normal;
+        }
+    }
+
     private void Update()
     {
+        if (districtPreviewDriving) ObserveDistrictFrame();
         HandleInput();
+        if (districtPreviewDriving)
+        {
+            int state = DistrictInputState();
+            if (state != districtInputState)
+            {
+                districtInputState = state;
+                districtInputChanges++;
+                districtLastInputChange = Time.realtimeSinceStartupAsDouble;
+            }
+        }
     }
 
     private void FixedUpdate()
     {
+        if (!districtPreviewDriving)
+        {
+            TickPlayerPhysics();
+            return;
+        }
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { TickPlayerPhysics(); }
+        finally
+        {
+            double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) *
+                (1000d / System.Diagnostics.Stopwatch.Frequency);
+            districtPlayerFixedCalls++;
+            districtPlayerFixedTotalMs += ms;
+            districtPlayerFixedMaxMs = System.Math.Max(districtPlayerFixedMaxMs, ms);
+        }
+    }
+
+    private void TickPlayerPhysics()
+    {
+        if (districtPreviewDriving) districtPreStepSpeed = rb.linearVelocity.magnitude * 3.6f;
         UpdateSmoothedInputs(Time.fixedDeltaTime);
         UpdateHandbrakeDriftState();
         HandleMotor();
@@ -298,8 +462,12 @@ public class CarController : MonoBehaviour
         UpdateWheels();
         ApplyDownforce(); // Yuksek hizda yol tutusu icin
         ApplyBodyPitchDynamics(Time.fixedDeltaTime); // Gaza basinca kalkma (squat), frende basilma (dive)
-        ApplyAntiSlideDamping(); // Cozy yanal tutus / kayma onleyici
-        ApplySteerAssist(); // Akilli viraj yonlendirme ve spin onleme
+        if (!districtPreviewDriving || (Vector3.Dot(transform.up, Vector3.up) > .94f && GetGroundedWheelsRatio() >= .5f))
+        {
+            ApplyAntiSlideDamping(); // Cozy yanal tutus / kayma onleyici
+            ApplySteerAssist(); // Akilli viraj yonlendirme ve spin onleme
+        }
+        if (districtPreviewDriving) ObserveAndDampDistrictRoll();
         EvaluateDriftFeedback(Time.fixedDeltaTime);
         EvaluateHardBrakeFeedback(Time.fixedDeltaTime);
     }
@@ -554,6 +722,15 @@ public class CarController : MonoBehaviour
         ApplyAntiRollOnAxle(rearLeftCollider, rearRightCollider, rearAntiRollStiffness);
     }
 
+    // Shared by runtime and the isolated editor driving rig. Zero means
+    // fully compressed; one means fully extended, measured from the actual
+    // WheelCollider center rather than the transform origin.
+    public static float GetRawSuspensionExtension(WheelCollider wheel, Vector3 contactPoint)
+    {
+        return (wheel.center.y - wheel.transform.InverseTransformPoint(contactPoint).y - wheel.radius)
+            / Mathf.Max(0.001f, wheel.suspensionDistance);
+    }
+
     private void ApplyAntiRollOnAxle(WheelCollider left, WheelCollider right, float stiffness)
     {
         if (left == null || right == null || stiffness <= 0f)
@@ -565,22 +742,18 @@ public class CarController : MonoBehaviour
         float rightTravel = 1f;
         bool leftGrounded = false;
         bool rightGrounded = false;
-        float leftSuspension = Mathf.Max(0.001f, left.suspensionDistance);
-        float rightSuspension = Mathf.Max(0.001f, right.suspensionDistance);
 
         WheelHit hit;
         if (left.GetGroundHit(out hit))
         {
             leftGrounded = true;
-            leftTravel = (-left.transform.InverseTransformPoint(hit.point).y - left.radius) / leftSuspension;
-            leftTravel = Mathf.Clamp01(leftTravel);
+            leftTravel = Mathf.Clamp01(GetRawSuspensionExtension(left, hit.point));
         }
 
         if (right.GetGroundHit(out hit))
         {
             rightGrounded = true;
-            rightTravel = (-right.transform.InverseTransformPoint(hit.point).y - right.radius) / rightSuspension;
-            rightTravel = Mathf.Clamp01(rightTravel);
+            rightTravel = Mathf.Clamp01(GetRawSuspensionExtension(right, hit.point));
         }
 
         float antiRollForce = (leftTravel - rightTravel) * stiffness;
@@ -662,7 +835,39 @@ public class CarController : MonoBehaviour
             requested = Mathf.Min(requested, maxAllowed);
         }
 
-        rb.AddForce(-transform.up * requested, ForceMode.Force);
+        if (districtPreviewDriving)
+        {
+            float support = GetGroundedWheelsRatio();
+            float upright = Mathf.Clamp01(Vector3.Dot(transform.up, Vector3.up));
+            if (support < .5f || upright < .5f) return;
+            // No sideways/upward downforce when the chassis tips.
+            rb.AddForce(Vector3.down * (requested * support * upright), ForceMode.Force);
+        }
+        else rb.AddForce(-transform.up * requested, ForceMode.Force);
+    }
+
+    private void ObserveAndDampDistrictRoll()
+    {
+        float upright = Vector3.Dot(transform.up, Vector3.up);
+        float tilt = Mathf.Acos(Mathf.Clamp(upright, -1f, 1f)) * Mathf.Rad2Deg;
+        districtMaxTilt = Mathf.Max(districtMaxTilt, tilt);
+        if (!districtWasRolled && tilt >= 60f)
+        {
+            districtWasRolled = true;
+            districtRolloverCount++;
+        }
+        else if (districtWasRolled && tilt < 25f) districtWasRolled = false;
+
+        // Bounded dissipative roll-only damping while supported. Never
+        // snap the pose, add a restoring impulse or forbid a real roll.
+        if (tilt < 15f || tilt >= 55f || GetGroundedWheelsRatio() < .5f) return;
+        Vector3 axis = transform.forward;
+        float rollRate = Vector3.Dot(rb.angularVelocity, axis);
+        float tipping = Vector3.Dot(Vector3.Cross(axis * rollRate, transform.up), Vector3.up);
+        if (tipping >= 0f) return;
+        float strength = Mathf.InverseLerp(15f, 35f, tilt);
+        float acceleration = Mathf.Clamp(-rollRate * 2f * strength, -3f, 3f);
+        rb.AddTorque(axis * acceleration, ForceMode.Acceleration);
     }
 
     private void ApplyBodyPitchDynamics(float deltaTime)

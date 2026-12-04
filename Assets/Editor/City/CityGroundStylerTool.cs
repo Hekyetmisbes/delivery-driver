@@ -53,7 +53,7 @@ namespace DeliveryDriver.EditorTools
 
         private Vector2 scrollPos;
 
-        [MenuItem("Tools/Delivery Driver/City/City Ground Styler (Hybrid)", false, 10)]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/City Ground Styler (Hybrid)", false, 10)]
         public static void ShowWindow()
         {
             CityGroundStylerTool win = GetWindow<CityGroundStylerTool>("City Ground Styler");

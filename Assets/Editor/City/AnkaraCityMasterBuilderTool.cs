@@ -99,7 +99,7 @@ namespace DeliveryDriver.EditorTools
             new DistrictSpec("District_AtakuleZirve", "Atakule Zirve", new Rect(0f, 0.9f, 1f, 0.1f), new Color(0.6f, 0.45f, 1f, 0.35f), "Landmark_Atakule_Peak")
         };
 
-        [MenuItem("Tools/Delivery Driver/City/Ankara Master City Builder")]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Ankara Master City Builder")]
         public static void Open()
         {
             AnkaraCityMasterBuilderTool window = GetWindow<AnkaraCityMasterBuilderTool>("Ankara Master Builder");

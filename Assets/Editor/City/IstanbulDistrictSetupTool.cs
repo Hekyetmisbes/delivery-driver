@@ -104,7 +104,7 @@ namespace DeliveryDriver.EditorTools
                 "Landmark_Kadikoy_Boga")
         };
 
-        [MenuItem("Tools/Delivery Driver/City/Istanbul District Setup")]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Istanbul District Setup")]
         public static void Open()
         {
             IstanbulDistrictSetupTool window = GetWindow<IstanbulDistrictSetupTool>("Istanbul Districts");

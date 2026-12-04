@@ -104,7 +104,7 @@ namespace DeliveryDriver.EditorTools
                 "Landmark_Atakule_Peak")
         };
 
-        [MenuItem("Tools/Delivery Driver/City/Ankara District Setup")]
+        [MenuItem("Tools/Delivery Driver/City/City Building Tools/Ankara District Setup")]
         public static void Open()
         {
             AnkaraDistrictSetupTool window = GetWindow<AnkaraDistrictSetupTool>("Ankara Districts");
