@@ -133,29 +133,31 @@ namespace DeliveryDriver.City
 
             int changed = 0, skipped = 0;
             float removed = 0f;
+            var details = new List<string>(corners.Count);
             foreach (var corner in corners)
             {
                 try
                 {
                     if (TryCleanCurbVisual(corner, roads, out float area, out string reason))
                     {
-                        if (area > 0f) { changed++; removed += area; }
+                        if (area > 0f) { changed++; removed += area; details.Add(corner.transform.parent.name + " removed " + area.ToString("F5") + "m2"); }
+                        else details.Add(corner.transform.parent.name + " no eligible overlap");
                     }
                     else
                     {
                         skipped++;
-                        Debug.Log("[ProceduralWorld] CURB VISUAL retained " + corner.transform.parent.name + ": " + reason);
+                        details.Add(corner.transform.parent.name + " retained: " + reason);
                     }
                 }
                 catch (Exception ex)
                 {
                     skipped++;
-                    Debug.LogWarning("[ProceduralWorld] CURB VISUAL retained " + corner.transform.parent.name + ": " + ex.Message);
+                    details.Add(corner.transform.parent.name + " exception: " + ex.Message);
                 }
             }
             string summary = "CURB VISUAL: inspected " + corners.Count + ", changed " + changed +
                 ", skipped " + skipped + ", duplicate top area removed " + removed.ToString("F5") +
-                "m2; render-only, physical meshes unchanged.";
+                "m2; render-only, physical meshes unchanged.\n[ProceduralWorld] CURB VISUAL DETAILS: " + string.Join("; ", details);
             Debug.Log("[ProceduralWorld] " + summary);
             return summary;
         }
