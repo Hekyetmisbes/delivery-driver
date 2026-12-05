@@ -284,7 +284,7 @@ namespace DeliveryDriver.Optimization
             for (int i = 0; i < npcAgents.Count; i++)
             {
                 TrafficSystem.NpcCarAgent npc = npcAgents[i];
-                if (npc == null || npc.IsDistrictPreviewGuarded) continue;
+                if (npc == null || !npc.gameObject.activeInHierarchy || npc.IsDistrictPreviewGuarded) continue;
 
                 Vector3 npcPos = npc.transform.position;
                 float dx = npcPos.x - playerPos.x;
