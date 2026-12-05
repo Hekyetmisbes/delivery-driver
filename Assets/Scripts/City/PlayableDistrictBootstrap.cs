@@ -687,6 +687,300 @@ namespace DeliveryDriver.City
         }
 
 #if UNITY_EDITOR
+        // Build-only side closure for the measured flat pilot. All top and
+        // physics triangles stay unchanged. Work in world XZ and edge/height
+        // coordinates; subtract already present outward wall coverage.
+        private sealed class ClosureFace
+        {
+            public Vector3[] P;
+            public Vector3 N;
+        }
+        private sealed class ClosureGrid
+        {
+            private readonly Dictionary<Vector2Int,List<ClosureFace>> cells=new Dictionary<Vector2Int,List<ClosureFace>>();
+            private static int Cell(float x)=>Mathf.FloorToInt(x/4f);
+            public void Add(ClosureFace face)
+            {
+                var p=face.P;
+                for(int x=Cell(Mathf.Min(p[0].x,p[1].x,p[2].x));x<=Cell(Mathf.Max(p[0].x,p[1].x,p[2].x));x++)
+                    for(int z=Cell(Mathf.Min(p[0].z,p[1].z,p[2].z));z<=Cell(Mathf.Max(p[0].z,p[1].z,p[2].z));z++)
+                    {
+                        var key=new Vector2Int(x,z);
+                        if(!cells.TryGetValue(key,out var list))cells[key]=list=new List<ClosureFace>();
+                        list.Add(face);
+                    }
+            }
+            public void Query(Vector3 a,Vector3 b,HashSet<ClosureFace> result)
+            {
+                result.Clear();
+                for(int x=Cell(Mathf.Min(a.x,b.x)-.004f);x<=Cell(Mathf.Max(a.x,b.x)+.004f);x++)
+                    for(int z=Cell(Mathf.Min(a.z,b.z)-.004f);z<=Cell(Mathf.Max(a.z,b.z)+.004f);z++)
+                        if(cells.TryGetValue(new Vector2Int(x,z),out var list))
+                            foreach(var face in list)result.Add(face);
+            }
+        }
+        private sealed class ClosureEdge
+        {
+            public Vector3 A,B;
+            public MeshFilter Filter;
+            public int Count=1;
+            public bool Opposite;
+        }
+        private static bool ClosureLex(Vector3 a,Vector3 b)=>
+            a.x<b.x||a.x==b.x&&(a.y<b.y||a.y==b.y&&a.z<b.z);
+        private struct ClosureSpan
+        {
+            public double Lo,Hi;
+            public ClosureFace Face;
+            public bool Outside;
+        }
+        private static bool ClosureClip(Vector3[] p,CurbPoint a,CurbPoint b,out double lo,out double hi)
+        {
+            lo=0d;hi=1d;
+            double cross=CurbCross(new CurbPoint(p[0]),new CurbPoint(p[1]),new CurbPoint(p[2]));
+            if(Math.Abs(cross)<1e-12)return false;
+            double sign=Math.Sign(cross);
+            for(int i=0;i<3;i++)
+            {
+                var u=new CurbPoint(p[i]);var v=new CurbPoint(p[(i+1)%3]);
+                double d0=sign*CurbCross(u,v,a),d1=sign*CurbCross(u,v,b);
+                if(d0<0d&&d1<0d)return false;
+                if(d0<0d)lo=Math.Max(lo,d0/(d0-d1));
+                else if(d1<0d)hi=Math.Min(hi,d0/(d0-d1));
+                if(hi<=lo)return false;
+            }
+            return true;
+        }
+        private sealed class ClosureOutput
+        {
+            public MeshFilter Filter;
+            public Mesh Source;
+            public List<Vector3> V,N;
+            public List<Vector4> T;
+            public List<Vector2> UV;
+            public List<int> I;
+            public bool Normals,Tangents,Tex;
+            public int Added;
+            public ClosureOutput(MeshFilter filter)
+            {
+                Filter=filter;Source=filter.sharedMesh;
+                V=new List<Vector3>(Source.vertices);N=new List<Vector3>(Source.normals);
+                T=new List<Vector4>(Source.tangents);UV=new List<Vector2>(Source.uv);
+                I=new List<int>(Source.GetTriangles(0));
+                Normals=N.Count==V.Count;Tangents=T.Count==V.Count;Tex=UV.Count==V.Count;
+            }
+        }
+        private static CurbPoint ClosurePoint(Vector3 a,Vector3 b,double t)=>
+            new CurbPoint(a.x+((double)b.x-a.x)*t,a.z+((double)b.z-a.z)*t);
+        private static bool ClosureHeight(ClosureFace f,CurbPoint p,out double y)
+        {
+            y=CurbPlaneY(f.P,p);
+            return !double.IsNaN(y)&&!double.IsInfinity(y)&&y>=.10d&&y<=.35d;
+        }
+
+        private static bool EmitClosure(ClosureOutput output,ClosureGrid walls,HashSet<ClosureFace> nearby,
+            Vector3 a,Vector3 b,Vector3 outward,double lo,double hi,double lowA,double lowB,
+            ref int added,ref double area,ref int unresolved)
+        {
+            double length=Math.Sqrt(((double)b.x-a.x)*(b.x-a.x)+((double)b.z-a.z)*(b.z-a.z));
+            double highA=a.y+((double)b.y-a.y)*lo,highB=a.y+((double)b.y-a.y)*hi;
+            var poly=new List<CurbPoint>{new CurbPoint(lo*length,highA),new CurbPoint(lo*length,lowA),
+                new CurbPoint(hi*length,lowB),new CurbPoint(hi*length,highB)};
+            var pieces=new List<List<CurbPoint>>{poly};
+            walls.Query(a,b,nearby);
+            Vector3 dir=new Vector3((b.x-a.x)/(float)length,0f,(b.z-a.z)/(float)length);
+            foreach(var wall in nearby)
+            {
+                if(Vector3.Dot(wall.N,outward)<=.95f)continue;
+                var mask=new Vector3[3];bool coplanar=true;
+                for(int i=0;i<3;i++)
+                {
+                    Vector3 d=wall.P[i]-a;
+                    if(Mathf.Abs(Vector3.Dot(d,outward))>.0015f){coplanar=false;break;}
+                    mask[i]=new Vector3(Vector3.Dot(d,dir),0f,wall.P[i].y);
+                }
+                if(!coplanar)continue;
+                var next=new List<List<CurbPoint>>();
+                foreach(var piece in pieces)
+                    if(!SubtractCurbMask(piece,mask,next,out _,out _))return false;
+                pieces=next;
+                if(pieces.Count==0)return true;
+                if(pieces.Count>128)return false;
+            }
+            var tr=output.Filter.transform;
+            Vector3 normal=tr.localToWorldMatrix.transpose.MultiplyVector(outward).normalized;
+            Vector3 tangent=tr.InverseTransformVector(dir).normalized;
+            foreach(var piece in pieces)
+            {
+                if(CurbArea(piece)<.000001d)continue;
+                for(int i=1;i+1<piece.Count;i++)
+                {
+                    var p0=piece[0];var p1=piece[i];var p2=piece[i+1];
+                    if(Math.Abs(CurbCross(p0,p1,p2))<.000002d)continue;
+                    Vector3 World(CurbPoint p)=>new Vector3((float)(a.x+dir.x*p.X),(float)p.Z,(float)(a.z+dir.z*p.X));
+                    Vector3 w0=World(p0),w1=World(p1),w2=World(p2);
+                    Vector3 cross=Vector3.Cross(w1-w0,w2-w0);
+                    if(Vector3.Dot(cross,outward)<0f){var w=w1;w1=w2;w2=w;var q=p1;p1=p2;p2=q;cross=-cross;}
+                    if(Vector3.Dot(cross,outward)<=.000002f){unresolved++;continue;}
+                    if(output.V.Count+3>60000||added>=30000)return false;
+                    int index=output.V.Count;
+                    output.V.Add(tr.InverseTransformPoint(w0));output.V.Add(tr.InverseTransformPoint(w1));output.V.Add(tr.InverseTransformPoint(w2));
+                    if(output.Normals)for(int j=0;j<3;j++)output.N.Add(normal);
+                    if(output.Tangents)for(int j=0;j<3;j++)output.T.Add(new Vector4(tangent.x,tangent.y,tangent.z,1f));
+                    if(output.Tex){output.UV.Add(new Vector2((float)p0.X,(float)p0.Z));output.UV.Add(new Vector2((float)p1.X,(float)p1.Z));output.UV.Add(new Vector2((float)p2.X,(float)p2.Z));}
+                    output.I.Add(index);output.I.Add(index+1);output.I.Add(index+2);
+                    walls.Add(new ClosureFace{P=new[]{w0,w1,w2},N=outward});
+                    output.Added++;added++;area+=cross.magnitude*.5d;
+                }
+            }
+            return true;
+        }
+
+        private string CloseDistrictCurbSides()
+        {
+            Transform root=districtRoot.transform.Find("Roads and junction visuals");
+            if(root==null)return "CURB SIDE CLOSURE: blocked missing visuals";
+            var tops=new ClosureGrid();var walls=new ClosureGrid();
+            var edges=new Dictionary<(Vector3,Vector3),ClosureEdge>();
+            var outputs=new Dictionary<MeshFilter,ClosureOutput>();
+            foreach(var filter in root.GetComponentsInChildren<MeshFilter>(false))
+            {
+                bool curb=filter.name=="Sidewalks"||filter.name=="SidewalkBase";
+                if(!curb&&filter.name!="Asphalt")continue;
+                var mesh=filter.sharedMesh;var renderer=filter.GetComponent<MeshRenderer>();
+                if(mesh==null||!mesh.isReadable||mesh.subMeshCount!=1||mesh.GetTopology(0)!=MeshTopology.Triangles||
+                    renderer==null||!renderer.enabled||renderer.isPartOfStaticBatch)return "CURB SIDE CLOSURE: blocked unreadable "+filter.name;
+                var v=mesh.vertices;var indices=mesh.GetTriangles(0);
+                float floor=float.PositiveInfinity;
+                for(int i=0;i<v.Length;i++)
+                {
+                    v[i]=filter.transform.TransformPoint(v[i]);
+                    if(!float.IsFinite(v[i].x)||!float.IsFinite(v[i].y)||!float.IsFinite(v[i].z)||
+                        v[i].y<-.205f||v[i].y>.305f)return "CURB SIDE CLOSURE: blocked unsupported height "+filter.transform.parent.name;
+                    floor=Mathf.Min(floor,v[i].y);
+                }
+                if(curb)
+                {
+                    if(Mathf.Abs(floor+.2f)>.005f)return "CURB SIDE CLOSURE: blocked unknown skirt base "+filter.transform.parent.name;
+                    foreach(var attr in mesh.GetVertexAttributes())
+                        if(attr.attribute!=UnityEngine.Rendering.VertexAttribute.Position&&attr.attribute!=UnityEngine.Rendering.VertexAttribute.Normal&&
+                            attr.attribute!=UnityEngine.Rendering.VertexAttribute.Tangent&&attr.attribute!=UnityEngine.Rendering.VertexAttribute.TexCoord0)
+                            return "CURB SIDE CLOSURE: blocked unsupported attributes";
+                    outputs.Add(filter,new ClosureOutput(filter));
+                }
+                for(int i=0;i<indices.Length;i+=3)
+                {
+                    Vector3 a=v[indices[i]],b=v[indices[i+1]],c=v[indices[i+2]];
+                    Vector3 n=Vector3.Cross(b-a,c-a);
+                    if(n.sqrMagnitude<1e-16f)continue;
+                    var face=new ClosureFace{P=new[]{a,b,c},N=n.normalized};
+                    if(n.y>2f*CurbAreaTolerance&&face.N.y>.65f)
+                    {
+                        tops.Add(face);
+                        if(!curb)continue;
+                        if(Mathf.Min(a.y,b.y,c.y)<.10f)return "CURB SIDE CLOSURE: blocked unsupported top";
+                        for(int j=0;j<3;j++)
+                        {
+                            Vector3 p=face.P[j],q=face.P[(j+1)%3];
+                            var key=ClosureLex(p,q)?(p,q):(q,p);
+                            if(edges.TryGetValue(key,out var edge)){edge.Count++;edge.Opposite|=edge.A.Equals(q)&&edge.B.Equals(p);}
+                            else edges.Add(key,new ClosureEdge{A=p,B=q,Filter=filter});
+                        }
+                    }
+                    else if(Mathf.Abs(face.N.y)<.01f)walls.Add(face);
+                }
+            }
+            var nearby=new HashSet<ClosureFace>();var wallNearby=new HashSet<ClosureFace>();
+            var spans=new List<ClosureSpan>();var cuts=new List<double>();
+            int candidates=0,intervals=0,unresolved=0,added=0;double area=0d;
+            foreach(var edge in edges.Values)
+            {
+                if(edge.Count==2&&edge.Opposite)continue;
+                Vector3 a=edge.A,b=edge.B;
+                Vector3 outward=new Vector3(a.z-b.z,0f,b.x-a.x);
+                float len=outward.magnitude;if(len<.002f)continue;outward/=len;
+                candidates++;tops.Query(a,b,nearby);spans.Clear();cuts.Clear();cuts.Add(0d);cuts.Add(1d);
+                foreach(var face in nearby)
+                    for(int side=-1;side<=1;side+=2)
+                    {
+                        double offset=side*.002d;
+                        var p=new CurbPoint(a.x+outward.x*offset,a.z+outward.z*offset);
+                        var q=new CurbPoint(b.x+outward.x*offset,b.z+outward.z*offset);
+                        if(!ClosureClip(face.P,p,q,out double lo,out double hi))continue;
+                        spans.Add(new ClosureSpan{Lo=lo,Hi=hi,Face=face,Outside=side>0});cuts.Add(lo);cuts.Add(hi);
+                    }
+                cuts.Sort();
+                for(int k=1;k<cuts.Count;k++)
+                {
+                    double lo=cuts[k-1],hi=cuts[k];if((hi-lo)*len<.001d)continue;
+                    double mid=(lo+hi)*.5d;
+                    var p=ClosurePoint(a,b,lo);var q=ClosurePoint(a,b,hi);
+                    double highA=a.y+((double)b.y-a.y)*lo,highB=a.y+((double)b.y-a.y)*hi;
+                    double lowA=-.2d,lowB=-.2d;bool hidden=false,unknown=false,inside=false;
+                    foreach(var span in spans)
+                    {
+                        if(mid<span.Lo||mid>span.Hi)continue;
+                        if(!ClosureHeight(span.Face,p,out double y0)||!ClosureHeight(span.Face,q,out double y1)){unknown=true;break;}
+                        if(span.Outside){lowA=Math.Max(lowA,y0);lowB=Math.Max(lowB,y1);}
+                        else
+                        {
+                            inside=true;
+                            if(y0>highA+.003d||y1>highB+.003d){hidden=true;break;}
+                        }
+                    }
+                    if(unknown||!inside){unresolved++;continue;}
+                    if(hidden||highA-lowA<=.003d&&highB-lowB<=.003d)continue;
+                    double ga=highA-lowA,gb=highB-lowB;
+                    if(ga<0d||gb<0d)
+                    {
+                        double t=ga/(ga-gb);
+                        if(ga<0d){lo=lo+(hi-lo)*t;lowA=a.y+((double)b.y-a.y)*lo;}
+                        else{hi=lo+(hi-lo)*t;lowB=a.y+((double)b.y-a.y)*hi;}
+                    }
+                    if((hi-lo)*len<.001d)continue;
+                    intervals++;
+                    if(!EmitClosure(outputs[edge.Filter],walls,wallNearby,a,b,outward,lo,hi,lowA,lowB,ref added,ref area,ref unresolved))
+                        return "CURB SIDE CLOSURE: blocked partition/output budget; no walls applied";
+                }
+            }
+            var replacements=new List<(ClosureOutput output,Mesh mesh)>();
+            try
+            {
+                foreach(var output in outputs.Values)
+                {
+                    if(output.Added==0)continue;
+                    var mesh=new Mesh{name=output.Source.name+" (closed curb sides)"};
+                    replacements.Add((output,mesh));
+                    mesh.SetVertices(output.V);
+                    if(output.Normals)mesh.SetNormals(output.N);
+                    if(output.Tangents)mesh.SetTangents(output.T);
+                    if(output.Tex)mesh.SetUVs(0,output.UV);
+                    mesh.SetTriangles(output.I,0);mesh.RecalculateBounds();
+                }
+            }
+            catch
+            {
+                foreach(var replacement in replacements)ReleaseCurbVisualMesh(replacement.mesh);
+                throw;
+            }
+            foreach(var replacement in replacements)
+            {
+                var output=replacement.output;int old=-1;
+                for(int i=0;i<curbVisualCopies.Count;i++)if(curbVisualCopies[i].filter==output.Filter){old=i;break;}
+                output.Filter.sharedMesh=replacement.mesh;
+                if(old>=0)
+                {
+                    var previous=curbVisualCopies[old];
+                    curbVisualCopies[old]=(output.Filter,previous.original,replacement.mesh);
+                    ReleaseCurbVisualMesh(previous.visual);
+                }
+                else curbVisualCopies.Add((output.Filter,output.Source,replacement.mesh));
+            }
+            return "CURB SIDE CLOSURE: inspected "+outputs.Count+", changed "+replacements.Count+
+                ", edge candidates "+candidates+", exposed intervals "+intervals+", unresolved intervals "+unresolved+
+                ", added faces "+added+", wall area "+area.ToString("F5")+"m2; render only, original top and colliders unchanged";
+        }
+
         [Serializable]
         private sealed class DistrictSurfaceEvidence
         {
@@ -777,7 +1071,7 @@ namespace DeliveryDriver.City
                 throw new InvalidOperationException("Expected a district build scene copy.");
             try
             {
-                bakedCurbVisualSummary = PrepareCurbVisuals() + "\n[ProceduralWorld] " + PrepareCrosswalkVisuals() +
+                bakedCurbVisualSummary = PrepareCurbVisuals() + "\n[ProceduralWorld] " + CloseDistrictCurbSides() + "\n[ProceduralWorld] " + PrepareCrosswalkVisuals() +
                     "\n[ProceduralWorld] " + AuditDistrictCurbColliders();
                 try { ExportDistrictSurfaceEvidence(); }
                 catch (Exception ex) { Debug.LogWarning("[ProceduralWorld] CURB GEOMETRY EVIDENCE unavailable: " + ex.Message); }
