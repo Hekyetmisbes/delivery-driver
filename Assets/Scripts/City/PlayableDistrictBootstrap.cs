@@ -66,53 +66,74 @@ namespace DeliveryDriver.City
             return high - low <= CurbPlaneTolerance;
         }
 
-        private static List<Vector3> CurbHalfPlane(List<Vector3> polygon, Vector3 a, Vector3 b, float sign, bool inside)
+        // Keep clipping coordinates in double precision until final mesh emission.
+        // Do not discard small positive pieces while partitioning.
+        private readonly struct CurbPoint
         {
-            var result = new List<Vector3>(polygon.Count + 1);
+            public readonly double X, Z;
+            public CurbPoint(double x, double z) { X = x; Z = z; }
+            public CurbPoint(Vector3 p) : this(p.x, p.z) { }
+        }
+
+        private static double CurbCross(CurbPoint a, CurbPoint b, CurbPoint p) =>
+            (b.X-a.X)*(p.Z-a.Z) - (b.Z-a.Z)*(p.X-a.X);
+
+        private static double CurbArea(List<CurbPoint> polygon)
+        {
+            double area = 0d;
+            for (int i=1; i+1<polygon.Count; i++)
+                area += CurbCross(polygon[0], polygon[i], polygon[i+1]);
+            return Math.Abs(area)*.5d;
+        }
+
+        private static List<CurbPoint> CurbHalfPlane(List<CurbPoint> polygon, CurbPoint a,
+            CurbPoint b, double sign, bool inside)
+        {
+            var result = new List<CurbPoint>(polygon.Count+1);
             if (polygon.Count == 0) return result;
-            Vector3 prev = polygon[polygon.Count-1];
-            float dp = sign * CurbCross(a,b,prev);
-            bool prevKeep = inside ? dp >= 0f : dp <= 0f;
-            foreach (Vector3 next in polygon)
+            CurbPoint prev = polygon[polygon.Count-1];
+            double dp = sign*CurbCross(a,b,prev);
+            bool prevKeep = inside ? dp >= 0d : dp <= 0d;
+            foreach (CurbPoint next in polygon)
             {
-                float dn = sign * CurbCross(a,b,next);
-                bool nextKeep = inside ? dn >= 0f : dn <= 0f;
+                double dn = sign*CurbCross(a,b,next);
+                bool nextKeep = inside ? dn >= 0d : dn <= 0d;
                 if (prevKeep != nextKeep)
-                    result.Add(Vector3.LerpUnclamped(prev,next,dp/(dp-dn)));
+                {
+                    double t = dp/(dp-dn);
+                    result.Add(new CurbPoint(prev.X+(next.X-prev.X)*t, prev.Z+(next.Z-prev.Z)*t));
+                }
                 if (nextKeep) result.Add(next);
-                prev = next;
-                dp = dn;
-                prevKeep = nextKeep;
+                prev = next; dp = dn; prevKeep = nextKeep;
             }
             return result;
         }
 
-        // Partition by the three mask edges. Outside pieces are disjoint;
-        // the final inside polygon is the only removed area.
-        private static bool SubtractCurbMask(List<Vector3> polygon, Vector3[] mask,
-            List<List<Vector3>> output, out float removed)
+        private static bool SubtractCurbMask(List<CurbPoint> polygon, Vector3[] mask,
+            List<List<CurbPoint>> output, out double removed, out double error)
         {
-            removed = 0f;
-            float sign = Mathf.Sign(CurbCross(mask[0],mask[1],mask[2]));
+            removed = error = 0d;
+            var a = new CurbPoint(mask[0]);
+            var b = new CurbPoint(mask[1]);
+            var c = new CurbPoint(mask[2]);
+            double cross = CurbCross(a,b,c);
+            if (Math.Abs(cross) <= 1e-12) { output.Add(polygon); return true; }
+            double sign = Math.Sign(cross);
+            var edges = new[] {a,b,c};
             var pending = polygon;
-            var outside = new List<List<Vector3>>(3);
-            for (int i = 0; i < 3 && pending.Count >= 3; i++)
+            var outside = new List<List<CurbPoint>>(3);
+            for (int i=0; i<3 && pending.Count>=3; i++)
             {
-                Vector3 a = mask[i], b = mask[(i+1)%3];
-                var fragment = CurbHalfPlane(pending,a,b,sign,false);
-                if (fragment.Count >= 3 && CurbArea(fragment) > CurbAreaTolerance) outside.Add(fragment);
-                pending = CurbHalfPlane(pending,a,b,sign,true);
+                var fragment = CurbHalfPlane(pending,edges[i],edges[(i+1)%3],sign,false);
+                if (fragment.Count>=3 && CurbArea(fragment)>0d) outside.Add(fragment);
+                pending = CurbHalfPlane(pending,edges[i],edges[(i+1)%3],sign,true);
             }
             removed = CurbArea(pending);
-            if (removed <= CurbAreaTolerance)
-            {
-                output.Add(polygon);
-                removed = 0f;
-                return true;
-            }
-            float retained = 0f;
+            if (removed <= 1e-12) { output.Add(polygon); removed=0d; return true; }
+            double retained = 0d;
             foreach (var piece in outside) retained += CurbArea(piece);
-            if (Mathf.Abs(CurbArea(polygon) - retained - removed) > .0001f) return false;
+            error = Math.Abs(CurbArea(polygon)-retained-removed);
+            if (double.IsNaN(error) || double.IsInfinity(error) || error > .0001d) return false;
             output.AddRange(outside);
             return true;
         }
@@ -230,8 +251,9 @@ namespace DeliveryDriver.City
                     tris.Add(ia); tris.Add(ib); tris.Add(ic);
                     continue;
                 }
-                var fragments = new List<List<Vector3>> { new List<Vector3> {a,b,c} };
-                float cut = 0f;
+                var pa = new CurbPoint(a); var pb = new CurbPoint(b); var pc = new CurbPoint(c);
+                var fragments = new List<List<CurbPoint>> { new List<CurbPoint> {pa,pb,pc} };
+                double cut = 0d;
                 foreach (var mask in masks)
                 {
                     if (!SameCurbPlane(a,b,c,mask) || fragments.Count == 0) continue;
@@ -239,10 +261,11 @@ namespace DeliveryDriver.City
                         Mathf.Min(a.x,b.x,c.x) > Mathf.Max(mask[0].x,mask[1].x,mask[2].x) ||
                         Mathf.Max(a.z,b.z,c.z) < Mathf.Min(mask[0].z,mask[1].z,mask[2].z) ||
                         Mathf.Min(a.z,b.z,c.z) > Mathf.Max(mask[0].z,mask[1].z,mask[2].z)) continue;
-                    var next = new List<List<Vector3>>();
+                    var next = new List<List<CurbPoint>>();
                     foreach (var poly in fragments)
                     {
-                        if (!SubtractCurbMask(poly,mask,next,out float area)) { reason = "area conservation guard"; return false; }
+                        if (!SubtractCurbMask(poly,mask,next,out double area,out double error))
+                        { reason = "area conservation guard error " + error.ToString("G9"); return false; }
                         cut += area;
                     }
                     if (next.Count > 128) { reason = "fragment budget"; return false; }
@@ -257,15 +280,16 @@ namespace DeliveryDriver.City
                     tris.Add(ia); tris.Add(ib); tris.Add(ic);
                     continue;
                 }
-                removed += cut;
-                float denominator = CurbCross(a,b,c);
+                removed += (float)cut;
+                double denominator = CurbCross(pa,pb,pc);
+                double emittedArea = 0d;
                 foreach (var poly in fragments)
                 {
                     int start = vertices.Count;
-                    foreach (Vector3 p in poly)
+                    foreach (CurbPoint p in poly)
                     {
-                        float wb = CurbCross(a,p,c)/denominator;
-                        float wc = CurbCross(a,b,p)/denominator;
+                        float wb = (float)(CurbCross(pa,p,pc)/denominator);
+                        float wc = (float)(CurbCross(pa,pb,p)/denominator);
                         float wa = 1f-wb-wc;
                         vertices.Add(original[ia]*wa+original[ib]*wb+original[ic]*wc);
                         if (normals.Length == original.Length)
@@ -280,11 +304,23 @@ namespace DeliveryDriver.City
                     }
                     for (int k=1;k+1<poly.Count;k++)
                     {
-                        if (Mathf.Abs(CurbCross(poly[0],poly[k],poly[k+1])) <= 2f*CurbAreaTolerance) continue;
+                        double planned = CurbCross(poly[0],poly[k],poly[k+1]);
+                        if (Math.Abs(planned) <= 1e-12) continue;
+                        Vector3 va = corner.transform.TransformPoint(vertices[start])-origin;
+                        Vector3 vb = corner.transform.TransformPoint(vertices[start+k])-origin;
+                        Vector3 vc = corner.transform.TransformPoint(vertices[start+k+1])-origin;
+                        double actual = CurbCross(new CurbPoint(va),new CurbPoint(vb),new CurbPoint(vc));
+                        if (actual*denominator <= 0d) continue; // collapsed or flipped numerical sliver
+                        emittedArea += Math.Abs(actual)*.5d;
                         tris.Add(start); tris.Add(start+k); tris.Add(start+k+1);
                     }
                     if (vertices.Count > 60000) { reason = "output vertex budget"; return false; }
                 }
+                double emissionError = Math.Abs(Math.Abs(denominator)*.5d-cut-emittedArea);
+                // Float vertex storage has a finite resolution at this world position.
+                // Keep the original mesh rather than commit a visibly lost patch.
+                if (double.IsNaN(emissionError) || double.IsInfinity(emissionError) || emissionError > .001d)
+                { reason = "emitted triangle area guard error " + emissionError.ToString("G9"); return false; }
             }
             if (removed <= CurbAreaTolerance) { removed = 0f; return true; }
 
