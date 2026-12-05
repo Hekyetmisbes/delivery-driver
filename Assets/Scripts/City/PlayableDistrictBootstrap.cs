@@ -177,6 +177,7 @@ namespace DeliveryDriver.City
             int inspected = 0, unreadable = 0, total = 0, tiny = 0, slivers = 0, duplicate = 0, invalid = 0;
             int candidateCount = 0, evidenceCount = 0;
             var details = new List<string>();
+            var faceEvidence = new List<string>();
             foreach (var collider in visuals.GetComponentsInChildren<MeshCollider>(false))
             {
                 if (!collider.enabled || collider.isTrigger ||
@@ -185,6 +186,7 @@ namespace DeliveryDriver.City
                 Mesh mesh = collider.sharedMesh;
                 if (mesh == null || (!mesh.isReadable && Application.isPlaying)) { unreadable++; continue; }
                 int localTiny = 0, localSliver = 0, localDuplicate = 0, localInvalid = 0;
+                int localEvidence = 0;
                 try
                 {
                     Vector3[] v = mesh.vertices;
@@ -223,16 +225,17 @@ namespace DeliveryDriver.City
                                 // Preserve exact face identity and mesh-local
                                 // coordinates for later independent geometry
                                 // review. This is bounded evidence, not a fix.
-                                if (evidenceCount < 32)
+                                if (evidenceCount < 32 && localEvidence < 3)
                                 {
                                     evidenceCount++;
-                                    details.Add(collider.transform.parent.name + "/" + collider.name +
+                                    localEvidence++;
+                                    faceEvidence.Add(collider.transform.parent.name + "/" + collider.name +
                                         " mesh " + mesh.name + " sub " + sub + " face " + (i/3) +
                                         " indices " + a + "," + b + "," + c +
                                         " tiny/sliver/duplicate " + isTiny + "/" + isSliver + "/" + isDuplicate +
                                         " edge min/max " + shortest.ToString("G9") + "/" + longest.ToString("G9") +
                                         " area " + area.ToString("G9") +
-                                        " local " + v[a].ToString("F7") + "/" + v[b].ToString("F7") + "/" + v[c].ToString("F7") +
+                                        " local " + v[a].ToString("G9") + "/" + v[b].ToString("G9") + "/" + v[c].ToString("G9") +
                                         " world " + collider.transform.TransformPoint(v[a]).ToString("F6") + "/" +
                                         collider.transform.TransformPoint(v[b]).ToString("F6") + "/" +
                                         collider.transform.TransformPoint(v[c]).ToString("F6") +
@@ -252,7 +255,9 @@ namespace DeliveryDriver.City
             return "CURB PHYSICS AUDIT: colliders " + inspected + ", unreadable " + unreadable + ", triangles " + total +
                 ", tiny/sliver/duplicate/invalid " + tiny + "/" + slivers + "/" + duplicate + "/" + invalid +
                 "; candidate faces " + candidateCount + ", detailed " + evidenceCount +
-                "; no collider changes; " + string.Join("; ", details);
+                " (max 3 per collider, 32 total); no collider changes; " + string.Join("; ", details) +
+                (faceEvidence.Count == 0 ? "" : "\n[ProceduralWorld] CURB FACE: " +
+                    string.Join("\n[ProceduralWorld] CURB FACE: ",faceEvidence));
         }
 
         private string PrepareCurbVisuals()
