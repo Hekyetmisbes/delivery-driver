@@ -933,6 +933,10 @@ namespace TrafficSystem
         private bool previewWasEmergency;
         private string previewLastBrakeReason;
         private float previewLastBrakeTime, previewLastBrakeSpeed;
+        private bool previewWasFullBrake;
+        private int previewFullBrakeStarts;
+        private string previewLastFullBrakeReason;
+        private float previewLastFullBrakeTime;
 
         // Forward-only directed connector; planning is not ownership.
         private sealed class PreviewConnector
@@ -1353,6 +1357,7 @@ namespace TrafficSystem
                 ", last neighbour assessment " + (previewNeighbourAssessment ?? "none") +
                 " gap/budget " + previewNeighbourGap.ToString("F2") + "/" + previewNeighbourBudget.ToString("F2") + "m" +
                 ", rear-responsibility hits " + previewRearResponsibilityHits +
+                ", full brake starts " + previewFullBrakeStarts + " last " + (previewLastFullBrakeReason ?? "none") +
                 ", emergency starts " + previewBrakeStarts + ", last brake " + (previewLastBrakeReason ?? "none") +
                 " at " + previewLastBrakeTime.ToString("F2") + "s speed " + previewLastBrakeSpeed.ToString("F1") + "km/h" +
                 ", side-limited steps/cap " + previewLimitedSideSteps + "/" + previewNeighbourSpeedCap.ToString("F1") + "km/h" +
@@ -1453,7 +1458,10 @@ namespace TrafficSystem
             previewArrivalGapBlocks = 0;
             previewLimitedSideSteps = 0;
             previewRearResponsibilityHits = previewBrakeStarts = 0;
-            previewWasEmergency = false;
+            previewWasEmergency = previewWasFullBrake = false;
+            previewFullBrakeStarts = 0;
+            previewLastFullBrakeReason = null;
+            previewLastFullBrakeTime = 0f;
             previewLastBrakeReason = null;
             previewLastBrakeTime = previewLastBrakeSpeed = 0f;
             previewNeighbourSpeedCap = PreviewCruiseKmh;
@@ -1496,6 +1504,8 @@ namespace TrafficSystem
                     "; relative " + relative.ToString("F2") + "m/s; road " + (currentRoad != null ? currentRoad.name : "none") +
                     "; owner " + (currentIntersectionReserved != null ? currentIntersectionReserved.name : "none") +
                     "; yielding " + isWaitingAtIntersection + "; terminal " + isWaitingForTurnaround +
+                    "; last full brake " + (previewLastFullBrakeReason ?? "none") + " age " +
+                    (Time.time - previewLastFullBrakeTime).ToString("F2") + "s" +
                     "; last emergency " + (previewLastBrakeReason ?? "none") + " age " +
                     (Time.time - previewLastBrakeTime).ToString("F2") + "s speed " + previewLastBrakeSpeed.ToString("F1") +
                     "; command " + previewCommand.ToString("F1") + "; relative local " +
@@ -1602,7 +1612,7 @@ namespace TrafficSystem
         private bool PreviewRearResponsibility(JunctionFootprint own, Vector2 root, Vector2 heading, Vector2 velocity,
             JunctionFootprint foreign, Vector2 otherRoot, Vector2 otherHeading, Rigidbody other)
         {
-            if (currentIntersectionReserved != null || previewConnectorTracking || previewConnectorGranted ||
+            if (other.isKinematic || currentIntersectionReserved != null || previewConnectorTracking || previewConnectorGranted ||
                 reservationExitRoad != null || Mathf.Abs(currentSteerAngle) > 8f ||
                 Vector2.Dot(heading, otherHeading) < .90f ||
                 FootprintSeparation(own, root, heading, 0f, foreign, otherRoot, otherHeading) <= 0f) return false;
@@ -1617,6 +1627,10 @@ namespace TrafficSystem
             float otherForward = Vector2.Dot(foreignVelocity, heading);
             float closing = otherForward - ownForward;
             if (!(rearGap > 0f) || ownForward < -.1f || otherForward < 0f || closing <= .1f) return false;
+            // A lateral crossing approach is not a following vehicle even
+            // if its nose happens to start behind the rear bumper.
+            if (Mathf.Abs(Vector2.Dot(foreignVelocity,right)) > Mathf.Max(.5f,otherForward*.25f) ||
+                Mathf.Abs(Vector2.Dot(velocity,right)) > Mathf.Max(.5f,ownForward*.25f)) return false;
             // At the first possible longitudinal encounter, both headings
             // must still be forward aligned. Real turning/crossing paths
             // retain the collision brake. No exemption for future contacts
@@ -2324,6 +2338,21 @@ namespace TrafficSystem
             {
                 targetBrake = braking * 0.3f;
                 targetMotor = 0f;
+            }
+
+            if (districtPreviewGuard)
+            {
+                bool fullBrake = targetBrake >= braking;
+                if (fullBrake && !previewWasFullBrake)
+                {
+                    previewFullBrakeStarts++;
+                    previewLastFullBrakeTime = Time.time;
+                    previewLastFullBrakeReason = emergencyStop ? previewLastBrakeReason :
+                        rawObstacleAhead ? "sensor speed cap:" + (previewSensor ?? "unknown") :
+                        following ? "following speed cap" : previewNeighbourSpeedCap < PreviewCruiseKmh ? "side speed cap" :
+                        yieldForIntersection || terminalHold ? "junction speed cap" : "speed control";
+                }
+                previewWasFullBrake = fullBrake;
             }
 
             // Smoothly ramp torque to prevent skidding
