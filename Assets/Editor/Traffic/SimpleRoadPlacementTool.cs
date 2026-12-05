@@ -5600,15 +5600,15 @@ namespace DeliveryDriver.EditorTools
                 ((double)b.x-a.x)*((double)c.z-a.z);
         }
 
+        private static double BatchParamCross(Vector2 a, Vector2 b, Vector2 c) =>
+            ((double)b.x-a.x)*((double)c.y-a.y) -
+            ((double)b.y-a.y)*((double)c.x-a.x);
+
         private static double BatchParamArea(List<BatchMarkingVertex> polygon)
         {
             double area = 0;
             for (int i = 1; i + 1 < polygon.Count; i++)
-            {
-                Vector2 a = polygon[0].Param, b = polygon[i].Param, c = polygon[i+1].Param;
-                area += ((double)b.x-a.x)*((double)c.y-a.y) -
-                    ((double)b.y-a.y)*((double)c.x-a.x);
-            }
+                area += BatchParamCross(polygon[0].Param,polygon[i].Param,polygon[i+1].Param);
             return System.Math.Abs(area) * .5;
         }
 
@@ -5780,9 +5780,11 @@ namespace DeliveryDriver.EditorTools
 
                 int previousVertices = vertices.Count, previousTriangles = triangles.Count;
                 float height = Mathf.Max(crosswalkYOffset,laneMarkingYOffset+.012f);
+                bool emissionValid = true;
                 for (int i = 0; i < count; i++)
                 {
                     float from = stripeStart+i*pitch;
+                    double emittedParamArea = 0;
                     foreach (var p in band)
                     {
                         var paint = ClipBatchMarking(p,true,from,true);
@@ -5791,9 +5793,12 @@ namespace DeliveryDriver.EditorTools
                         for (int j = 1; j+1 < paint.Count; j++)
                         {
                             if (!(BatchUpArea(paint[0].Position,paint[j].Position,paint[j+1].Position)>1e-8)) continue;
+                            emittedParamArea += System.Math.Abs(BatchParamCross(
+                                paint[0].Param,paint[j].Param,paint[j+1].Param))*.5;
                             int index = vertices.Count;
-                            foreach (int n in new[] {0,j,j+1})
+                            for (int k = 0; k < 3; k++)
                             {
+                                int n = k == 0 ? 0 : k == 1 ? j : j+1;
                                 var v = paint[n];
                                 vertices.Add(v.Position + Vector3.up*height);
                                 uvs.Add(new Vector2((v.Param.x-from)/stripe,(v.Param.y-start)/length));
@@ -5801,11 +5806,17 @@ namespace DeliveryDriver.EditorTools
                             triangles.Add(index); triangles.Add(index+1); triangles.Add(index+2);
                         }
                     }
+                    if (System.Math.Abs(emittedParamArea-(double)stripe*length) > .001)
+                    {
+                        emissionValid = false;
+                        break;
+                    }
                 }
-                if (triangles.Count == previousTriangles)
+                if (!emissionValid || triangles.Count == previousTriangles)
                 {
                     vertices.RemoveRange(previousVertices,vertices.Count-previousVertices);
                     uvs.RemoveRange(previousVertices,uvs.Count-previousVertices);
+                    triangles.RemoveRange(previousTriangles,triangles.Count-previousTriangles);
                     continue;
                 }
                 accepted.AddRange(band);
