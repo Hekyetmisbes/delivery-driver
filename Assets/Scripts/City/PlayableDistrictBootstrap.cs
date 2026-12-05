@@ -694,13 +694,16 @@ namespace DeliveryDriver.City
         {
             public Vector3[] P;
             public Vector3 N;
+            public int Id;
         }
         private sealed class ClosureGrid
         {
             private readonly Dictionary<Vector2Int,List<ClosureFace>> cells=new Dictionary<Vector2Int,List<ClosureFace>>();
+            private int nextId;
             private static int Cell(float x)=>Mathf.FloorToInt(x/4f);
             public void Add(ClosureFace face)
             {
+                face.Id=nextId++;
                 var p=face.P;
                 for(int x=Cell(Mathf.Min(p[0].x,p[1].x,p[2].x));x<=Cell(Mathf.Max(p[0].x,p[1].x,p[2].x));x++)
                     for(int z=Cell(Mathf.Min(p[0].z,p[1].z,p[2].z));z<=Cell(Mathf.Max(p[0].z,p[1].z,p[2].z));z++)
@@ -789,7 +792,9 @@ namespace DeliveryDriver.City
             var pieces=new List<List<CurbPoint>>{poly};
             walls.Query(a,b,nearby);
             Vector3 dir=new Vector3((b.x-a.x)/(float)length,0f,(b.z-a.z)/(float)length);
-            foreach(var wall in nearby)
+            var orderedWalls=new List<ClosureFace>(nearby);
+            orderedWalls.Sort((x,y)=>x.Id.CompareTo(y.Id));
+            foreach(var wall in orderedWalls)
             {
                 if(Vector3.Dot(wall.N,outward)<=.95f)continue;
                 var mask=new Vector3[3];bool coplanar=true;
@@ -810,8 +815,12 @@ namespace DeliveryDriver.City
             var tr=output.Filter.transform;
             Vector3 normal=tr.localToWorldMatrix.transpose.MultiplyVector(outward).normalized;
             Vector3 tangent=tr.InverseTransformVector(dir).normalized;
+            int startV=output.V.Count,startI=output.I.Count,startN=output.N.Count,startT=output.T.Count,startUV=output.UV.Count;
+            double planned=0d,emitted=0d;
+            var pendingWalls=new List<ClosureFace>();
             foreach(var piece in pieces)
             {
+                planned+=CurbArea(piece);
                 if(CurbArea(piece)<.000001d)continue;
                 for(int i=1;i+1<piece.Count;i++)
                 {
@@ -822,17 +831,27 @@ namespace DeliveryDriver.City
                     Vector3 cross=Vector3.Cross(w1-w0,w2-w0);
                     if(Vector3.Dot(cross,outward)<0f){var w=w1;w1=w2;w2=w;var q=p1;p1=p2;p2=q;cross=-cross;}
                     if(Vector3.Dot(cross,outward)<=.000002f){unresolved++;continue;}
-                    if(output.V.Count+3>60000||added>=30000)return false;
+                    if(output.V.Count+3>60000||added+pendingWalls.Count>=30000)return false;
                     int index=output.V.Count;
                     output.V.Add(tr.InverseTransformPoint(w0));output.V.Add(tr.InverseTransformPoint(w1));output.V.Add(tr.InverseTransformPoint(w2));
                     if(output.Normals)for(int j=0;j<3;j++)output.N.Add(normal);
                     if(output.Tangents)for(int j=0;j<3;j++)output.T.Add(new Vector4(tangent.x,tangent.y,tangent.z,1f));
                     if(output.Tex){output.UV.Add(new Vector2((float)p0.X,(float)p0.Z));output.UV.Add(new Vector2((float)p1.X,(float)p1.Z));output.UV.Add(new Vector2((float)p2.X,(float)p2.Z));}
                     output.I.Add(index);output.I.Add(index+1);output.I.Add(index+2);
-                    walls.Add(new ClosureFace{P=new[]{w0,w1,w2},N=outward});
-                    output.Added++;added++;area+=cross.magnitude*.5d;
+                    pendingWalls.Add(new ClosureFace{P=new[]{w0,w1,w2},N=outward});
+                    emitted+=Vector3.Dot(cross,outward)*.5d;
                 }
             }
+            // Reject only this interval if float emission lost material.
+            // Pending masks are not published until its area is verified.
+            if(Math.Abs(planned-emitted)>.0001d+planned*.001d)
+            {
+                output.V.RemoveRange(startV,output.V.Count-startV);output.I.RemoveRange(startI,output.I.Count-startI);
+                output.N.RemoveRange(startN,output.N.Count-startN);output.T.RemoveRange(startT,output.T.Count-startT);
+                output.UV.RemoveRange(startUV,output.UV.Count-startUV);unresolved++;return true;
+            }
+            foreach(var wall in pendingWalls)walls.Add(wall);
+            output.Added+=pendingWalls.Count;added+=pendingWalls.Count;area+=emitted;
             return true;
         }
 
@@ -893,7 +912,9 @@ namespace DeliveryDriver.City
             var nearby=new HashSet<ClosureFace>();var wallNearby=new HashSet<ClosureFace>();
             var spans=new List<ClosureSpan>();var cuts=new List<double>();
             int candidates=0,intervals=0,unresolved=0,added=0;double area=0d;
-            foreach(var edge in edges.Values)
+            var orderedEdges=new List<ClosureEdge>(edges.Values);
+            orderedEdges.Sort((x,y)=>ClosureLex(x.A,y.A)?-1:ClosureLex(y.A,x.A)?1:ClosureLex(x.B,y.B)?-1:ClosureLex(y.B,x.B)?1:0);
+            foreach(var edge in orderedEdges)
             {
                 if(edge.Count==2&&edge.Opposite)continue;
                 Vector3 a=edge.A,b=edge.B;
@@ -976,9 +997,13 @@ namespace DeliveryDriver.City
                 }
                 else curbVisualCopies.Add((output.Filter,output.Source,replacement.mesh));
             }
+            var details=new List<string>();
+            foreach(var output in outputs.Values)
+                if(output.Added>0)details.Add(output.Filter.transform.parent.name+"="+output.Added);
             return "CURB SIDE CLOSURE: inspected "+outputs.Count+", changed "+replacements.Count+
                 ", edge candidates "+candidates+", exposed intervals "+intervals+", unresolved intervals "+unresolved+
-                ", added faces "+added+", wall area "+area.ToString("F5")+"m2; render only, original top and colliders unchanged";
+                ", added faces "+added+", wall area "+area.ToString("F5")+"m2; render only, original top and colliders unchanged"+
+                "\n[ProceduralWorld] CURB SIDE DETAILS: "+string.Join("; ",details);
         }
 
         [Serializable]
