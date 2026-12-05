@@ -927,6 +927,8 @@ namespace TrafficSystem
         private float previewFollowGap, previewFollowSpeed, previewFollowClosing, previewFollowDesired, previewFollowCap;
         private int previewFollowSteps, previewFollowComfortSteps, previewFollowEmergencySteps;
         private int previewArrivalGapBlocks;
+        private float previewNeighbourSpeedCap = PreviewCruiseKmh;
+        private int previewLimitedSideSteps;
 
         // Forward-only directed connector; planning is not ownership.
         private sealed class PreviewConnector
@@ -1346,6 +1348,7 @@ namespace TrafficSystem
                 ", lane perception clear side/rear hits " + previewClearSideHits + "/" + previewClearRearHits +
                 ", last neighbour assessment " + (previewNeighbourAssessment ?? "none") +
                 " gap/budget " + previewNeighbourGap.ToString("F2") + "/" + previewNeighbourBudget.ToString("F2") + "m" +
+                ", side-limited steps/cap " + previewLimitedSideSteps + "/" + previewNeighbourSpeedCap.ToString("F1") + "km/h" +
                 ", clear road comfort steps " + previewRoadCruiseSamples +
                 ", following steps/comfort/emergency " + previewFollowSteps + "/" + previewFollowComfortSteps + "/" + previewFollowEmergencySteps +
                 ", lead " + BodyName(previewFollowBody) + " gap/desired " + previewFollowGap.ToString("F2") + "/" + previewFollowDesired.ToString("F2") + "m" +
@@ -1441,6 +1444,8 @@ namespace TrafficSystem
             ResetPreviewFollowing();
             previewFollowSteps = previewFollowComfortSteps = previewFollowEmergencySteps = 0;
             previewArrivalGapBlocks = 0;
+            previewLimitedSideSteps = 0;
+            previewNeighbourSpeedCap = PreviewCruiseKmh;
             previewConnectorRejects = previewConnectorCompleted = 0;
             previewEarlyCheckSteps = previewOpposingLaneClearSteps = 0;
             previewDynamicPoseRetries = 0;
@@ -2013,6 +2018,11 @@ namespace TrafficSystem
             bool rawObstacleAhead = CheckObstaclesAhead(targetPosition, junctionOutgoingRoad, out float closestDist, out Rigidbody leadVehicleRb);
             bool following = districtPreviewGuard && previewFollowBody != null;
             bool obstacleAhead = rawObstacleAhead || following;
+            if (districtPreviewGuard && previewNeighbourSpeedCap < PreviewCruiseKmh)
+            {
+                commandedSpeed = Mathf.Min(commandedSpeed, previewNeighbourSpeedCap);
+                previewLimitedSideSteps++;
+            }
             if (following)
                 ApplyPreviewFollowing(actualSpeed, ref commandedSpeed, ref emergencyStop);
             if (rawObstacleAhead)
@@ -2194,6 +2204,7 @@ namespace TrafficSystem
                 distanceRemaining > 22f && localTarget.z > 5f && absAngle < 4f &&
                 commandedSpeed >= PreviewCruiseKmh - .01f && speedDiff >= -1.5f;
             bool smoothFollowing = following && !rawObstacleAhead && !emergencyStop &&
+                previewNeighbourSpeedCap >= PreviewCruiseKmh &&
                 !crossApproachSensorFiltered && !yieldForIntersection && !terminalHold &&
                 currentIntersectionReserved == null && queuedIntersection == null &&
                 !previewConnectorTracking && !previewConnectorGranted && reservationExitRoad == null &&
@@ -2273,6 +2284,7 @@ namespace TrafficSystem
                 previewObstacle = null;
                 previewObstacleDistance = 0f;
                 ResetPreviewFollowing();
+                previewNeighbourSpeedCap = PreviewCruiseKmh;
             }
 #if UNITY_EDITOR
             editorObstacleSensor = null;
@@ -2341,7 +2353,7 @@ namespace TrafficSystem
 
                     if (shouldYield)
                     {
-                        string classification = otherIsPlayer ? "player" : "overlap buffer saturated";
+                        string classification = otherIsPlayer ? "player" : "unresolved flank conflict";
                         if (overlapCount < obstacleOverlapBuffer.Length && !otherIsPlayer &&
                             IsClearStoppedCrossApproach(otherRb, targetPosition, junctionOutgoingRoad, false, out classification))
                         {
@@ -2533,6 +2545,34 @@ namespace TrafficSystem
                 previewClearSideHits++;
                 previewNeighbourAssessment = "separate lateral corridor";
                 return true;
+            }
+
+            // Full cruise may not fit beside another same-direction vehicle,
+            // while a shorter, slower stopping envelope still fits. Try
+            // bounded caps only from near-creep speed, never shrink the
+            // physical clearance margin or ignore actual speed/yaw.
+            if (gap > JunctionFootprintMargin && Vector2.Dot(heading, otherHeading) > .98f &&
+                Vector2.Dot(foreignVelocity, heading) >= 0f && ownVelocity.magnitude <= 10f / 3.6f)
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    float cap = i == 0 ? 10f : i == 1 ? 6f : 4f;
+                    float limitedSpeed = Mathf.Max(ownVelocity.magnitude, (cap + 1.5f) / 3.6f);
+                    float limitedHorizon = Mathf.Max(2f, PreviewReaction + limitedSpeed / PreviewDeceleration);
+                    if (limitedSpeed * limitedHorizon + lookAheadDistance > previewRemaining) continue;
+                    float limitedYaw = Mathf.Max(rb.angularVelocity.magnitude,
+                        limitedSpeed * Mathf.Tan(steer * Mathf.Deg2Rad) / wheelbase);
+                    float limitedBudget = Mathf.Max(0f, signedClosing) * limitedHorizon +
+                        .5f * limitedHorizon * limitedHorizon *
+                        (limitedSpeed * limitedYaw + foreignVelocity.magnitude * foreignYaw) +
+                        limitedHorizon * (own.Radius * limitedYaw + foreign.Radius * foreignYaw);
+                    if (!(gap - limitedBudget > JunctionFootprintMargin)) continue;
+                    previewNeighbourSpeedCap = Mathf.Min(previewNeighbourSpeedCap, cap);
+                    previewClearSideHits++;
+                    previewNeighbourAssessment = "separate lateral corridor at limited speed";
+                    previewNeighbourBudget = limitedBudget;
+                    return true;
+                }
             }
 
             // A genuinely rear-only, aligned follower is responsible for its
