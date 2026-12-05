@@ -945,7 +945,7 @@ namespace TrafficSystem
             public SplineRoad Incoming, Outgoing;
             public RoadIntersection Node;
             public bool Forward;
-            public float StartRemaining, Wheelbase, RearX, RearZ, MaxCurvature;
+            public float StartRemaining, EndStation, Wheelbase, RearX, RearZ, MaxCurvature;
             public Vector3 Heading;
             public Vector3[] Rear, Tangent;
             public NpcTurnaroundClearance Clearance;
@@ -1047,7 +1047,7 @@ namespace TrafficSystem
                 tangents[i] = v / speed;
             }
             c = new PreviewConnector { Incoming = currentRoad, Outgoing = outgoing, Node = node, Forward = forward,
-                StartRemaining = startRemaining, Wheelbase = clearance.Wheelbase, RearX = clearance.RearX,
+                StartRemaining = startRemaining, EndStation = endStation, Wheelbase = clearance.Wheelbase, RearX = clearance.RearX,
                 RearZ = clearance.RearZ, Heading = ah, Rear = points, Tangent = tangents, Clearance = clearance,
                 MaxCurvature = peakCurvature };
             return true;
@@ -1269,12 +1269,12 @@ namespace TrafficSystem
                     // The actual body must still be close to its planned
                     // path. If tracking has deviated, no concurrent grant.
                     int nearest=Mathf.Clamp(c.Progress,0,c.Rear.Length-1);
-                    if ((Planar(rb.position)-PreviewConnectorRootAt(c,nearest)).sqrMagnitude>.75f*.75f ||
-                        Vector2.Dot(actual,Planar(c.Tangent[nearest]))<.98f) return false;
+                    if ((Planar(rb.position)-PreviewConnectorRootAt(c,nearest)).sqrMagnitude>.5f*.5f ||
+                        Vector2.Dot(actual,Planar(c.Tangent[nearest]))<.998f) return false;
                 }
                 for (int i=0;i<c.Rear.Length;i++)
                     path.Add(new PreviewReservationPose(PreviewConnectorRootAt(c,i),Planar(c.Tangent[i])));
-                exit=c.Outgoing;forward=c.Forward;start=0f;
+                exit=c.Outgoing;forward=c.Forward;start=c.EndStation;
             }
             else
             {
