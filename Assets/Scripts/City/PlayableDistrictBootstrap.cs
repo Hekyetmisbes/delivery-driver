@@ -175,6 +175,7 @@ namespace DeliveryDriver.City
             Transform visuals = districtRoot != null ? districtRoot.transform.Find("Roads and junction visuals") : null;
             if (visuals == null) return "CURB PHYSICS AUDIT: no road visuals";
             int inspected = 0, unreadable = 0, total = 0, tiny = 0, slivers = 0, duplicate = 0, invalid = 0;
+            int candidateCount = 0, evidenceCount = 0;
             var details = new List<string>();
             foreach (var collider in visuals.GetComponentsInChildren<MeshCollider>(false))
             {
@@ -206,13 +207,38 @@ namespace DeliveryDriver.City
                             float longest=Mathf.Max(ab.magnitude,ac.magnitude,bc.magnitude);
                             if (!float.IsFinite(area) || !float.IsFinite(shortest) || !float.IsFinite(longest))
                             { localInvalid++; continue; }
-                            if (area<=1e-9f) localTiny++;
+                            bool isTiny = area<=1e-9f;
                             // Match the earlier recorded curb-sliver scale,
                             // but report only: no physical repair inferred.
-                            if (longest>=.3f && shortest<=.0002f && area<=.00005f &&
-                                shortest/longest<=.001f) localSliver++;
+                            bool isSliver = longest>=.3f && shortest<=.0002f && area<=.00005f &&
+                                shortest/longest<=.001f;
+                            if (isTiny) localTiny++;
+                            if (isSliver) localSliver++;
                             int lo=Mathf.Min(a,b,c), hi=Mathf.Max(a,b,c);
-                            if (!seen.Add((lo,a+b+c-lo-hi,hi))) localDuplicate++;
+                            bool isDuplicate = !seen.Add((lo,a+b+c-lo-hi,hi));
+                            if (isDuplicate) localDuplicate++;
+                            if (isTiny || isSliver || isDuplicate)
+                            {
+                                candidateCount++;
+                                // Preserve exact face identity and mesh-local
+                                // coordinates for later independent geometry
+                                // review. This is bounded evidence, not a fix.
+                                if (evidenceCount < 32)
+                                {
+                                    evidenceCount++;
+                                    details.Add(collider.transform.parent.name + "/" + collider.name +
+                                        " mesh " + mesh.name + " sub " + sub + " face " + (i/3) +
+                                        " indices " + a + "," + b + "," + c +
+                                        " tiny/sliver/duplicate " + isTiny + "/" + isSliver + "/" + isDuplicate +
+                                        " edge min/max " + shortest.ToString("G9") + "/" + longest.ToString("G9") +
+                                        " area " + area.ToString("G9") +
+                                        " local " + v[a].ToString("F7") + "/" + v[b].ToString("F7") + "/" + v[c].ToString("F7") +
+                                        " world " + collider.transform.TransformPoint(v[a]).ToString("F6") + "/" +
+                                        collider.transform.TransformPoint(v[b]).ToString("F6") + "/" +
+                                        collider.transform.TransformPoint(v[c]).ToString("F6") +
+                                        " cooking " + collider.cookingOptions);
+                                }
+                            }
                         }
                     }
                 }
@@ -225,6 +251,7 @@ namespace DeliveryDriver.City
             }
             return "CURB PHYSICS AUDIT: colliders " + inspected + ", unreadable " + unreadable + ", triangles " + total +
                 ", tiny/sliver/duplicate/invalid " + tiny + "/" + slivers + "/" + duplicate + "/" + invalid +
+                "; candidate faces " + candidateCount + ", detailed " + evidenceCount +
                 "; no collider changes; " + string.Join("; ", details);
         }
 
