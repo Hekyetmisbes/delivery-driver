@@ -1090,6 +1090,11 @@ namespace TrafficSystem
         // Legacy distance-based optimization must not override that ownership.
         internal bool IsDistrictPreviewGuarded => districtPreviewGuard;
 
+        // Keep the order of vehicles approaching in the same directed lane.
+        internal bool SharesDistrictPreviewApproach(NpcCarAgent other) => other == null ||
+            currentRoad == null || other.currentRoad == null ||
+            (currentRoad == other.currentRoad && isDrivingForwardOnRoad == other.isDrivingForwardOnRoad);
+
         internal bool ProtectsDistrictPreviewJunction(RoadIntersection node) =>
             districtPreviewGuard && node != null && currentIntersectionReserved == node &&
             (previewConnectorGranted || reservationExitRoad != null);
@@ -1138,7 +1143,8 @@ namespace TrafficSystem
             Vector2 foreignRoot = Planar(position);
             float reach = own.Radius + foreign.Radius + .5f +
                 velocity.magnitude + Mathf.Abs(yaw) * foreign.Radius;
-            float pad = .5f + .5f * dt * (velocity.magnitude + Mathf.Abs(yaw) * foreign.Radius);
+            float pad = .5f + .5f * dt * Mathf.Abs(yaw) * foreign.Radius;
+            Vector2 relativeTravel = velocity * (.5f * dt);
             for (int i = 0; i < c.Rear.Length; i++)
             {
                 Vector2 heading = Planar(c.Tangent[i]);
@@ -1148,8 +1154,8 @@ namespace TrafficSystem
                 for (int j = 0; j < steps; j++)
                 {
                     float t = (j + .5f) * dt;
-                    if (FootprintSeparation(own, root, heading, pad, foreign,
-                        foreignRoot + velocity * t, RotatePlanar(foreignHeading, yaw * t)) <= 0f) return true;
+                    if (PreviewSweptSeparation(own, root, heading, pad, foreign,
+                        foreignRoot + velocity * t, RotatePlanar(foreignHeading, yaw * t), relativeTravel) <= 0f) return true;
                 }
             }
             return false;
