@@ -138,6 +138,95 @@ namespace DeliveryDriver.City
             return true;
         }
 
+        // The same bounded subtraction can remove duplicate paint triangles
+        // within a junction without moving the crossing or touching physics.
+        private string PrepareCrosswalkVisuals()
+        {
+            Transform visuals = districtRoot != null ? districtRoot.transform.Find("Roads and junction visuals") : null;
+            if (visuals == null) return "CROSSWALK VISUAL: no road visuals";
+            var noMasks = new List<MeshFilter>();
+            int inspected = 0, changed = 0, skipped = 0;
+            float removed = 0f;
+            var details = new List<string>();
+            foreach (var filter in visuals.GetComponentsInChildren<MeshFilter>(false))
+            {
+                if (filter.name != "Crosswalks" || filter.sharedMesh == null ||
+                    filter.transform.parent == null ||
+                    !filter.transform.parent.name.StartsWith("Intersection_", StringComparison.Ordinal)) continue;
+                inspected++;
+                try
+                {
+                    if (!TryCleanCurbVisual(filter, noMasks, out float area, out string reason))
+                    { skipped++; details.Add(filter.transform.parent.name + ": " + reason); }
+                    else if (area > 0f) { changed++; removed += area; }
+                }
+                catch (Exception ex) { skipped++; details.Add(filter.transform.parent.name + ": " + ex.Message); }
+            }
+            return "CROSSWALK VISUAL: inspected " + inspected + ", changed " + changed + ", skipped " + skipped +
+                ", duplicate area removed " + removed.ToString("F5") + "m2; " + string.Join("; ", details);
+        }
+
+        // Audit the original collider mesh, not its render replacement.
+        // A thin or duplicate triangle is evidence for a targeted repair,
+        // not permission to delete collision support.
+        private string AuditDistrictCurbColliders()
+        {
+            Transform visuals = districtRoot != null ? districtRoot.transform.Find("Roads and junction visuals") : null;
+            if (visuals == null) return "CURB PHYSICS AUDIT: no road visuals";
+            int inspected = 0, unreadable = 0, total = 0, tiny = 0, slivers = 0, duplicate = 0, invalid = 0;
+            var details = new List<string>();
+            foreach (var collider in visuals.GetComponentsInChildren<MeshCollider>(false))
+            {
+                if (!collider.enabled || collider.isTrigger ||
+                    (collider.name != "Sidewalks" && collider.name != "SidewalkBase")) continue;
+                inspected++;
+                Mesh mesh = collider.sharedMesh;
+                if (mesh == null || (!mesh.isReadable && Application.isPlaying)) { unreadable++; continue; }
+                int localTiny = 0, localSliver = 0, localDuplicate = 0, localInvalid = 0;
+                try
+                {
+                    Vector3[] v = mesh.vertices;
+                    var seen = new HashSet<(int,int,int)>();
+                    for (int sub = 0; sub < mesh.subMeshCount; sub++)
+                    {
+                        if (mesh.GetTopology(sub) != MeshTopology.Triangles) { localInvalid++; continue; }
+                        int[] t = mesh.GetTriangles(sub);
+                        for (int i=0; i+2<t.Length; i+=3)
+                        {
+                            total++;
+                            int a=t[i], b=t[i+1], c=t[i+2];
+                            if (a<0 || b<0 || c<0 || a>=v.Length || b>=v.Length || c>=v.Length)
+                            { localInvalid++; continue; }
+                            Vector3 ab=collider.transform.TransformVector(v[b]-v[a]);
+                            Vector3 ac=collider.transform.TransformVector(v[c]-v[a]);
+                            Vector3 bc=collider.transform.TransformVector(v[c]-v[b]);
+                            float area=Vector3.Cross(ab,ac).magnitude*.5f;
+                            float shortest=Mathf.Min(ab.magnitude,ac.magnitude,bc.magnitude);
+                            float longest=Mathf.Max(ab.magnitude,ac.magnitude,bc.magnitude);
+                            if (!float.IsFinite(area) || !float.IsFinite(shortest) || !float.IsFinite(longest))
+                            { localInvalid++; continue; }
+                            if (area<=1e-9f) localTiny++;
+                            // Match the earlier recorded curb-sliver scale,
+                            // but report only: no physical repair inferred.
+                            if (longest>=.3f && shortest<=.0002f && area<=.00005f &&
+                                shortest/longest<=.001f) localSliver++;
+                            int lo=Mathf.Min(a,b,c), hi=Mathf.Max(a,b,c);
+                            if (!seen.Add((lo,a+b+c-lo-hi,hi))) localDuplicate++;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                { unreadable++; details.Add(collider.transform.parent.name + "/" + collider.name + ": " + ex.Message); }
+                tiny+=localTiny; slivers+=localSliver; duplicate+=localDuplicate; invalid+=localInvalid;
+                if (localTiny+localSliver+localDuplicate+localInvalid>0)
+                    details.Add(collider.transform.parent.name + "/" + collider.name + " tiny/sliver/duplicate/invalid " +
+                        localTiny + "/" + localSliver + "/" + localDuplicate + "/" + localInvalid);
+            }
+            return "CURB PHYSICS AUDIT: colliders " + inspected + ", unreadable " + unreadable + ", triangles " + total +
+                ", tiny/sliver/duplicate/invalid " + tiny + "/" + slivers + "/" + duplicate + "/" + invalid +
+                "; no collider changes; " + string.Join("; ", details);
+        }
+
         private string PrepareCurbVisuals()
         {
             Transform visuals = districtRoot != null ? districtRoot.transform.Find("Roads and junction visuals") : null;
@@ -375,7 +464,8 @@ namespace DeliveryDriver.City
                 throw new InvalidOperationException("Expected a district build scene copy.");
             try
             {
-                bakedCurbVisualSummary = PrepareCurbVisuals();
+                bakedCurbVisualSummary = PrepareCurbVisuals() + "\n[ProceduralWorld] " + PrepareCrosswalkVisuals() +
+                    "\n[ProceduralWorld] " + AuditDistrictCurbColliders();
                 // The build scene owns the new meshes. Do not restore them
                 // during teardown; Unity serializes the referenced meshes.
                 curbVisualCopies.Clear();
@@ -512,7 +602,7 @@ namespace DeliveryDriver.City
                     Debug.Log("[ProceduralWorld] BUILD BAKED " + bakedCurbVisualSummary);
                 else
                 {
-                    try { PrepareCurbVisuals(); }
+                    try { PrepareCurbVisuals(); Debug.Log("[ProceduralWorld] " + PrepareCrosswalkVisuals()); }
                     catch (Exception ex) { RestoreCurbVisuals(); Debug.LogWarning("[ProceduralWorld] CURB VISUAL skipped: " + ex.Message); }
                 }
                 priorRate = Application.targetFrameRate;
@@ -538,10 +628,13 @@ namespace DeliveryDriver.City
             Report("LIVE");
         }
 
+        private static void LogDistrictSample(string message) =>
+            Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, null, "{0}", message);
+
         private void Report(string label)
         {
             if (session == null || session.Spawner == null || session.Controller == null || session.Follow == null) return;
-            Debug.Log("[ProceduralWorld] PLAYABLE COPY " + label + ": elapsed " +
+            LogDistrictSample("[ProceduralWorld] PLAYABLE COPY " + label + ": elapsed " +
                 (Time.realtimeSinceStartupAsDouble - started).ToString("F1") + "s; NPC active " +
                 session.Spawner.ActiveNpcCount + "; NPC-NPC contacts " + NpcCarAgent.DistrictPreviewNpcContacts +
                 ", NPC-player " + NpcCarAgent.DistrictPreviewPlayerContacts +
@@ -554,12 +647,12 @@ namespace DeliveryDriver.City
             session.Spawner.CopyDistrictPreviewActiveAgents(trafficReportAgents);
             double fixedAverage = NpcCarAgent.DistrictPreviewFixedSamples > 0 ?
                 NpcCarAgent.DistrictPreviewFixedTotalMs / NpcCarAgent.DistrictPreviewFixedSamples : 0d;
-            Debug.Log("[ProceduralWorld] TRAFFIC " + label + ": active controllers " +
+            LogDistrictSample("[ProceduralWorld] TRAFFIC " + label + ": active controllers " +
                 trafficReportAgents.Count + ", predictive brakes " + NpcCarAgent.DistrictPreviewPredictiveBrakeSteps +
                 ", NPC fixed avg/max " + fixedAverage.ToString("F3") + "/" +
                 NpcCarAgent.DistrictPreviewFixedMaxMs.ToString("F3") + "ms");
             foreach (var agent in trafficReportAgents)
-                Debug.Log("[ProceduralWorld] TRAFFIC AGENT " + label + ": " + agent.DistrictPreviewTrafficSummary());
+                LogDistrictSample("[ProceduralWorld] TRAFFIC AGENT " + label + ": " + agent.DistrictPreviewTrafficSummary());
         }
 
         private void OnApplicationQuit() { Finish(); }
