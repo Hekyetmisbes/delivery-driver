@@ -1207,34 +1207,16 @@ namespace TrafficSystem
             return true;
         }
 
-        // Broad conservative capsule chains for reservation admission only.
-        // Root-centred radius includes footprint center offset, the existing
-        // .5m clearance plus .25m tracking reserve. The continuous segment
-        // covers between samples independent of heading. No time-only release.
-        private static float PreviewReservationRadius(JunctionFootprint body) =>
-            body.center.magnitude + body.half.magnitude + .75f;
-
-        private static float PreviewPointSegmentSq(Vector2 p, Vector2 a, Vector2 b)
+        private struct PreviewReservationPose
         {
-            Vector2 d = b-a;
-            float sq = d.sqrMagnitude;
-            if (sq < .000001f) return (p-a).sqrMagnitude;
-            return (p-a-d*Mathf.Clamp01(Vector2.Dot(p-a,d)/sq)).sqrMagnitude;
+            public Vector2 Root, Heading;
+            public PreviewReservationPose(Vector2 root,Vector2 heading) { Root=root;Heading=heading; }
         }
 
-        private static float PreviewSegmentCross(Vector2 a, Vector2 b) => a.x*b.y-a.y*b.x;
-
-        private static float PreviewSegmentDistanceSq(Vector2 a, Vector2 b, Vector2 c, Vector2 d)
+        private struct PreviewReservationSweep
         {
-            Vector2 u=b-a,v=d-c,w=c-a;
-            float den=PreviewSegmentCross(u,v);
-            if (Mathf.Abs(den) > .000001f)
-            {
-                float t=PreviewSegmentCross(w,v)/den, q=PreviewSegmentCross(w,u)/den;
-                if (t>=0f && t<=1f && q>=0f && q<=1f) return 0f;
-            }
-            return Mathf.Min(Mathf.Min(PreviewPointSegmentSq(a,c,d),PreviewPointSegmentSq(b,c,d)),
-                Mathf.Min(PreviewPointSegmentSq(c,a,b),PreviewPointSegmentSq(d,a,b)));
+            public Vector2 Root, Heading;
+            public JunctionFootprint Body;
         }
 
         private static Vector2 PreviewConnectorRootAt(PreviewConnector c,int i)
@@ -1243,26 +1225,35 @@ namespace TrafficSystem
             return Planar(c.Rear[i])-heading*c.RearZ-RightOf(heading)*c.RearX;
         }
 
-        // Include the live approach and the physical exit-storage segment.
-        // An owner that finished tracking retains ownership, but its future
-        // envelope is only the outgoing lane, not the already traversed turn.
-        private bool PreviewBuildReservationPath(PreviewConnector c, RoadIntersection node, List<Vector2> path)
+        private static bool AppendPreviewReservationLanePose(List<PreviewReservationPose> path,
+            SplineRoad road,float station,bool forward)
+        {
+            float t=road.DistanceToT(station);
+            Vector2 h=Planar(road.GetTangent(t)*(forward?1f:-1f)).normalized;
+            if (h.sqrMagnitude<.99f) return false;
+            path.Add(new PreviewReservationPose(Planar(road.GetLanePosition(t,forward)),h));
+            return true;
+        }
+
+        // Include actual pose, incoming approach, connector and exit
+        // storage. Keep the owner's connector until its real handover;
+        // progress alone must not release a conflicting turn.
+        private bool PreviewBuildReservationPath(PreviewConnector c,RoadIntersection node,List<PreviewReservationPose> path)
         {
             path.Clear();
-            if (rb == null || currentRoad == null) return false;
-            path.Add(Planar(rb.position));
+            if (rb==null || currentRoad==null) return false;
+            Vector2 actual=Planar(transform.forward).normalized;
+            if (actual.sqrMagnitude<.99f) return false;
             SplineRoad exit;
             bool forward;
             float start;
-            if (c != null)
+            if (c!=null)
             {
-                if (c.Node != node || c.Rear == null || c.Rear.Length < 2) return false;
-                int first = previewConnectorTracking && previewConnectorGranted ?
-                    Mathf.Clamp(c.Progress-1,0,c.Rear.Length-1) : 0;
-                if (first == 0)
+                if (c.Node!=node || c.Rear==null || c.Rear.Length<2) return false;
+                if (!previewConnectorTracking || !previewConnectorGranted)
                 {
-                    float total=currentRoad.GetTotalLength();
-                    float station=currentRoad.TToDistance(currentT);
+                    path.Add(new PreviewReservationPose(Planar(rb.position),actual));
+                    float total=currentRoad.GetTotalLength(),station=currentRoad.TToDistance(currentT);
                     float remaining=isDrivingForwardOnRoad?total-station:station;
                     float span=Mathf.Max(0f,remaining-c.StartRemaining);
                     int steps=Mathf.CeilToInt(span);
@@ -1270,20 +1261,30 @@ namespace TrafficSystem
                     for (int i=1;i<=steps;i++)
                     {
                         float dist=station+(isDrivingForwardOnRoad?1f:-1f)*span*i/steps;
-                        path.Add(Planar(currentRoad.GetLanePosition(currentRoad.DistanceToT(dist),isDrivingForwardOnRoad)));
+                        if (!AppendPreviewReservationLanePose(path,currentRoad,dist,isDrivingForwardOnRoad)) return false;
                     }
                 }
-                for (int i=first;i<c.Rear.Length;i++) path.Add(PreviewConnectorRootAt(c,i));
-                exit=c.Outgoing; forward=c.Forward; start=0f;
+                else
+                {
+                    // The actual body must still be close to its planned
+                    // path. If tracking has deviated, no concurrent grant.
+                    int nearest=Mathf.Clamp(c.Progress,0,c.Rear.Length-1);
+                    if ((Planar(rb.position)-PreviewConnectorRootAt(c,nearest)).sqrMagnitude>.75f*.75f ||
+                        Vector2.Dot(actual,Planar(c.Tangent[nearest]))<.98f) return false;
+                }
+                for (int i=0;i<c.Rear.Length;i++)
+                    path.Add(new PreviewReservationPose(PreviewConnectorRootAt(c,i),Planar(c.Tangent[i])));
+                exit=c.Outgoing;forward=c.Forward;start=0f;
             }
             else
             {
-                if (reservationExitRoad == null || currentRoad != reservationExitRoad) return false;
-                exit=reservationExitRoad; forward=isDrivingForwardOnRoad;
+                if (reservationExitRoad==null || currentRoad!=reservationExitRoad) return false;
+                path.Add(new PreviewReservationPose(Planar(rb.position),actual));
+                exit=reservationExitRoad;forward=isDrivingForwardOnRoad;
                 float station=exit.TToDistance(exit.GetPreviewClosestT(rb.position));
                 start=forward?station:exit.GetTotalLength()-station;
             }
-            if (exit == null) return false;
+            if (exit==null) return false;
             float length=exit.GetTotalLength();
             float end=Mathf.Min(length,Mathf.Max(start,Mathf.Min(IntersectionExitClearance,length*.5f))+2f);
             int exitSteps=Mathf.Max(1,Mathf.CeilToInt(end-start));
@@ -1291,38 +1292,60 @@ namespace TrafficSystem
             for (int i=0;i<=exitSteps;i++)
             {
                 float dist=Mathf.Lerp(start,end,i/(float)exitSteps);
-                path.Add(Planar(exit.GetLanePosition(exit.DistanceToT(forward?dist:length-dist),forward)));
+                if (!AppendPreviewReservationLanePose(path,exit,forward?dist:length-dist,forward)) return false;
             }
             return path.Count>=2;
         }
 
-        private readonly List<Vector2> previewReservationPath = new List<Vector2>(256);
-        private readonly List<Vector2> previewOtherReservationPath = new List<Vector2>(256);
-
-        private bool PreviewReservedPathsClear(PreviewConnector candidate, JunctionFootprint own,
-            NpcCarAgent owner, RoadIntersection node)
+        // Bound each continuous chord by an oriented swept rectangle.
+        // Translation is projected separately on its lateral/longitudinal
+        // axes; angular motion of every footprint point is bounded by r*angle.
+        // .75m per body reserves tracking and sample deviation. This is
+        // deliberately conservative and does not assume time coordination.
+        private static bool BuildPreviewReservationSweeps(List<PreviewReservationPose> path,JunctionFootprint body,
+            List<PreviewReservationSweep> sweeps)
         {
-            if (owner == null || !owner.districtPreviewGuard || !owner.isActiveAndEnabled ||
-                owner.currentIntersectionReserved != node || owner.districtPreviewFault ||
+            sweeps.Clear();
+            for (int i=1;i<path.Count;i++)
+            {
+                var a=path[i-1];var b=path[i];
+                Vector2 delta=b.Root-a.Root;
+                if (a.Heading.sqrMagnitude<.99f || b.Heading.sqrMagnitude<.99f ||
+                    delta.sqrMagnitude>16f) return false;
+                float angle=Mathf.Acos(Mathf.Clamp(Vector2.Dot(a.Heading,b.Heading),-1f,1f));
+                if (!float.IsFinite(angle) || angle>1f) return false;
+                float pad=.75f+body.Radius*angle;
+                Vector2 right=RightOf(a.Heading);
+                JunctionFootprint swept=body;
+                swept.half+=new Vector2(pad+Mathf.Abs(Vector2.Dot(delta,right))*.5f,
+                    pad+Mathf.Abs(Vector2.Dot(delta,a.Heading))*.5f);
+                sweeps.Add(new PreviewReservationSweep { Root=a.Root+delta*.5f,Heading=a.Heading,Body=swept });
+            }
+            return sweeps.Count>0;
+        }
+
+        private readonly List<PreviewReservationPose> previewReservationPath=new List<PreviewReservationPose>(256);
+        private readonly List<PreviewReservationPose> previewOtherReservationPath=new List<PreviewReservationPose>(256);
+        private readonly List<PreviewReservationSweep> previewReservationSweeps=new List<PreviewReservationSweep>(256);
+        private readonly List<PreviewReservationSweep> previewOtherReservationSweeps=new List<PreviewReservationSweep>(256);
+
+        private bool PreviewReservedPathsClear(PreviewConnector candidate,JunctionFootprint own,
+            NpcCarAgent owner,RoadIntersection node)
+        {
+            if (owner==null || !owner.districtPreviewGuard || !owner.isActiveAndEnabled ||
+                owner.currentIntersectionReserved!=node || owner.districtPreviewFault ||
                 !owner.TryGetJunctionFootprint(out JunctionFootprint foreign,out _) ||
                 !PreviewBuildReservationPath(candidate,node,previewReservationPath) ||
-                !owner.PreviewBuildReservationPath(owner.previewConnectorGranted?owner.previewConnector:null,node,previewOtherReservationPath))
-                return false;
-            float radius=PreviewReservationRadius(own)+PreviewReservationRadius(foreign);
-            float limit=radius*radius;
-            for (int i=1;i<previewReservationPath.Count;i++)
-            {
-                Vector2 a=previewReservationPath[i-1],b=previewReservationPath[i];
-                for (int j=1;j<previewOtherReservationPath.Count;j++)
+                !owner.PreviewBuildReservationPath(owner.previewConnectorGranted?owner.previewConnector:null,node,previewOtherReservationPath) ||
+                !BuildPreviewReservationSweeps(previewReservationPath,own,previewReservationSweeps) ||
+                !BuildPreviewReservationSweeps(previewOtherReservationPath,foreign,previewOtherReservationSweeps)) return false;
+            foreach (var a in previewReservationSweeps)
+                foreach (var b in previewOtherReservationSweeps)
                 {
-                    Vector2 c=previewOtherReservationPath[j-1],d=previewOtherReservationPath[j];
-                    if (Mathf.Max(a.x,b.x)+radius<Mathf.Min(c.x,d.x) ||
-                        Mathf.Max(c.x,d.x)+radius<Mathf.Min(a.x,b.x) ||
-                        Mathf.Max(a.y,b.y)+radius<Mathf.Min(c.y,d.y) ||
-                        Mathf.Max(c.y,d.y)+radius<Mathf.Min(a.y,b.y)) continue;
-                    if (!(PreviewSegmentDistanceSq(a,b,c,d)>limit)) return false;
+                    float reach=a.Body.Radius+b.Body.Radius;
+                    if ((a.Root-b.Root).sqrMagnitude>reach*reach) continue;
+                    if (!(FootprintSeparation(a.Body,a.Root,a.Heading,0f,b.Body,b.Root,b.Heading)>0f)) return false;
                 }
-            }
             return true;
         }
 
