@@ -33,6 +33,275 @@ namespace DeliveryDriver.City
 
         private readonly List<NpcCarAgent> trafficReportAgents = new List<NpcCarAgent>(8);
         private Session session;
+        // Render-only transient meshes. Never edit the audited asset or MeshCollider.
+        private readonly List<(MeshFilter filter, Mesh original, Mesh visual)> curbVisualCopies =
+            new List<(MeshFilter, Mesh, Mesh)>();
+
+        private const float CurbPlaneTolerance = .003f;
+        private const float CurbAreaTolerance = .00001f;
+
+        private static float CurbCross(Vector3 a, Vector3 b, Vector3 p) =>
+            (b.x-a.x)*(p.z-a.z) - (b.z-a.z)*(p.x-a.x);
+
+        private static float CurbArea(List<Vector3> polygon)
+        {
+            float area = 0f;
+            for (int i = 1; i + 1 < polygon.Count; i++)
+                area += CurbCross(polygon[0], polygon[i], polygon[i+1]);
+            return Mathf.Abs(area) * .5f;
+        }
+
+        private static bool IsFlatCurbTop(Vector3 a, Vector3 b, Vector3 c)
+        {
+            Vector3 n = Vector3.Cross(b-a, c-a);
+            return n.y > 2f * CurbAreaTolerance && n.normalized.y > .999f &&
+                Mathf.Max(a.y,b.y,c.y) - Mathf.Min(a.y,b.y,c.y) <= CurbPlaneTolerance;
+        }
+
+        private static bool SameCurbPlane(Vector3 a, Vector3 b, Vector3 c, Vector3[] mask)
+        {
+            float low = Mathf.Min(a.y,b.y,c.y,mask[0].y,mask[1].y,mask[2].y);
+            float high = Mathf.Max(a.y,b.y,c.y,mask[0].y,mask[1].y,mask[2].y);
+            return high - low <= CurbPlaneTolerance;
+        }
+
+        private static List<Vector3> CurbHalfPlane(List<Vector3> polygon, Vector3 a, Vector3 b, float sign, bool inside)
+        {
+            var result = new List<Vector3>(polygon.Count + 1);
+            if (polygon.Count == 0) return result;
+            Vector3 prev = polygon[polygon.Count-1];
+            float dp = sign * CurbCross(a,b,prev);
+            bool prevKeep = inside ? dp >= 0f : dp <= 0f;
+            foreach (Vector3 next in polygon)
+            {
+                float dn = sign * CurbCross(a,b,next);
+                bool nextKeep = inside ? dn >= 0f : dn <= 0f;
+                if (prevKeep != nextKeep)
+                    result.Add(Vector3.LerpUnclamped(prev,next,dp/(dp-dn)));
+                if (nextKeep) result.Add(next);
+                prev = next;
+                dp = dn;
+                prevKeep = nextKeep;
+            }
+            return result;
+        }
+
+        // Partition by the three mask edges. Outside pieces are disjoint;
+        // the final inside polygon is the only removed area.
+        private static bool SubtractCurbMask(List<Vector3> polygon, Vector3[] mask,
+            List<List<Vector3>> output, out float removed)
+        {
+            removed = 0f;
+            float sign = Mathf.Sign(CurbCross(mask[0],mask[1],mask[2]));
+            var pending = polygon;
+            var outside = new List<List<Vector3>>(3);
+            for (int i = 0; i < 3 && pending.Count >= 3; i++)
+            {
+                Vector3 a = mask[i], b = mask[(i+1)%3];
+                var fragment = CurbHalfPlane(pending,a,b,sign,false);
+                if (fragment.Count >= 3 && CurbArea(fragment) > CurbAreaTolerance) outside.Add(fragment);
+                pending = CurbHalfPlane(pending,a,b,sign,true);
+            }
+            removed = CurbArea(pending);
+            if (removed <= CurbAreaTolerance)
+            {
+                output.Add(polygon);
+                removed = 0f;
+                return true;
+            }
+            float retained = 0f;
+            foreach (var piece in outside) retained += CurbArea(piece);
+            if (Mathf.Abs(CurbArea(polygon) - retained - removed) > .0001f) return false;
+            output.AddRange(outside);
+            return true;
+        }
+
+        private void PrepareCurbVisuals()
+        {
+            Transform visuals = districtRoot != null ? districtRoot.transform.Find("Roads and junction visuals") : null;
+            if (visuals == null) return;
+            var roads = new List<MeshFilter>();
+            var corners = new List<MeshFilter>();
+            foreach (MeshFilter filter in visuals.GetComponentsInChildren<MeshFilter>(false))
+            {
+                if (filter.sharedMesh == null) continue;
+                if (filter.name == "Sidewalks") roads.Add(filter);
+                else if (filter.name == "SidewalkBase" && filter.transform.parent != null &&
+                    filter.transform.parent.name.StartsWith("Intersection_", StringComparison.Ordinal)) corners.Add(filter);
+            }
+
+            int changed = 0, skipped = 0;
+            float removed = 0f;
+            foreach (var corner in corners)
+            {
+                try
+                {
+                    if (TryCleanCurbVisual(corner, roads, out float area))
+                    {
+                        if (area > 0f) { changed++; removed += area; }
+                    }
+                    else skipped++;
+                }
+                catch (Exception ex)
+                {
+                    skipped++;
+                    Debug.LogWarning("[ProceduralWorld] CURB VISUAL retained " + corner.transform.parent.name + ": " + ex.Message);
+                }
+            }
+            Debug.Log("[ProceduralWorld] CURB VISUAL: inspected " + corners.Count + ", changed " + changed +
+                ", skipped " + skipped + ", duplicate top area removed " + removed.ToString("F5") +
+                "m2; render-only, physical meshes unchanged.");
+        }
+
+        private bool TryCleanCurbVisual(MeshFilter corner, List<MeshFilter> roads, out float removed)
+        {
+            removed = 0f;
+            Mesh source = corner.sharedMesh;
+            MeshRenderer renderer = corner.GetComponent<MeshRenderer>();
+            if (renderer == null || !renderer.enabled || renderer.isPartOfStaticBatch || !source.isReadable ||
+                source.subMeshCount != 1 || source.GetTopology(0) != MeshTopology.Triangles) return false;
+            // Preserve every attribute used by the existing generated meshes.
+            // Unknown layouts are left alone instead of silently losing data.
+            foreach (var attr in source.GetVertexAttributes())
+                if (attr.attribute != UnityEngine.Rendering.VertexAttribute.Position &&
+                    attr.attribute != UnityEngine.Rendering.VertexAttribute.Normal &&
+                    attr.attribute != UnityEngine.Rendering.VertexAttribute.Tangent &&
+                    attr.attribute != UnityEngine.Rendering.VertexAttribute.TexCoord0) return false;
+            Vector3[] original = source.vertices;
+            Vector3[] normals = source.normals;
+            Vector4[] tangents = source.tangents;
+            Vector2[] uv = source.uv;
+            int[] indices = source.GetTriangles(0);
+            if (indices.Length > 6000 || source.vertexCount > 20000) return false;
+
+            Vector3 origin = corner.transform.position;
+            var points = new Vector3[original.Length];
+            for (int i=0;i<points.Length;i++) points[i] = corner.transform.TransformPoint(original[i]) - origin;
+            var masks = new List<Vector3[]>();
+            Bounds bounds = renderer.bounds;
+            bounds.Expand(.01f);
+            foreach (var road in roads)
+            {
+                MeshRenderer rr = road.GetComponent<MeshRenderer>();
+                if (rr == null || !rr.enabled || !bounds.Intersects(rr.bounds)) continue;
+                Mesh m = road.sharedMesh;
+                if (m == null || !m.isReadable || m.subMeshCount != 1 ||
+                    m.GetTopology(0) != MeshTopology.Triangles) return false;
+                Vector3[] v = m.vertices;
+                int[] t = m.GetTriangles(0);
+                for (int i=0;i<t.Length;i+=3)
+                {
+                    Vector3 a = road.transform.TransformPoint(v[t[i]]) - origin;
+                    Vector3 b = road.transform.TransformPoint(v[t[i+1]]) - origin;
+                    Vector3 c = road.transform.TransformPoint(v[t[i+2]]) - origin;
+                    if (IsFlatCurbTop(a,b,c)) masks.Add(new[] {a,b,c});
+                    if (masks.Count > 6000) return false;
+                }
+            }
+
+            var vertices = new List<Vector3>(original);
+            var ns = new List<Vector3>(normals);
+            var ts = new List<Vector4>(tangents);
+            var uvs = new List<Vector2>(uv);
+            var tris = new List<int>(indices.Length);
+            for (int i=0;i<indices.Length;i+=3)
+            {
+                int ia=indices[i], ib=indices[i+1], ic=indices[i+2];
+                Vector3 a=points[ia], b=points[ib], c=points[ic];
+                if (!IsFlatCurbTop(a,b,c))
+                {
+                    tris.Add(ia); tris.Add(ib); tris.Add(ic);
+                    continue;
+                }
+                var fragments = new List<List<Vector3>> { new List<Vector3> {a,b,c} };
+                float cut = 0f;
+                foreach (var mask in masks)
+                {
+                    if (!SameCurbPlane(a,b,c,mask) || fragments.Count == 0) continue;
+                    if (Mathf.Max(a.x,b.x,c.x) < Mathf.Min(mask[0].x,mask[1].x,mask[2].x) ||
+                        Mathf.Min(a.x,b.x,c.x) > Mathf.Max(mask[0].x,mask[1].x,mask[2].x) ||
+                        Mathf.Max(a.z,b.z,c.z) < Mathf.Min(mask[0].z,mask[1].z,mask[2].z) ||
+                        Mathf.Min(a.z,b.z,c.z) > Mathf.Max(mask[0].z,mask[1].z,mask[2].z)) continue;
+                    var next = new List<List<Vector3>>();
+                    foreach (var poly in fragments)
+                    {
+                        if (!SubtractCurbMask(poly,mask,next,out float area)) return false;
+                        cut += area;
+                    }
+                    if (next.Count > 128) return false;
+                    fragments = next;
+                }
+                // Earlier original top triangles are also masks: their union
+                // is already represented by the road or retained fragments.
+                masks.Add(new[] {a,b,c});
+                if (masks.Count > 8000) return false;
+                if (cut <= CurbAreaTolerance)
+                {
+                    tris.Add(ia); tris.Add(ib); tris.Add(ic);
+                    continue;
+                }
+                removed += cut;
+                float denominator = CurbCross(a,b,c);
+                foreach (var poly in fragments)
+                {
+                    int start = vertices.Count;
+                    foreach (Vector3 p in poly)
+                    {
+                        float wb = CurbCross(a,p,c)/denominator;
+                        float wc = CurbCross(a,b,p)/denominator;
+                        float wa = 1f-wb-wc;
+                        vertices.Add(original[ia]*wa+original[ib]*wb+original[ic]*wc);
+                        if (normals.Length == original.Length)
+                            ns.Add((normals[ia]*wa+normals[ib]*wb+normals[ic]*wc).normalized);
+                        if (tangents.Length == original.Length)
+                        {
+                            Vector4 t = tangents[ia]*wa+tangents[ib]*wb+tangents[ic]*wc;
+                            t.w = t.w < 0f ? -1f : 1f;
+                            ts.Add(t);
+                        }
+                        if (uv.Length == original.Length) uvs.Add(uv[ia]*wa+uv[ib]*wb+uv[ic]*wc);
+                    }
+                    for (int k=1;k+1<poly.Count;k++)
+                    {
+                        if (Mathf.Abs(CurbCross(poly[0],poly[k],poly[k+1])) <= 2f*CurbAreaTolerance) continue;
+                        tris.Add(start); tris.Add(start+k); tris.Add(start+k+1);
+                    }
+                    if (vertices.Count > 60000) return false;
+                }
+            }
+            if (removed <= CurbAreaTolerance) { removed = 0f; return true; }
+
+            Mesh mesh = new Mesh { name = source.name + " (district visual only)" };
+            try
+            {
+                mesh.SetVertices(vertices);
+                if (ns.Count == vertices.Count) mesh.SetNormals(ns);
+                if (ts.Count == vertices.Count) mesh.SetTangents(ts);
+                if (uvs.Count == vertices.Count) mesh.SetUVs(0,uvs);
+                mesh.SetTriangles(tris,0);
+                mesh.RecalculateBounds();
+                curbVisualCopies.Add((corner,source,mesh));
+                corner.sharedMesh = mesh;
+                return true;
+            }
+            catch
+            {
+                if (corner.sharedMesh == mesh) corner.sharedMesh = source;
+                Destroy(mesh);
+                throw;
+            }
+        }
+
+        private void RestoreCurbVisuals()
+        {
+            foreach (var copy in curbVisualCopies)
+            {
+                if (copy.filter != null && copy.filter.sharedMesh == copy.visual)
+                    copy.filter.sharedMesh = copy.original;
+                if (copy.visual != null) Destroy(copy.visual);
+            }
+            curbVisualCopies.Clear();
+        }
         private int priorRate;
         private bool ownsRate;
         private bool summaryWritten;
@@ -153,6 +422,9 @@ namespace DeliveryDriver.City
                     throw new InvalidOperationException("Expected one exported district bootstrap.");
                 session = Launch(districtRoot, playerPrefab, npcPrefab, spawnPosition, spawnRotation,
                     expectedRoads, expectedAsphalt);
+                // This is optional presentation repair, not a physics gate.
+                try { PrepareCurbVisuals(); }
+                catch (Exception ex) { RestoreCurbVisuals(); Debug.LogWarning("[ProceduralWorld] CURB VISUAL skipped: " + ex.Message); }
                 priorRate = Application.targetFrameRate;
                 Application.targetFrameRate = 60;
                 ownsRate = true;
@@ -201,7 +473,7 @@ namespace DeliveryDriver.City
         }
 
         private void OnApplicationQuit() { Finish(); }
-        private void OnDisable() { Finish(); }
+        private void OnDisable() { try { Finish(); } finally { RestoreCurbVisuals(); } }
 
         private void Finish()
         {
