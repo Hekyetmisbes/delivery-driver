@@ -929,6 +929,10 @@ namespace TrafficSystem
         private int previewArrivalGapBlocks;
         private float previewNeighbourSpeedCap = PreviewCruiseKmh;
         private int previewLimitedSideSteps;
+        private int previewRearResponsibilityHits, previewBrakeStarts;
+        private bool previewWasEmergency;
+        private string previewLastBrakeReason;
+        private float previewLastBrakeTime, previewLastBrakeSpeed;
 
         // Forward-only directed connector; planning is not ownership.
         private sealed class PreviewConnector
@@ -1348,6 +1352,9 @@ namespace TrafficSystem
                 ", lane perception clear side/rear hits " + previewClearSideHits + "/" + previewClearRearHits +
                 ", last neighbour assessment " + (previewNeighbourAssessment ?? "none") +
                 " gap/budget " + previewNeighbourGap.ToString("F2") + "/" + previewNeighbourBudget.ToString("F2") + "m" +
+                ", rear-responsibility hits " + previewRearResponsibilityHits +
+                ", emergency starts " + previewBrakeStarts + ", last brake " + (previewLastBrakeReason ?? "none") +
+                " at " + previewLastBrakeTime.ToString("F2") + "s speed " + previewLastBrakeSpeed.ToString("F1") + "km/h" +
                 ", side-limited steps/cap " + previewLimitedSideSteps + "/" + previewNeighbourSpeedCap.ToString("F1") + "km/h" +
                 ", clear road comfort steps " + previewRoadCruiseSamples +
                 ", following steps/comfort/emergency " + previewFollowSteps + "/" + previewFollowComfortSteps + "/" + previewFollowEmergencySteps +
@@ -1445,6 +1452,10 @@ namespace TrafficSystem
             previewFollowSteps = previewFollowComfortSteps = previewFollowEmergencySteps = 0;
             previewArrivalGapBlocks = 0;
             previewLimitedSideSteps = 0;
+            previewRearResponsibilityHits = previewBrakeStarts = 0;
+            previewWasEmergency = false;
+            previewLastBrakeReason = null;
+            previewLastBrakeTime = previewLastBrakeSpeed = 0f;
             previewNeighbourSpeedCap = PreviewCruiseKmh;
             previewConnectorRejects = previewConnectorCompleted = 0;
             previewEarlyCheckSteps = previewOpposingLaneClearSteps = 0;
@@ -1485,6 +1496,10 @@ namespace TrafficSystem
                     "; relative " + relative.ToString("F2") + "m/s; road " + (currentRoad != null ? currentRoad.name : "none") +
                     "; owner " + (currentIntersectionReserved != null ? currentIntersectionReserved.name : "none") +
                     "; yielding " + isWaitingAtIntersection + "; terminal " + isWaitingForTurnaround +
+                    "; last emergency " + (previewLastBrakeReason ?? "none") + " age " +
+                    (Time.time - previewLastBrakeTime).ToString("F2") + "s speed " + previewLastBrakeSpeed.ToString("F1") +
+                    "; command " + previewCommand.ToString("F1") + "; relative local " +
+                    transform.InverseTransformDirection(collision.relativeVelocity).ToString("F2") +
                     (npc != null ? "; other road " + (npc.currentRoad != null ? npc.currentRoad.name : "none") +
                     "; other owner " + (npc.currentIntersectionReserved != null ? npc.currentIntersectionReserved.name : "none") +
                     "; other yielding " + npc.isWaitingAtIntersection + "; other terminal " + npc.isWaitingForTurnaround : ""));
@@ -1559,39 +1574,93 @@ namespace TrafficSystem
             if (offset.sqrMagnitude > reach * reach || Mathf.Abs(other.position.y - rb.position.y) > 3f) return false;
             if (!TryGetBodyFootprint(other, other.transform, colliders, out JunctionFootprint foreign, out Vector2 otherHeading))
                 return true;
-            // A rear follower must brake for us, not force its leader to stop.
-            // Do not exempt side approaches, opposing cars or existing overlap.
-            float initial = FootprintSeparation(own, root, heading, .15f, foreign, otherRoot, otherHeading);
-            if (initial <= 0f) return true;
-            Vector2 right = RightOf(heading), otherRight = RightOf(otherHeading);
-            Vector2 centers = offset + otherRight * foreign.center.x + otherHeading * foreign.center.y -
-                right * own.center.x - heading * own.center.y;
-            float foreignLength = Mathf.Abs(Vector2.Dot(otherRight, heading)) * foreign.half.x +
-                Mathf.Abs(Vector2.Dot(otherHeading, heading)) * foreign.half.y;
-            float rearGap = -Vector2.Dot(centers, heading) - own.half.y - foreignLength;
-            if (currentIntersectionReserved == null && queuedIntersection == null &&
-                !previewConnectorTracking && reservationExitRoad == null &&
-                Vector2.Dot(heading, otherHeading) > .98f && rearGap > .15f &&
-                Mathf.Abs(Vector2.Dot(centers, right)) < own.half.x + foreign.half.x &&
-                Vector2.Dot(velocity, heading) >= 0f && Vector2.Dot(otherVelocity, heading) >= 0f &&
-                Mathf.Abs(Vector2.Dot(otherVelocity - velocity, right)) * horizon < .5f &&
-                Mathf.Abs(currentSteerAngle) < 4f && rb.angularVelocity.magnitude < .05f &&
-                other.angularVelocity.magnitude < .05f)
+            // Rear responsibility is directional, not a small lateral-speed
+            // or yaw coincidence. It never bypasses actual body overlap.
+            if (PreviewRearResponsibility(own, root, heading, velocity, foreign, otherRoot, otherHeading, other))
+            {
+                previewRearResponsibilityHits++;
                 return false;
+            }
+            if (FootprintSeparation(own, root, heading, .15f, foreign, otherRoot, otherHeading) <= 0f) return true;
 
             const int steps = 10;
             float dt = horizon / steps;
             float ownYaw = rb.angularVelocity.y, otherYaw = other.angularVelocity.y;
-            float padding = .2f + (velocity - otherVelocity).magnitude * dt * .5f +
+            float padding = .2f +
                 (Mathf.Abs(ownYaw) * own.Radius + Mathf.Abs(otherYaw) * foreign.Radius) * dt * .5f;
+            Vector2 relativeTravel = (otherVelocity - velocity) * (dt * .5f);
             for (int i = 0; i < steps; i++)
             {
                 float t = (i + .5f) * dt;
-                if (FootprintSeparation(own, root + velocity * t, RotatePlanar(heading, ownYaw * t), padding,
-                    foreign, otherRoot + otherVelocity * t, RotatePlanar(otherHeading, otherYaw * t)) <= 0f)
+                if (PreviewSweptSeparation(own, root + velocity * t, RotatePlanar(heading, ownYaw * t), padding,
+                    foreign, otherRoot + otherVelocity * t, RotatePlanar(otherHeading, otherYaw * t), relativeTravel) <= 0f)
                     return true;
             }
             return false;
+        }
+
+        private bool PreviewRearResponsibility(JunctionFootprint own, Vector2 root, Vector2 heading, Vector2 velocity,
+            JunctionFootprint foreign, Vector2 otherRoot, Vector2 otherHeading, Rigidbody other)
+        {
+            if (currentIntersectionReserved != null || previewConnectorTracking || previewConnectorGranted ||
+                reservationExitRoad != null || Mathf.Abs(currentSteerAngle) > 8f ||
+                Vector2.Dot(heading, otherHeading) < .90f ||
+                FootprintSeparation(own, root, heading, 0f, foreign, otherRoot, otherHeading) <= 0f) return false;
+            Vector2 right = RightOf(heading), otherRight = RightOf(otherHeading);
+            Vector2 centers = otherRoot - root + otherRight * foreign.center.x + otherHeading * foreign.center.y -
+                right * own.center.x - heading * own.center.y;
+            float foreignLength = Mathf.Abs(Vector2.Dot(otherRight, heading)) * foreign.half.x +
+                Mathf.Abs(Vector2.Dot(otherHeading, heading)) * foreign.half.y;
+            float rearGap = -Vector2.Dot(centers, heading) - own.half.y - foreignLength;
+            Vector2 foreignVelocity = Planar(other.linearVelocity);
+            float ownForward = Vector2.Dot(velocity, heading);
+            float otherForward = Vector2.Dot(foreignVelocity, heading);
+            float closing = otherForward - ownForward;
+            if (!(rearGap > 0f) || ownForward < -.1f || otherForward < 0f || closing <= .1f) return false;
+            // At the first possible longitudinal encounter, both headings
+            // must still be forward aligned. Real turning/crossing paths
+            // retain the collision brake. No exemption for future contacts
+            // ahead of us or for a car that already overlaps our body.
+            float encounter = Mathf.Min(2f, rearGap / closing);
+            float ownYaw = rb.angularVelocity.magnitude, otherYaw = other.angularVelocity.magnitude;
+            if (!(ownYaw * encounter < .2f && otherYaw * encounter < .35f)) return false;
+            return true;
+        }
+
+        // Continuous translation bound per separating axis. Longitudinal
+        // relative speed must not inflate lateral width. The unchanged
+        // rotational and base margin covers the half sample interval.
+        private static float PreviewSweptSeparation(JunctionFootprint a, Vector2 aRoot, Vector2 aForward, float padding,
+            JunctionFootprint b, Vector2 bRoot, Vector2 bForward, Vector2 relativeTravel)
+        {
+            Vector2 ar = RightOf(aForward), br = RightOf(bForward);
+            Vector2 delta = bRoot + br * b.center.x + bForward * b.center.y -
+                aRoot - ar * a.center.x - aForward * a.center.y;
+            Vector2 ah = a.half + Vector2.one * padding;
+            float Gap(Vector2 axis) => AxisSeparation(delta, axis, ar, aForward, ah, br, bForward, b.half) -
+                Mathf.Abs(Vector2.Dot(relativeTravel, axis));
+            return Mathf.Max(Mathf.Max(Gap(ar), Gap(aForward)), Mathf.Max(Gap(br), Gap(bForward)));
+        }
+
+        private bool PreviewRearSensorClear(Rigidbody other)
+        {
+            if (other == null || other == rb || other.isKinematic) return false;
+            Collider[] colliders;
+            if (other == districtPreviewPlayer) colliders = districtPreviewPlayerColliders;
+            else
+            {
+                var agent = other.GetComponent<NpcCarAgent>();
+                if (agent == null || !agent.districtPreviewGuard || !agent.isActiveAndEnabled ||
+                    agent.IsControlledExternally) return false;
+                colliders = agent.obstacleBodyColliders;
+            }
+            if (!TryGetJunctionFootprint(out JunctionFootprint own, out Vector2 heading) ||
+                !TryGetBodyFootprint(other, other.transform, colliders, out JunctionFootprint foreign, out Vector2 otherHeading))
+                return false;
+            if (!PreviewRearResponsibility(own, Planar(transform.position), heading, Planar(rb.linearVelocity),
+                foreign, Planar(other.transform.position), otherHeading, other)) return false;
+            previewRearResponsibilityHits++;
+            return true;
         }
 
         private void FixedUpdate()
@@ -2182,6 +2251,16 @@ namespace TrafficSystem
             }
             if (districtPreviewGuard)
             {
+                if (emergencyStop && !previewWasEmergency)
+                {
+                    previewBrakeStarts++;
+                    previewLastBrakeTime = Time.time;
+                    previewLastBrakeSpeed = CurrentSpeedKmh;
+                    previewLastBrakeReason = previewPredictiveStop ? "prediction:" + (previewPredictiveBlocker != null ? previewPredictiveBlocker.name : "unknown") :
+                        previewConnectorBlocked ? "connector tracking" : yieldForIntersection || terminalHold || previewJunctionMustStop && previewStopGap <= PreviewStoppingTravel(actualSpeed) + .5f ? "junction/terminal" :
+                        rawObstacleAhead ? "sensor:" + (previewSensor ?? "saturation") + ":" + (previewObstacle != null ? previewObstacle.name : "unknown") : following ? "following" : "other";
+                }
+                previewWasEmergency = emergencyStop;
                 previewCommand = emergencyStop ? 0f : commandedSpeed;
                 previewTargetZ = localTarget.z;
             }
@@ -2342,7 +2421,7 @@ namespace TrafficSystem
                 if (Mathf.Abs(localOther.x) < 3.8f && localOther.z > -1.8f && localOther.z < 5.5f)
                 {
                     // A side/rear detection is not automatically a forward obstacle.
-                    if (districtPreviewGuard && (TryRecordPreviewLead(otherRb, targetPosition) ||
+                    if (districtPreviewGuard && (PreviewRearSensorClear(otherRb) || TryRecordPreviewLead(otherRb, targetPosition) ||
                         PreviewClearRoadNeighbour(otherRb, targetPosition))) continue;
 
                     // Legacy priority remains for unproven conflicts and non-preview traffic.
@@ -2611,7 +2690,7 @@ namespace TrafficSystem
             bool blocking = IsBlockingObstacle(hit.collider);
             string classification = "filtered surface or own collider";
             bool clearNeighbour = blocking && districtPreviewGuard &&
-                (TryRecordPreviewLead(hit.rigidbody, targetPosition) || PreviewClearRoadNeighbour(hit.rigidbody, targetPosition));
+                (PreviewRearSensorClear(hit.rigidbody) || TryRecordPreviewLead(hit.rigidbody, targetPosition) || PreviewClearRoadNeighbour(hit.rigidbody, targetPosition));
             if (blocking && !clearNeighbour && !IsClearStoppedCrossApproach(hit.rigidbody, targetPosition, junctionOutgoingRoad, whisker, out classification))
             {
                 AcceptObstacle(hit, sensor, classification, ref closestDist, ref closestRb);
@@ -2646,7 +2725,7 @@ namespace TrafficSystem
                 RaycastHit candidate = buffer[i];
                 if (!IsBlockingObstacle(candidate.collider)) continue;
                 if (blocking && candidate.rigidbody == hit.rigidbody) continue; // Whole body checked above.
-                if (districtPreviewGuard && (TryRecordPreviewLead(candidate.rigidbody, targetPosition) ||
+                if (districtPreviewGuard && (PreviewRearSensorClear(candidate.rigidbody) || TryRecordPreviewLead(candidate.rigidbody, targetPosition) ||
                     PreviewClearRoadNeighbour(candidate.rigidbody, targetPosition))) continue;
                 if (IsClearStoppedCrossApproach(candidate.rigidbody, targetPosition, junctionOutgoingRoad, whisker, out string candidateClassification))
                 {
