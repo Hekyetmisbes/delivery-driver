@@ -1043,19 +1043,29 @@ namespace TrafficSystem
             if (previewConnectorVariant != 0 || currentIntersectionReserved != null ||
                 previewConnectorGranted || districtPreviewOwner == null || node == null ||
                 node.connectedRoads == null) return;
-            foreach (var alternative in node.connectedRoads)
+            // Continue after the failed exit, not always from index zero.
+            // At a junction with three or more exits the old first-match
+            // rule could repeatedly alternate between two failed exits.
+            int failedIndex = node.connectedRoads.IndexOf(outgoing);
+            int exitCount = node.connectedRoads.Count;
+            for (int offset = 1; offset <= exitCount; offset++)
             {
-                if (alternative == currentRoad || alternative == outgoing ||
+                SplineRoad alternative = node.connectedRoads[(failedIndex + offset) % exitCount];
+                if (alternative == null || alternative == currentRoad || alternative == outgoing ||
                     !TryDirectedEntry(alternative, node, out _) ||
                     !districtPreviewOwner.IsDistrictPreviewThroughRoad(alternative)) continue;
                 plannedRoute.Clear();
                 plannedRoute.Add(currentRoad);
                 plannedRoute.Add(alternative);
                 finalDestinationRoad = null;
-                previewConnectorStatus = reason + "; alternate through-route";
+                previewConnectorStatus = reason + "; alternate through-route " + alternative.name;
                 break;
             }
         }
+
+        // The district spawner owns guarded NPC physics, visibility and pooling.
+        // Legacy distance-based optimization must not override that ownership.
+        internal bool IsDistrictPreviewGuarded => districtPreviewGuard;
 
         internal bool ProtectsDistrictPreviewJunction(RoadIntersection node) =>
             districtPreviewGuard && node != null && currentIntersectionReserved == node &&
