@@ -284,7 +284,7 @@ namespace DeliveryDriver.Optimization
             for (int i = 0; i < npcAgents.Count; i++)
             {
                 TrafficSystem.NpcCarAgent npc = npcAgents[i];
-                if (npc == null) continue;
+                if (npc == null || npc.IsDistrictPreviewGuarded) continue;
 
                 Vector3 npcPos = npc.transform.position;
                 float dx = npcPos.x - playerPos.x;
@@ -388,6 +388,9 @@ namespace DeliveryDriver.Optimization
                 if (playerTransform != null && renderer.transform.IsChildOf(playerTransform)) continue;
                 if (cachedMainCamera != null && renderer.transform.IsChildOf(cachedMainCamera.transform)) continue;
                 if (renderer is ParticleSystemRenderer) continue;
+                // NPC renderers have their own lifecycle below. Never add
+                // them to both culling lists, including pooled agents.
+                if (renderer.GetComponentInParent<TrafficSystem.NpcCarAgent>() != null) continue;
                 if (cullStaticRenderersOnly && !renderer.gameObject.isStatic) continue;
 
                 // Never hard-cull roads, terrain, water, or splines
@@ -486,6 +489,16 @@ namespace DeliveryDriver.Optimization
                 float dx = center.x - playerPos.x;
                 float dz = center.z - playerPos.z;
                 float sqrDistance = dx * dx + dz * dz;
+
+                // Outside the proxy radius even in XZ implies outside in
+                // 3D as well. An already-unloaded chunk needs no queued
+                // transition. Reconsider it on the next ordinary scan.
+                if (sqrDistance > proxyDistanceLimitSqr &&
+                    chunk.currentState == WorldChunk.ChunkState.Unloaded)
+                {
+                    chunksInFarRing++;
+                    continue;
+                }
 
                 chunkQueueBuffer.Add(new ChunkQueueEntry
                 {
