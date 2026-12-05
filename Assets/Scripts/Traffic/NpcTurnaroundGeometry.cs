@@ -764,7 +764,13 @@ namespace TrafficSystem
             return rear-h*RearZ-Vector3.Cross(Vector3.up,h)*RearX;
         }
 
-        public int CheckPose(Vector3 rear,float yaw)
+        public int CheckPose(Vector3 rear,float yaw) => CheckPoseInternal(rear,yaw,false);
+
+        // Preview-only distinction: a transient rigidbody still blocks the
+        // pose, but does not prove that the chosen geometry is impossible.
+        public int CheckPreviewConnectorPose(Vector3 rear,float yaw) => CheckPoseInternal(rear,yaw,true);
+
+        private int CheckPoseInternal(Vector3 rear,float yaw,bool distinguishDynamic)
         {
             if(rb==null||!InScene(body)||!Finite(rear)||!Finite(yaw))return 1;
             Vector3 root=RootAt(rear,yaw);
@@ -817,8 +823,18 @@ namespace TrafficSystem
             Vector3 extents=body.size*.5f+new Vector3(Margin,0f,Margin);
             int count=physics.OverlapBox(root+rotation*body.center,extents,hits,rotation,~0,QueryTriggerInteraction.Ignore);
             if(count>=hits.Length)return 2;
-            for(int i=0;i<count;i++)if(hits[i]==null||hits[i].attachedRigidbody!=rb)return 2;
-            return 0;
+            bool dynamicBlocked=false;
+            for(int i=0;i<count;i++)
+            {
+                if(hits[i]==null)return 2;
+                Rigidbody foreign=hits[i].attachedRigidbody;
+                if(foreign==rb)continue;
+                // Keep the original turnaround check and all static/unknown
+                // blockers fail-closed. Only preview reports movable traffic.
+                if(!distinguishDynamic||foreign==null||foreign.isKinematic)return 2;
+                dynamicBlocked=true;
+            }
+            return dynamicBlocked?3:0;
         }
     }
 }
