@@ -930,6 +930,30 @@ namespace DeliveryDriver.City
                         if(!ClosureClip(face.P,p,q,out double lo,out double hi))continue;
                         spans.Add(new ClosureSpan{Lo=lo,Hi=hi,Face=face,Outside=side>0});cuts.Add(lo);cuts.Add(hi);
                     }
+                // Neighbor planes can cross inside an interval even when
+                // neither triangle ends there. Split at those height changes
+                // to avoid interpolating a lower boundary above both planes.
+                for(int i=0;i<spans.Count;i++)
+                {
+                    var left=spans[i];
+                    if(!left.Outside)
+                    {
+                        double d0=CurbPlaneY(left.Face.P,ClosurePoint(a,b,left.Lo))-(a.y+((double)b.y-a.y)*left.Lo)-.003d;
+                        double d1=CurbPlaneY(left.Face.P,ClosurePoint(a,b,left.Hi))-(a.y+((double)b.y-a.y)*left.Hi)-.003d;
+                        if(d0*d1<0d)cuts.Add(left.Lo+(left.Hi-left.Lo)*d0/(d0-d1));
+                        continue;
+                    }
+                    for(int j=i+1;j<spans.Count;j++)
+                    {
+                        var right=spans[j];if(!right.Outside)continue;
+                        double lo=Math.Max(left.Lo,right.Lo),hi=Math.Min(left.Hi,right.Hi);
+                        if(hi<=lo)continue;
+                        var p=ClosurePoint(a,b,lo);var q=ClosurePoint(a,b,hi);
+                        double d0=CurbPlaneY(left.Face.P,p)-CurbPlaneY(right.Face.P,p);
+                        double d1=CurbPlaneY(left.Face.P,q)-CurbPlaneY(right.Face.P,q);
+                        if(d0*d1<0d)cuts.Add(lo+(hi-lo)*d0/(d0-d1));
+                    }
+                }
                 cuts.Sort();
                 for(int k=1;k<cuts.Count;k++)
                 {
