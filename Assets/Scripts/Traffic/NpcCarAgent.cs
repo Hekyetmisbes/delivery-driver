@@ -920,6 +920,9 @@ namespace TrafficSystem
         private string previewSensor, previewClassification;
         private float previewObstacleDistance;
         private int previewClearSideHits, previewClearRearHits;
+        private int previewRoadCruiseSamples;
+        private string previewNeighbourAssessment;
+        private float previewNeighbourGap, previewNeighbourBudget;
 
         // Forward-only directed connector; planning is not ownership.
         private sealed class PreviewConnector
@@ -1282,6 +1285,9 @@ namespace TrafficSystem
                 ", exit blocked " + previewExitBlocked + " by " + BodyName(previewExitBlocker) +
                 ", predictive " + previewPredictiveStop + " by " + BodyName(previewPredictiveBlocker) +
                 ", lane perception clear side/rear hits " + previewClearSideHits + "/" + previewClearRearHits +
+                ", last neighbour assessment " + (previewNeighbourAssessment ?? "none") +
+                " gap/budget " + previewNeighbourGap.ToString("F2") + "/" + previewNeighbourBudget.ToString("F2") + "m" +
+                ", clear road comfort steps " + previewRoadCruiseSamples +
                 ", sensor " + (previewSensor ?? "none") + " obstacle " +
                 (previewObstacle != null ? previewObstacle.name + "/" + BodyName(previewObstacle.attachedRigidbody) : "none") +
                 " " + previewObstacleDistance.ToString("F1") + "m " + (previewClassification ?? "");
@@ -1367,7 +1373,9 @@ namespace TrafficSystem
             districtPreviewFault = false;
             previewStoppedSeconds = previewLongestStop = previewDistance = previewRemaining = previewCommand = previewTargetZ = 0f;
             previewRoadChanges = 0;
-            previewClearSideHits = previewClearRearHits = 0;
+            previewClearSideHits = previewClearRearHits = previewRoadCruiseSamples = 0;
+            previewNeighbourAssessment = null;
+            previewNeighbourGap = previewNeighbourBudget = 0f;
             previewConnectorRejects = previewConnectorCompleted = 0;
             previewEarlyCheckSteps = previewOpposingLaneClearSteps = 0;
             previewDynamicPoseRetries = 0;
@@ -2092,19 +2100,29 @@ namespace TrafficSystem
             float targetMotor = 0f;
             float targetBrake = 0f;
 
-            // Only clear, owned junction travel gets the comfort controller.
-            // Every traffic/safety constraint retains the original brake logic,
-            // including a newly tightened geometry cap and hard overspeed.
+            // Use the native proportional torque controller on clear owned
+            // junction travel and unobstructed midblock cruising only. Every
+            // traffic/safety constraint retains the original brake logic.
             bool smoothJunctionCruise = previewPassCruise && !emergencyStop &&
                 !yieldForIntersection && !terminalHold && !obstacleAhead && !crossApproachSensorFiltered &&
                 !tighterGeometry && localTarget.z > .2f && commandedSpeed > .1f &&
                 commandedSpeed >= previewPassSpeed - .01f && speedDiff >= -1.5f;
-            if (smoothJunctionCruise)
+            bool smoothRoadCruise = districtPreviewGuard && !emergencyStop && !obstacleAhead &&
+                !crossApproachSensorFiltered && !yieldForIntersection && !terminalHold &&
+                currentIntersectionReserved == null && queuedIntersection == null &&
+                !previewConnectorTracking && !previewConnectorGranted && reservationExitRoad == null &&
+                distanceRemaining > 22f && localTarget.z > 5f && absAngle < 4f &&
+                commandedSpeed >= PreviewCruiseKmh - .01f && speedDiff >= -1.5f;
+            if (smoothJunctionCruise || smoothRoadCruise)
             {
-                float error = Mathf.Abs(speedDiff);
-                previewCruiseSamples++;
-                previewCruiseErrorTotal += error;
-                previewCruiseErrorMax = Mathf.Max(previewCruiseErrorMax, error);
+                if (smoothJunctionCruise)
+                {
+                    float error = Mathf.Abs(speedDiff);
+                    previewCruiseSamples++;
+                    previewCruiseErrorTotal += error;
+                    previewCruiseErrorMax = Mathf.Max(previewCruiseErrorMax, error);
+                }
+                else previewRoadCruiseSamples++;
                 // Proportional native wheel torque with a small neutral band.
                 // Ease off the throttle rather than applying a full brake for
                 // tiny overspeed. No direct Rigidbody speed writes.
@@ -2134,7 +2152,7 @@ namespace TrafficSystem
             currentMotorTorque = Mathf.MoveTowards(currentMotorTorque, targetMotor, (acceleration / torqueRampTime) * Time.fixedDeltaTime);
             currentBrakeTorque = Mathf.MoveTowards(currentBrakeTorque, targetBrake, (braking / 0.2f) * Time.fixedDeltaTime);
 
-            if (smoothJunctionCruise)
+            if (smoothJunctionCruise || smoothRoadCruise)
             {
                 // Do not fight the brakes with residual motor torque.
                 if (targetBrake > 0f) currentMotorTorque = 0f;
@@ -2316,10 +2334,15 @@ namespace TrafficSystem
             // keeps normal braking; this proof is repeated on each sensor hit.
             float turnBudget = .5f * horizon * horizon * (speed * ownYaw + foreignVelocity.magnitude * foreignYaw) +
                 horizon * (own.Radius * ownYaw + foreign.Radius * foreignYaw);
-            float clearance = gap - Mathf.Max(0f, signedClosing) * horizon - turnBudget;
+            float budget = Mathf.Max(0f, signedClosing) * horizon + turnBudget;
+            float clearance = gap - budget;
+            previewNeighbourAssessment = "lateral clearance not proven";
+            previewNeighbourGap = gap;
+            previewNeighbourBudget = budget;
             if (clearance > JunctionFootprintMargin)
             {
                 previewClearSideHits++;
+                previewNeighbourAssessment = "separate lateral corridor";
                 return true;
             }
 
@@ -2336,6 +2359,9 @@ namespace TrafficSystem
                 Mathf.Abs(Vector2.Dot(foreignVelocity - ownVelocity, right)) * horizon < JunctionFootprintMargin)
             {
                 previewClearRearHits++;
+                previewNeighbourAssessment = "rear-only follower";
+                previewNeighbourGap = rearGap;
+                previewNeighbourBudget = turnBudget;
                 return true;
             }
             return false;
