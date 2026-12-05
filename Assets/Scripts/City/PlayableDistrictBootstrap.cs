@@ -159,6 +159,7 @@ namespace DeliveryDriver.City
                     if (!TryCleanCurbVisual(filter, noMasks, out float area, out string reason))
                     { skipped++; details.Add(filter.transform.parent.name + ": " + reason); }
                     else if (area > 0f) { changed++; removed += area; }
+                    if (reason != "none") details.Add(filter.transform.parent.name + ": " + reason);
                 }
                 catch (Exception ex) { skipped++; details.Add(filter.transform.parent.name + ": " + ex.Message); }
             }
@@ -252,6 +253,7 @@ namespace DeliveryDriver.City
                     {
                         if (area > 0f) { changed++; removed += area; details.Add(corner.transform.parent.name + " removed " + area.ToString("F5") + "m2"); }
                         else details.Add(corner.transform.parent.name + " no eligible overlap");
+                        if (reason != "none") details.Add(corner.transform.parent.name + ": " + reason);
                     }
                     else
                     {
@@ -333,6 +335,8 @@ namespace DeliveryDriver.City
             var ts = new List<Vector4>(tangents);
             var uvs = new List<Vector2>(uv);
             var tris = new List<int>(indices.Length);
+            int retainedGuardFaces = 0;
+            double worstAreaError = 0d;
             for (int i=0;i<indices.Length;i+=3)
             {
                 int ia=indices[i], ib=indices[i+1], ic=indices[i+2];
@@ -345,6 +349,7 @@ namespace DeliveryDriver.City
                 var pa = new CurbPoint(a); var pb = new CurbPoint(b); var pc = new CurbPoint(c);
                 var fragments = new List<List<CurbPoint>> { new List<CurbPoint> {pa,pb,pc} };
                 double cut = 0d;
+                bool partitionFailed = false;
                 foreach (var mask in masks)
                 {
                     if (!SameCurbPlane(a,b,c,mask) || fragments.Count == 0) continue;
@@ -356,22 +361,25 @@ namespace DeliveryDriver.City
                     foreach (var poly in fragments)
                     {
                         if (!SubtractCurbMask(poly,mask,next,out double area,out double error))
-                        { reason = "area conservation guard error " + error.ToString("G9"); return false; }
+                        { partitionFailed = true; worstAreaError = Math.Max(worstAreaError, error); break; }
                         cut += area;
                     }
-                    if (next.Count > 128) { reason = "fragment budget"; return false; }
+                    if (partitionFailed) break;
+                    if (next.Count > 128) { partitionFailed = true; break; }
                     fragments = next;
                 }
                 // Earlier original top triangles are also masks: their union
                 // is already represented by the road or retained fragments.
                 masks.Add(new[] {a,b,c});
                 if (masks.Count > 8000) { reason = "total mask budget"; return false; }
-                if (cut <= CurbAreaTolerance)
+                if (partitionFailed) retainedGuardFaces++;
+                if (partitionFailed || cut <= CurbAreaTolerance)
                 {
                     tris.Add(ia); tris.Add(ib); tris.Add(ic);
                     continue;
                 }
-                removed += (float)cut;
+                int vertexStart = vertices.Count, normalStart = ns.Count, tangentStart = ts.Count,
+                    uvStart = uvs.Count, triangleStart = tris.Count;
                 double denominator = CurbCross(pa,pb,pc);
                 double emittedArea = 0d;
                 foreach (var poly in fragments)
@@ -411,8 +419,23 @@ namespace DeliveryDriver.City
                 // Float vertex storage has a finite resolution at this world position.
                 // Keep the original mesh rather than commit a visibly lost patch.
                 if (double.IsNaN(emissionError) || double.IsInfinity(emissionError) || emissionError > .001d)
-                { reason = "emitted triangle area guard error " + emissionError.ToString("G9"); return false; }
+                {
+                    // Keep this exact original face, but do not discard
+                    // independently verified repairs on other faces.
+                    retainedGuardFaces++;
+                    worstAreaError = Math.Max(worstAreaError, emissionError);
+                    vertices.RemoveRange(vertexStart, vertices.Count-vertexStart);
+                    ns.RemoveRange(normalStart, ns.Count-normalStart);
+                    ts.RemoveRange(tangentStart, ts.Count-tangentStart);
+                    uvs.RemoveRange(uvStart, uvs.Count-uvStart);
+                    tris.RemoveRange(triangleStart, tris.Count-triangleStart);
+                    tris.Add(ia); tris.Add(ib); tris.Add(ic);
+                }
+                else removed += (float)cut;
             }
+            if (retainedGuardFaces > 0)
+                reason = "partial/unresolved faces retained " + retainedGuardFaces +
+                    ", max area error " + worstAreaError.ToString("G9") + "m2";
             if (removed <= CurbAreaTolerance) { removed = 0f; return true; }
 
             Mesh mesh = new Mesh { name = source.name + " (district visual only)" };
