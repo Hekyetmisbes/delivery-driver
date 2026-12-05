@@ -59,8 +59,28 @@ namespace DeliveryDriver.City
                 Mathf.Max(a.y,b.y,c.y) - Mathf.Min(a.y,b.y,c.y) <= CurbPlaneTolerance;
         }
 
-        private static bool SameCurbPlane(Vector3 a, Vector3 b, Vector3 c, Vector3[] mask)
+        private static bool IsCurbTop(Vector3 a, Vector3 b, Vector3 c, bool allowSlope)
         {
+            if (!allowSlope) return IsFlatCurbTop(a,b,c);
+            Vector3 n = Vector3.Cross(b-a,c-a);
+            return n.y > 2f*CurbAreaTolerance && n.normalized.y > .65f;
+        }
+
+        private static bool SameCurbPlane(Vector3 a, Vector3 b, Vector3 c, Vector3[] mask, bool allowSlope)
+        {
+            if (allowSlope)
+            {
+                Vector3 n = Vector3.Cross(b-a,c-a).normalized;
+                Vector3 m = Vector3.Cross(mask[1]-mask[0],mask[2]-mask[0]).normalized;
+                if (Vector3.Dot(n,m) < .999f) return false;
+                // Bound both planes across both triangles, not just the
+                // shared height of flat faces. Do not delete a real step.
+                foreach (Vector3 p in mask)
+                    if (Mathf.Abs(Vector3.Dot(n,p-a)) > CurbPlaneTolerance) return false;
+                return Mathf.Abs(Vector3.Dot(m,a-mask[0])) <= CurbPlaneTolerance &&
+                    Mathf.Abs(Vector3.Dot(m,b-mask[0])) <= CurbPlaneTolerance &&
+                    Mathf.Abs(Vector3.Dot(m,c-mask[0])) <= CurbPlaneTolerance;
+            }
             float low = Mathf.Min(a.y,b.y,c.y,mask[0].y,mask[1].y,mask[2].y);
             float high = Mathf.Max(a.y,b.y,c.y,mask[0].y,mask[1].y,mask[2].y);
             return high - low <= CurbPlaneTolerance;
@@ -277,6 +297,20 @@ namespace DeliveryDriver.City
             int changed = 0, skipped = 0;
             float removed = 0f;
             var details = new List<string>(corners.Count);
+            int roadChanged = 0, roadSkipped = 0;
+            float roadRemoved = 0f;
+            var noMasks = new List<MeshFilter>();
+            foreach (var road in roads)
+            {
+                try
+                {
+                    if (!TryCleanCurbVisual(road,noMasks,out float area,out string reason))
+                    { roadSkipped++; details.Add(road.transform.parent.name + " retained: " + reason); }
+                    else if (area > 0f) { roadChanged++; roadRemoved += area; }
+                    if (reason != "none") details.Add(road.transform.parent.name + ": " + reason);
+                }
+                catch (Exception ex) { roadSkipped++; details.Add(road.transform.parent.name + ": " + ex.Message); }
+            }
             foreach (var corner in corners)
             {
                 try
@@ -301,6 +335,8 @@ namespace DeliveryDriver.City
             }
             string summary = "CURB VISUAL: inspected " + corners.Count + ", changed " + changed +
                 ", skipped " + skipped + ", duplicate top area removed " + removed.ToString("F5") +
+                "m2; road sidewalks inspected/changed/skipped " + roads.Count + "/" + roadChanged + "/" + roadSkipped +
+                ", road duplicate top area removed " + roadRemoved.ToString("F5") +
                 "m2; render-only, physical meshes unchanged.\n[ProceduralWorld] CURB VISUAL DETAILS: " + string.Join("; ", details);
             Debug.Log("[ProceduralWorld] " + summary);
             return summary;
@@ -311,6 +347,7 @@ namespace DeliveryDriver.City
             removed = 0f;
             reason = "none";
             Mesh source = corner.sharedMesh;
+            bool allowSlope = corner.name != "Crosswalks";
             MeshRenderer renderer = corner.GetComponent<MeshRenderer>();
             if (renderer == null || !renderer.enabled) { reason = "renderer unavailable"; return false; }
             if (renderer.isPartOfStaticBatch) { reason = "already static batched"; return false; }
@@ -357,7 +394,7 @@ namespace DeliveryDriver.City
                     Vector3 a = road.transform.TransformPoint(v[t[i]]) - origin;
                     Vector3 b = road.transform.TransformPoint(v[t[i+1]]) - origin;
                     Vector3 c = road.transform.TransformPoint(v[t[i+2]]) - origin;
-                    if (IsFlatCurbTop(a,b,c)) masks.Add(new[] {a,b,c});
+                    if (IsCurbTop(a,b,c,allowSlope)) masks.Add(new[] {a,b,c});
                     if (masks.Count > 6000) { reason = "road mask budget"; return false; }
                 }
             }
@@ -373,7 +410,7 @@ namespace DeliveryDriver.City
             {
                 int ia=indices[i], ib=indices[i+1], ic=indices[i+2];
                 Vector3 a=points[ia], b=points[ib], c=points[ic];
-                if (!IsFlatCurbTop(a,b,c))
+                if (!IsCurbTop(a,b,c,allowSlope))
                 {
                     tris.Add(ia); tris.Add(ib); tris.Add(ic);
                     continue;
@@ -384,7 +421,7 @@ namespace DeliveryDriver.City
                 bool partitionFailed = false;
                 foreach (var mask in masks)
                 {
-                    if (!SameCurbPlane(a,b,c,mask) || fragments.Count == 0) continue;
+                    if (!SameCurbPlane(a,b,c,mask,allowSlope) || fragments.Count == 0) continue;
                     if (Mathf.Max(a.x,b.x,c.x) < Mathf.Min(mask[0].x,mask[1].x,mask[2].x) ||
                         Mathf.Min(a.x,b.x,c.x) > Mathf.Max(mask[0].x,mask[1].x,mask[2].x) ||
                         Mathf.Max(a.z,b.z,c.z) < Mathf.Min(mask[0].z,mask[1].z,mask[2].z) ||
@@ -510,6 +547,77 @@ namespace DeliveryDriver.City
         }
 
 #if UNITY_EDITOR
+        [Serializable]
+        private sealed class DistrictSurfaceEvidence
+        {
+            public string path, role, mesh, cooking, error;
+            public bool enabled;
+            public Matrix4x4 localToWorld;
+            public Vector3[] vertices;
+            public int[] triangles;
+        }
+
+        [Serializable]
+        private sealed class DistrictSurfaceEvidenceFile
+        {
+            public string sourceScene, unityVersion;
+            public List<DistrictSurfaceEvidence> surfaces = new List<DistrictSurfaceEvidence>();
+        }
+
+        private static string EvidencePath(Transform item, Transform root)
+        {
+            string result = item.name;
+            while (item.parent != null && item.parent != root)
+            { item = item.parent; result = item.name + "/" + result; }
+            return result;
+        }
+
+        private void ExportDistrictSurfaceEvidence()
+        {
+            // Editor build copy only, before static batching. Includes the
+            // authoritative collision meshes and the actual repaired visuals.
+            // No scene asset, collider or production runtime is changed.
+            Transform visuals = districtRoot.transform.Find("Roads and junction visuals");
+            if (visuals == null) throw new InvalidOperationException("Missing road visuals");
+            var evidence = new DistrictSurfaceEvidenceFile { sourceScene = sourceScene, unityVersion = Application.unityVersion };
+            foreach (var filter in visuals.GetComponentsInChildren<MeshFilter>(false))
+            {
+                if (filter.name != "Sidewalks" && filter.name != "SidewalkBase" &&
+                    filter.name != "Asphalt" && filter.name != "Crosswalks") continue;
+                var collider = filter.GetComponent<MeshCollider>();
+                var renderer = filter.GetComponent<MeshRenderer>();
+                if (collider != null)
+                    AddDistrictSurfaceEvidence(evidence,filter.transform,visuals,collider.sharedMesh,"collider",
+                        collider.enabled,collider.cookingOptions.ToString());
+                AddDistrictSurfaceEvidence(evidence,filter.transform,visuals,filter.sharedMesh,"render",
+                    renderer != null && renderer.enabled,"");
+            }
+            string directory = System.IO.Path.GetFullPath(System.IO.Path.Combine(Application.dataPath,"..","Builds","PlayableDistrict"));
+            System.IO.Directory.CreateDirectory(directory);
+            string path = System.IO.Path.Combine(directory,"CurbGeometryAudit_" +
+                DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".json");
+            System.IO.File.WriteAllText(path,JsonUtility.ToJson(evidence));
+            Debug.Log("[ProceduralWorld] CURB GEOMETRY EVIDENCE: " + path + "; " + evidence.surfaces.Count + " surface records");
+        }
+
+        private static void AddDistrictSurfaceEvidence(DistrictSurfaceEvidenceFile evidence, Transform item,
+            Transform root, Mesh mesh, string role, bool enabled, string cooking)
+        {
+            var record = new DistrictSurfaceEvidence { path = EvidencePath(item,root), role = role,
+                mesh = mesh != null ? mesh.name : "missing", enabled = enabled, cooking = cooking,
+                localToWorld = item.localToWorldMatrix };
+            evidence.surfaces.Add(record);
+            try
+            {
+                if (mesh == null || !mesh.isReadable) { record.error = "missing or unreadable"; return; }
+                for (int i=0;i<mesh.subMeshCount;i++)
+                    if (mesh.GetTopology(i) != MeshTopology.Triangles) { record.error = "non-triangle topology"; return; }
+                record.vertices = mesh.vertices;
+                record.triangles = mesh.triangles;
+            }
+            catch (Exception ex) { record.error = ex.Message; }
+        }
+
         // Called only on the build pipeline's temporary scene, before it
         // serializes and combines render meshes. Source assets stay intact.
         public void BakeCurbVisualsForDistrictBuild()
@@ -521,6 +629,8 @@ namespace DeliveryDriver.City
             {
                 bakedCurbVisualSummary = PrepareCurbVisuals() + "\n[ProceduralWorld] " + PrepareCrosswalkVisuals() +
                     "\n[ProceduralWorld] " + AuditDistrictCurbColliders();
+                try { ExportDistrictSurfaceEvidence(); }
+                catch (Exception ex) { Debug.LogWarning("[ProceduralWorld] CURB GEOMETRY EVIDENCE unavailable: " + ex.Message); }
                 // The build scene owns the new meshes. Do not restore them
                 // during teardown; Unity serializes the referenced meshes.
                 curbVisualCopies.Clear();
