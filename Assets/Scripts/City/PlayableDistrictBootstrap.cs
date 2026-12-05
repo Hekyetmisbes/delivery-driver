@@ -33,6 +33,7 @@ namespace DeliveryDriver.City
 
         private readonly List<NpcCarAgent> trafficReportAgents = new List<NpcCarAgent>(8);
         private Session session;
+        [SerializeField, HideInInspector] private string bakedCurbVisualSummary;
         // Render-only transient meshes. Never edit the audited asset or MeshCollider.
         private readonly List<(MeshFilter filter, Mesh original, Mesh visual)> curbVisualCopies =
             new List<(MeshFilter, Mesh, Mesh)>();
@@ -116,10 +117,10 @@ namespace DeliveryDriver.City
             return true;
         }
 
-        private void PrepareCurbVisuals()
+        private string PrepareCurbVisuals()
         {
             Transform visuals = districtRoot != null ? districtRoot.transform.Find("Roads and junction visuals") : null;
-            if (visuals == null) return;
+            if (visuals == null) return "CURB VISUAL skipped: no road visuals";
             var roads = new List<MeshFilter>();
             var corners = new List<MeshFilter>();
             foreach (MeshFilter filter in visuals.GetComponentsInChildren<MeshFilter>(false))
@@ -136,11 +137,15 @@ namespace DeliveryDriver.City
             {
                 try
                 {
-                    if (TryCleanCurbVisual(corner, roads, out float area))
+                    if (TryCleanCurbVisual(corner, roads, out float area, out string reason))
                     {
                         if (area > 0f) { changed++; removed += area; }
                     }
-                    else skipped++;
+                    else
+                    {
+                        skipped++;
+                        Debug.Log("[ProceduralWorld] CURB VISUAL retained " + corner.transform.parent.name + ": " + reason);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -148,31 +153,39 @@ namespace DeliveryDriver.City
                     Debug.LogWarning("[ProceduralWorld] CURB VISUAL retained " + corner.transform.parent.name + ": " + ex.Message);
                 }
             }
-            Debug.Log("[ProceduralWorld] CURB VISUAL: inspected " + corners.Count + ", changed " + changed +
+            string summary = "CURB VISUAL: inspected " + corners.Count + ", changed " + changed +
                 ", skipped " + skipped + ", duplicate top area removed " + removed.ToString("F5") +
-                "m2; render-only, physical meshes unchanged.");
+                "m2; render-only, physical meshes unchanged.";
+            Debug.Log("[ProceduralWorld] " + summary);
+            return summary;
         }
 
-        private bool TryCleanCurbVisual(MeshFilter corner, List<MeshFilter> roads, out float removed)
+        private bool TryCleanCurbVisual(MeshFilter corner, List<MeshFilter> roads, out float removed, out string reason)
         {
             removed = 0f;
+            reason = "none";
             Mesh source = corner.sharedMesh;
             MeshRenderer renderer = corner.GetComponent<MeshRenderer>();
-            if (renderer == null || !renderer.enabled || renderer.isPartOfStaticBatch || !source.isReadable ||
-                source.subMeshCount != 1 || source.GetTopology(0) != MeshTopology.Triangles) return false;
+            if (renderer == null || !renderer.enabled) { reason = "renderer unavailable"; return false; }
+            if (renderer.isPartOfStaticBatch) { reason = "already static batched"; return false; }
+            if (!source.isReadable && Application.isPlaying) { reason = "mesh not readable"; return false; }
+            if (source.subMeshCount != 1 || source.GetTopology(0) != MeshTopology.Triangles)
+            { reason = "unsupported submesh topology: " + source.subMeshCount; return false; }
             // Preserve every attribute used by the existing generated meshes.
             // Unknown layouts are left alone instead of silently losing data.
             foreach (var attr in source.GetVertexAttributes())
                 if (attr.attribute != UnityEngine.Rendering.VertexAttribute.Position &&
                     attr.attribute != UnityEngine.Rendering.VertexAttribute.Normal &&
                     attr.attribute != UnityEngine.Rendering.VertexAttribute.Tangent &&
-                    attr.attribute != UnityEngine.Rendering.VertexAttribute.TexCoord0) return false;
+                    attr.attribute != UnityEngine.Rendering.VertexAttribute.TexCoord0)
+                { reason = "unsupported vertex attribute " + attr.attribute; return false; }
             Vector3[] original = source.vertices;
             Vector3[] normals = source.normals;
             Vector4[] tangents = source.tangents;
             Vector2[] uv = source.uv;
             int[] indices = source.GetTriangles(0);
-            if (indices.Length > 6000 || source.vertexCount > 20000) return false;
+            if (indices.Length > 6000 || source.vertexCount > 20000)
+            { reason = "source mesh budget"; return false; }
 
             Vector3 origin = corner.transform.position;
             var points = new Vector3[original.Length];
@@ -185,8 +198,10 @@ namespace DeliveryDriver.City
                 MeshRenderer rr = road.GetComponent<MeshRenderer>();
                 if (rr == null || !rr.enabled || !bounds.Intersects(rr.bounds)) continue;
                 Mesh m = road.sharedMesh;
-                if (m == null || !m.isReadable || m.subMeshCount != 1 ||
-                    m.GetTopology(0) != MeshTopology.Triangles) return false;
+                if (rr.isPartOfStaticBatch) { reason = "road already static batched: " + road.transform.parent.name; return false; }
+                if (m == null || (!m.isReadable && Application.isPlaying) || m.subMeshCount != 1 ||
+                    m.GetTopology(0) != MeshTopology.Triangles)
+                { reason = "road mask unavailable: " + road.transform.parent.name; return false; }
                 Vector3[] v = m.vertices;
                 int[] t = m.GetTriangles(0);
                 for (int i=0;i<t.Length;i+=3)
@@ -195,7 +210,7 @@ namespace DeliveryDriver.City
                     Vector3 b = road.transform.TransformPoint(v[t[i+1]]) - origin;
                     Vector3 c = road.transform.TransformPoint(v[t[i+2]]) - origin;
                     if (IsFlatCurbTop(a,b,c)) masks.Add(new[] {a,b,c});
-                    if (masks.Count > 6000) return false;
+                    if (masks.Count > 6000) { reason = "road mask budget"; return false; }
                 }
             }
 
@@ -225,16 +240,16 @@ namespace DeliveryDriver.City
                     var next = new List<List<Vector3>>();
                     foreach (var poly in fragments)
                     {
-                        if (!SubtractCurbMask(poly,mask,next,out float area)) return false;
+                        if (!SubtractCurbMask(poly,mask,next,out float area)) { reason = "area conservation guard"; return false; }
                         cut += area;
                     }
-                    if (next.Count > 128) return false;
+                    if (next.Count > 128) { reason = "fragment budget"; return false; }
                     fragments = next;
                 }
                 // Earlier original top triangles are also masks: their union
                 // is already represented by the road or retained fragments.
                 masks.Add(new[] {a,b,c});
-                if (masks.Count > 8000) return false;
+                if (masks.Count > 8000) { reason = "total mask budget"; return false; }
                 if (cut <= CurbAreaTolerance)
                 {
                     tris.Add(ia); tris.Add(ib); tris.Add(ic);
@@ -266,7 +281,7 @@ namespace DeliveryDriver.City
                         if (Mathf.Abs(CurbCross(poly[0],poly[k],poly[k+1])) <= 2f*CurbAreaTolerance) continue;
                         tris.Add(start); tris.Add(start+k); tris.Add(start+k+1);
                     }
-                    if (vertices.Count > 60000) return false;
+                    if (vertices.Count > 60000) { reason = "output vertex budget"; return false; }
                 }
             }
             if (removed <= CurbAreaTolerance) { removed = 0f; return true; }
@@ -287,7 +302,7 @@ namespace DeliveryDriver.City
             catch
             {
                 if (corner.sharedMesh == mesh) corner.sharedMesh = source;
-                Destroy(mesh);
+                ReleaseCurbVisualMesh(mesh);
                 throw;
             }
         }
@@ -298,10 +313,40 @@ namespace DeliveryDriver.City
             {
                 if (copy.filter != null && copy.filter.sharedMesh == copy.visual)
                     copy.filter.sharedMesh = copy.original;
-                if (copy.visual != null) Destroy(copy.visual);
+                if (copy.visual != null) ReleaseCurbVisualMesh(copy.visual);
             }
             curbVisualCopies.Clear();
         }
+        private static void ReleaseCurbVisualMesh(Mesh mesh)
+        {
+#if UNITY_EDITOR
+            if (!Application.isPlaying) { DestroyImmediate(mesh); return; }
+#endif
+            Destroy(mesh);
+        }
+
+#if UNITY_EDITOR
+        // Called only on the build pipeline's temporary scene, before it
+        // serializes and combines render meshes. Source assets stay intact.
+        public void BakeCurbVisualsForDistrictBuild()
+        {
+            if (Application.isPlaying || !UnityEditor.BuildPipeline.isBuildingPlayer ||
+                districtRoot == null || districtRoot.scene != gameObject.scene)
+                throw new InvalidOperationException("Expected a district build scene copy.");
+            try
+            {
+                bakedCurbVisualSummary = PrepareCurbVisuals();
+                // The build scene owns the new meshes. Do not restore them
+                // during teardown; Unity serializes the referenced meshes.
+                curbVisualCopies.Clear();
+            }
+            catch
+            {
+                RestoreCurbVisuals();
+                throw;
+            }
+        }
+#endif
         private int priorRate;
         private bool ownsRate;
         private bool summaryWritten;
@@ -423,8 +468,13 @@ namespace DeliveryDriver.City
                 session = Launch(districtRoot, playerPrefab, npcPrefab, spawnPosition, spawnRotation,
                     expectedRoads, expectedAsphalt);
                 // This is optional presentation repair, not a physics gate.
-                try { PrepareCurbVisuals(); }
-                catch (Exception ex) { RestoreCurbVisuals(); Debug.LogWarning("[ProceduralWorld] CURB VISUAL skipped: " + ex.Message); }
+                if (!string.IsNullOrEmpty(bakedCurbVisualSummary))
+                    Debug.Log("[ProceduralWorld] BUILD BAKED " + bakedCurbVisualSummary);
+                else
+                {
+                    try { PrepareCurbVisuals(); }
+                    catch (Exception ex) { RestoreCurbVisuals(); Debug.LogWarning("[ProceduralWorld] CURB VISUAL skipped: " + ex.Message); }
+                }
                 priorRate = Application.targetFrameRate;
                 Application.targetFrameRate = 60;
                 ownsRate = true;
