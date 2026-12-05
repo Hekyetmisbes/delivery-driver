@@ -937,6 +937,9 @@ namespace TrafficSystem
         private string previewConnectorStatus;
         private int previewEarlyCheckSteps, previewOpposingLaneClearSteps;
         private float previewConnectorSpeedCap;
+        private float previewPassSpeed;
+        private int previewCruiseSamples;
+        private float previewCruiseErrorTotal, previewCruiseErrorMax;
 
         private void ResetPreviewConnector()
         {
@@ -946,6 +949,7 @@ namespace TrafficSystem
             previewConnectorRetry = 0f;
             previewConnectorStatus = null;
             previewConnectorSpeedCap = 0f;
+            previewPassSpeed = 0f;
         }
 
         private static Vector3 PreviewHorizontal(Vector3 p)
@@ -1136,6 +1140,10 @@ namespace TrafficSystem
                 RejectPreviewConnector(node, outgoing, "passed connector start");
                 return false;
             }
+            // Pick one conservative speed for this maneuver. The 15% curvature
+            // reserve allows ordinary steering corrections without changing it.
+            previewPassSpeed = Mathf.Min(targetSpeed, curveSpeed,
+                PreviewCurvatureSpeed(c.MaxCurvature * 1.15f));
             previewConnectorGranted = true;
             previewConnectorStatus = "granted";
             return true;
@@ -1225,6 +1233,9 @@ namespace TrafficSystem
                 ", connector " + (previewConnectorStatus ?? "none") + ", rejects/completed " + previewConnectorRejects + "/" + previewConnectorCompleted +
                 ", early checks/opposing clear " + previewEarlyCheckSteps + "/" + previewOpposingLaneClearSteps +
                 ", connector speed cap " + previewConnectorSpeedCap.ToString("F1") + "km/h" +
+                ", clear junction cruise samples/avg/max error " + previewCruiseSamples + "/" +
+                (previewCruiseSamples > 0 ? previewCruiseErrorTotal / previewCruiseSamples : 0f).ToString("F2") +
+                "/" + previewCruiseErrorMax.ToString("F2") + "km/h" +
                 ", exit blocked " + previewExitBlocked + " by " + BodyName(previewExitBlocker) +
                 ", predictive " + previewPredictiveStop + " by " + BodyName(previewPredictiveBlocker) +
                 ", sensor " + (previewSensor ?? "none") + " obstacle " +
@@ -1314,6 +1325,8 @@ namespace TrafficSystem
             previewRoadChanges = 0;
             previewConnectorRejects = previewConnectorCompleted = 0;
             previewEarlyCheckSteps = previewOpposingLaneClearSteps = 0;
+            previewCruiseSamples = 0;
+            previewCruiseErrorTotal = previewCruiseErrorMax = 0f;
             ResetPreviewConnector();
             previewPositionKnown = previewExitBlocked = previewPredictiveStop = false;
             previewIntendedExit = null;
@@ -1584,6 +1597,7 @@ namespace TrafficSystem
                     currentIntersectionReserved = null;
                     reservationExitRoad = null;
                     reservationApproachRoad = null;
+                    previewPassSpeed = 0f;
                 }
             }
 
@@ -1747,7 +1761,10 @@ namespace TrafficSystem
                             {
                                 previewRoadChanges++;
                                 previewConnectorCompleted++;
+                                float completedPassSpeed = previewPassSpeed;
                                 ResetPreviewConnector();
+                                // Retain the same target until physical rear clearance.
+                                previewPassSpeed = completedPassSpeed;
                             }
                             currentRoad = nextRoad;
                             isDrivingForwardOnRoad = enterNextForward;
@@ -1823,18 +1840,19 @@ namespace TrafficSystem
             bool previewJunctionMustStop = districtPreviewGuard && reservationExitRoad == null &&
                 (terminalHold || yieldForIntersection || currentIntersectionReserved == null);
             float previewStopGap = Mathf.Max(0f, distanceRemaining - queueStopBuffer);
+            bool previewPassCruise = districtPreviewGuard && previewPassSpeed > .1f &&
+                currentIntersectionReserved != null && currentIntersectionReserved.HasEntry(this) &&
+                (previewConnectorGranted || reservationExitRoad != null);
             if (districtPreviewGuard)
             {
                 commandedSpeed = Mathf.Min(commandedSpeed, PreviewCruiseKmh);
                 if (distanceRemaining < 22f || currentIntersectionReserved != null)
                     commandedSpeed = Mathf.Min(commandedSpeed, PreviewJunctionKmh);
                 previewConnectorSpeedCap = 0f;
-                if (previewConnectorGranted && previewConnector != null)
+                if (previewPassCruise)
                 {
-                    // Decelerate on approach to the whole connector's sampled
-                    // curvature cap rather than accelerate into a tight bend.
-                    previewConnectorSpeedCap = PreviewCurvatureSpeed(previewConnector.MaxCurvature);
-                    commandedSpeed = Mathf.Min(commandedSpeed, previewConnectorSpeedCap);
+                    previewConnectorSpeedCap = previewPassSpeed;
+                    commandedSpeed = Mathf.Min(commandedSpeed, previewPassSpeed);
                 }
                 if (previewJunctionMustStop)
                     commandedSpeed = Mathf.Min(commandedSpeed, PreviewSafeSpeedKmh(previewStopGap));
@@ -1862,7 +1880,8 @@ namespace TrafficSystem
             if (previewConnectorBlocked) emergencyStop = true;
             isWaitingInTraffic = false;
 
-            if (CheckObstaclesAhead(targetPosition, junctionOutgoingRoad, out float closestDist, out Rigidbody leadVehicleRb))
+            bool obstacleAhead = CheckObstaclesAhead(targetPosition, junctionOutgoingRoad, out float closestDist, out Rigidbody leadVehicleRb);
+            if (obstacleAhead)
             {
                 if (districtPreviewGuard)
                 {
@@ -1972,11 +1991,18 @@ namespace TrafficSystem
 
             frontLeftCollider.steerAngle = currentSteerAngle;
             frontRightCollider.steerAngle = currentSteerAngle;
-            if (districtPreviewGuard && previewConnectorTracking && previewConnector != null)
+            bool tighterGeometry = false;
+            if (previewPassCruise && previewConnectorTracking && previewConnector != null)
             {
                 float liveCurvature = Mathf.Tan(currentSteerAngle * Mathf.Deg2Rad) / previewConnector.Wheelbase;
-                previewConnectorSpeedCap = Mathf.Min(previewConnectorSpeedCap, PreviewCurvatureSpeed(liveCurvature));
-                commandedSpeed = Mathf.Min(commandedSpeed, previewConnectorSpeedCap);
+                float liveCap = PreviewCurvatureSpeed(liveCurvature);
+                if (liveCap < previewPassSpeed)
+                {
+                    previewPassSpeed = liveCap; // never raise the nominal target mid-maneuver
+                    tighterGeometry = true;
+                }
+                previewConnectorSpeedCap = previewPassSpeed;
+                commandedSpeed = Mathf.Min(commandedSpeed, previewPassSpeed);
             }
 
             // 8. Dynamic Cornering Speed & Motor / Brakes
@@ -1986,6 +2012,11 @@ namespace TrafficSystem
                 float turnSeverity = Mathf.Clamp01((absAngle - 15f) / 35f);
                 float maxCornerSpeed = Mathf.Lerp(curveSpeed, 10f, turnSeverity); // 10 to 18 km/h on sharp turns
                 commandedSpeed = Mathf.Min(commandedSpeed, maxCornerSpeed);
+                if (previewPassCruise && maxCornerSpeed < previewPassSpeed)
+                {
+                    previewPassSpeed = previewConnectorSpeedCap = maxCornerSpeed;
+                    tighterGeometry = true;
+                }
             }
 
             // If car is facing backwards relative to target (localTarget.z < 0.2f):
@@ -2015,7 +2046,28 @@ namespace TrafficSystem
             float targetMotor = 0f;
             float targetBrake = 0f;
 
-            if (emergencyStop || speedDiff < (districtPreviewGuard ? -.25f : -2.5f) ||
+            // Only clear, owned junction travel gets the comfort controller.
+            // Every traffic/safety constraint retains the original brake logic,
+            // including a newly tightened geometry cap and hard overspeed.
+            bool smoothJunctionCruise = previewPassCruise && !emergencyStop &&
+                !yieldForIntersection && !terminalHold && !obstacleAhead && !crossApproachSensorFiltered &&
+                !tighterGeometry && localTarget.z > .2f && commandedSpeed > .1f &&
+                commandedSpeed >= previewPassSpeed - .01f && speedDiff >= -1.5f;
+            if (smoothJunctionCruise)
+            {
+                float error = Mathf.Abs(speedDiff);
+                previewCruiseSamples++;
+                previewCruiseErrorTotal += error;
+                previewCruiseErrorMax = Mathf.Max(previewCruiseErrorMax, error);
+                // Proportional native wheel torque with a small neutral band.
+                // Ease off the throttle rather than applying a full brake for
+                // tiny overspeed. No direct Rigidbody speed writes.
+                if (speedDiff > .1f)
+                    targetMotor = acceleration * Mathf.Clamp01((speedDiff - .1f) / 2f);
+                else if (speedDiff < -.15f)
+                    targetBrake = braking * .35f * Mathf.Clamp01((-speedDiff - .15f) / 1.35f);
+            }
+            else if (emergencyStop || speedDiff < (districtPreviewGuard ? -.25f : -2.5f) ||
                 (districtPreviewGuard && commandedSpeed <= .1f))
             {
                 targetBrake = braking;
@@ -2036,6 +2088,12 @@ namespace TrafficSystem
             currentMotorTorque = Mathf.MoveTowards(currentMotorTorque, targetMotor, (acceleration / torqueRampTime) * Time.fixedDeltaTime);
             currentBrakeTorque = Mathf.MoveTowards(currentBrakeTorque, targetBrake, (braking / 0.2f) * Time.fixedDeltaTime);
 
+            if (smoothJunctionCruise)
+            {
+                // Do not fight the brakes with residual motor torque.
+                if (targetBrake > 0f) currentMotorTorque = 0f;
+                else if (currentBrakeTorque > 0f) currentMotorTorque = 0f;
+            }
             if (districtPreviewGuard && targetBrake >= braking)
             {
                 // No residual motor torque or brake ramp on a safety stop.
