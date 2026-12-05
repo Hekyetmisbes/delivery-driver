@@ -295,6 +295,10 @@ public class CarController : MonoBehaviour
     private string districtLastCurb = "none";
     private Vector3 districtLastCurbPoint, districtLastCurbNormal;
     private float districtLastCurbImpact, districtLastCurbSpeed;
+    private readonly Dictionary<string, int> districtCurbLocations = new Dictionary<string, int>();
+    private int districtUnlistedCurbContacts, districtPreviousGc, districtSlowWithGc;
+    private int districtPreviousFixedCalls;
+    private readonly List<string> districtLongFrameDetails = new List<string>(16);
     private int districtInputState, districtInputChanges;
     private int districtTransitionFrames, districtTransitionSlow, districtSteadyFrames, districtSteadySlow;
     private float districtTransitionMax, districtSteadyMax;
@@ -323,6 +327,10 @@ public class CarController : MonoBehaviour
         districtLastCurb = "none";
         districtLastCurbPoint = districtLastCurbNormal = Vector3.zero;
         districtLastCurbImpact = districtLastCurbSpeed = 0f;
+        districtCurbLocations.Clear();
+        districtUnlistedCurbContacts = districtSlowWithGc = districtPreviousFixedCalls = 0;
+        districtPreviousGc = System.GC.CollectionCount(0);
+        districtLongFrameDetails.Clear();
         districtInputState = DistrictInputState();
         districtInputChanges = districtTransitionFrames = districtTransitionSlow = districtSteadyFrames = districtSteadySlow = 0;
         districtTransitionMax = districtSteadyMax = 0f;
@@ -350,12 +358,27 @@ public class CarController : MonoBehaviour
             "ms, steady frames/>33ms/max " + districtSteadyFrames + "/" + districtSteadySlow +
             "/" + districtSteadyMax.ToString("F2") + "ms; player controller fixed avg/max " +
             (districtPlayerFixedCalls > 0 ? districtPlayerFixedTotalMs / districtPlayerFixedCalls : 0d).ToString("F3") +
-            "/" + districtPlayerFixedMaxMs.ToString("F3") + "ms";
+            "/" + districtPlayerFixedMaxMs.ToString("F3") + "ms" +
+            "; slow frames with GC0 delta " + districtSlowWithGc +
+            "; long frame samples [" + string.Join("; ", districtLongFrameDetails) + "]" +
+            "; curb contact locations [" + DistrictCurbLocationSummary() + "]";
+    }
+
+    private string DistrictCurbLocationSummary()
+    {
+        var entries = new List<string>(districtCurbLocations.Count);
+        foreach (var pair in districtCurbLocations) entries.Add(pair.Key + "=" + pair.Value);
+        return string.Join(", ", entries) + ", other=" + districtUnlistedCurbContacts;
     }
 
     private void ObserveDistrictFrame()
     {
         double elapsed = Time.realtimeSinceStartupAsDouble - districtPreviewStarted;
+        int gc = System.GC.CollectionCount(0);
+        int gcDelta = gc - districtPreviousGc;
+        districtPreviousGc = gc;
+        int fixedDelta = districtPlayerFixedCalls - districtPreviousFixedCalls;
+        districtPreviousFixedCalls = districtPlayerFixedCalls;
         if (elapsed < 5d) return;
         float ms = Time.unscaledDeltaTime * 1000f;
         if (!float.IsFinite(ms) || ms <= 0f) return;
@@ -363,7 +386,15 @@ public class CarController : MonoBehaviour
         districtFrameSum += ms;
         if (ms > 33.33f) districtSlow33++;
         if (ms > 50f) districtSlow50++;
-        if (ms > 100f) districtSlow100++;
+        if (ms > 33.33f && gcDelta > 0) districtSlowWithGc++;
+        if (ms > 100f)
+        {
+            districtSlow100++;
+            if (districtLongFrameDetails.Count < 16)
+                districtLongFrameDetails.Add("frame " + Time.frameCount + " at " + elapsed.ToString("F2") +
+                    "s " + ms.ToString("F2") + "ms GC0 " + gcDelta + " player fixed steps " + fixedDelta +
+                    " focused " + Application.isFocused + " pos " + transform.position.ToString("F1"));
+        }
         // Observe the completed interval before reading this frame's new
         // input. Classify by the preceding observed input transition, not
         // by a key first received after the interval has already elapsed.
@@ -408,6 +439,10 @@ public class CarController : MonoBehaviour
         districtMaxCurbSpeed = Mathf.Max(districtMaxCurbSpeed, districtLastCurbImpact);
         districtLastCurbSpeed = districtPreStepSpeed;
         districtLastCurb = (hit.parent != null ? hit.parent.name + "/" : "") + hit.name;
+        if (districtCurbLocations.TryGetValue(districtLastCurb, out int prior))
+            districtCurbLocations[districtLastCurb] = prior + 1;
+        else if (districtCurbLocations.Count < 64) districtCurbLocations.Add(districtLastCurb, 1);
+        else districtUnlistedCurbContacts++;
         if (collision.contactCount > 0)
         {
             ContactPoint contact = collision.GetContact(0);
