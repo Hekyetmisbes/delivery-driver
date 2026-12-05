@@ -893,6 +893,8 @@ namespace TrafficSystem
         // Initial conservative preview tuning, not measured stopping-distance certification.
         private const float PreviewCruiseKmh = 30f;
         private const float PreviewJunctionKmh = 15f;
+        // Higher ceiling only for an owned, curvature-checked connector.
+        private const float PreviewGrantedJunctionKmh = 18f;
         private const float PreviewDeceleration = 2f;
         private const float PreviewReaction = .25f;
         private const float PreviewSensorRange = 28f;
@@ -1199,7 +1201,7 @@ namespace TrafficSystem
         private static float PreviewCurvatureSpeed(float curvature)
         {
             const float lateralAcceleration = 1.75f;
-            return Mathf.Min(PreviewJunctionKmh,
+            return Mathf.Min(PreviewGrantedJunctionKmh,
                 3.6f * Mathf.Sqrt(lateralAcceleration / Mathf.Max(.001f, Mathf.Abs(curvature))));
         }
 
@@ -1846,7 +1848,7 @@ namespace TrafficSystem
             if (districtPreviewGuard)
             {
                 commandedSpeed = Mathf.Min(commandedSpeed, PreviewCruiseKmh);
-                if (distanceRemaining < 22f || currentIntersectionReserved != null)
+                if (!previewPassCruise && (distanceRemaining < 22f || currentIntersectionReserved != null))
                     commandedSpeed = Mathf.Min(commandedSpeed, PreviewJunctionKmh);
                 previewConnectorSpeedCap = 0f;
                 if (previewPassCruise)
