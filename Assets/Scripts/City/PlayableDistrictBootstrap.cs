@@ -125,7 +125,7 @@ namespace DeliveryDriver.City
             for (int i=0; i<3 && pending.Count>=3; i++)
             {
                 var fragment = CurbHalfPlane(pending,edges[i],edges[(i+1)%3],sign,false);
-                if (fragment.Count>=3 && CurbArea(fragment)>0d) outside.Add(fragment);
+                if (fragment.Count>=3 && CurbArea(fragment)>1e-12) outside.Add(fragment);
                 pending = CurbHalfPlane(pending,edges[i],edges[(i+1)%3],sign,true);
             }
             removed = CurbArea(pending);
@@ -210,7 +210,9 @@ namespace DeliveryDriver.City
             if (indices.Length > 6000 || source.vertexCount > 20000)
             { reason = "source mesh budget"; return false; }
 
-            Vector3 origin = corner.transform.position;
+            // Mesh assets can contain absolute city coordinates; use a nearby
+            // render bounds origin rather than a possibly distant pivot.
+            Vector3 origin = renderer.bounds.center;
             var points = new Vector3[original.Length];
             for (int i=0;i<points.Length;i++) points[i] = corner.transform.TransformPoint(original[i]) - origin;
             var masks = new List<Vector3[]>();
@@ -291,7 +293,7 @@ namespace DeliveryDriver.City
                         float wb = (float)(CurbCross(pa,p,pc)/denominator);
                         float wc = (float)(CurbCross(pa,pb,p)/denominator);
                         float wa = 1f-wb-wc;
-                        vertices.Add(original[ia]*wa+original[ib]*wb+original[ic]*wc);
+                        vertices.Add(original[ia] + (original[ib]-original[ia])*wb + (original[ic]-original[ia])*wc);
                         if (normals.Length == original.Length)
                             ns.Add((normals[ia]*wa+normals[ib]*wb+normals[ic]*wc).normalized);
                         if (tangents.Length == original.Length)
