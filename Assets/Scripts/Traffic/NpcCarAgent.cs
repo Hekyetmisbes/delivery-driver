@@ -927,6 +927,7 @@ namespace TrafficSystem
         private float previewFollowGap, previewFollowSpeed, previewFollowClosing, previewFollowDesired, previewFollowCap;
         private int previewFollowSteps, previewFollowComfortSteps, previewFollowEmergencySteps;
         private int previewArrivalGapBlocks;
+        private int previewSharedJunctionGrants, previewReservedPathBlocks;
         private float previewNeighbourSpeedCap = PreviewCruiseKmh;
         private int previewLimitedSideSteps;
         private int previewRearResponsibilityHits, previewBrakeStarts;
@@ -1206,7 +1207,126 @@ namespace TrafficSystem
             return true;
         }
 
-        private bool TryPreparePreviewConnector(RoadIntersection node, SplineRoad outgoing)
+        // Broad conservative capsule chains for reservation admission only.
+        // Root-centred radius includes footprint center offset, the existing
+        // .5m clearance plus .25m tracking reserve. The continuous segment
+        // covers between samples independent of heading. No time-only release.
+        private static float PreviewReservationRadius(JunctionFootprint body) =>
+            body.center.magnitude + body.half.magnitude + .75f;
+
+        private static float PreviewPointSegmentSq(Vector2 p, Vector2 a, Vector2 b)
+        {
+            Vector2 d = b-a;
+            float sq = d.sqrMagnitude;
+            if (sq < .000001f) return (p-a).sqrMagnitude;
+            return (p-a-d*Mathf.Clamp01(Vector2.Dot(p-a,d)/sq)).sqrMagnitude;
+        }
+
+        private static float PreviewSegmentCross(Vector2 a, Vector2 b) => a.x*b.y-a.y*b.x;
+
+        private static float PreviewSegmentDistanceSq(Vector2 a, Vector2 b, Vector2 c, Vector2 d)
+        {
+            Vector2 u=b-a,v=d-c,w=c-a;
+            float den=PreviewSegmentCross(u,v);
+            if (Mathf.Abs(den) > .000001f)
+            {
+                float t=PreviewSegmentCross(w,v)/den, q=PreviewSegmentCross(w,u)/den;
+                if (t>=0f && t<=1f && q>=0f && q<=1f) return 0f;
+            }
+            return Mathf.Min(Mathf.Min(PreviewPointSegmentSq(a,c,d),PreviewPointSegmentSq(b,c,d)),
+                Mathf.Min(PreviewPointSegmentSq(c,a,b),PreviewPointSegmentSq(d,a,b)));
+        }
+
+        private static Vector2 PreviewConnectorRootAt(PreviewConnector c,int i)
+        {
+            Vector2 heading=Planar(c.Tangent[i]);
+            return Planar(c.Rear[i])-heading*c.RearZ-RightOf(heading)*c.RearX;
+        }
+
+        // Include the live approach and the physical exit-storage segment.
+        // An owner that finished tracking retains ownership, but its future
+        // envelope is only the outgoing lane, not the already traversed turn.
+        private bool PreviewBuildReservationPath(PreviewConnector c, RoadIntersection node, List<Vector2> path)
+        {
+            path.Clear();
+            if (rb == null || currentRoad == null) return false;
+            path.Add(Planar(rb.position));
+            SplineRoad exit;
+            bool forward;
+            float start;
+            if (c != null)
+            {
+                if (c.Node != node || c.Rear == null || c.Rear.Length < 2) return false;
+                int first = previewConnectorTracking && previewConnectorGranted ?
+                    Mathf.Clamp(c.Progress-1,0,c.Rear.Length-1) : 0;
+                if (first == 0)
+                {
+                    float total=currentRoad.GetTotalLength();
+                    float station=currentRoad.TToDistance(currentT);
+                    float remaining=isDrivingForwardOnRoad?total-station:station;
+                    float span=Mathf.Max(0f,remaining-c.StartRemaining);
+                    int steps=Mathf.CeilToInt(span);
+                    if (steps>40) return false;
+                    for (int i=1;i<=steps;i++)
+                    {
+                        float dist=station+(isDrivingForwardOnRoad?1f:-1f)*span*i/steps;
+                        path.Add(Planar(currentRoad.GetLanePosition(currentRoad.DistanceToT(dist),isDrivingForwardOnRoad)));
+                    }
+                }
+                for (int i=first;i<c.Rear.Length;i++) path.Add(PreviewConnectorRootAt(c,i));
+                exit=c.Outgoing; forward=c.Forward; start=0f;
+            }
+            else
+            {
+                if (reservationExitRoad == null || currentRoad != reservationExitRoad) return false;
+                exit=reservationExitRoad; forward=isDrivingForwardOnRoad;
+                float station=exit.TToDistance(exit.GetPreviewClosestT(rb.position));
+                start=forward?station:exit.GetTotalLength()-station;
+            }
+            if (exit == null) return false;
+            float length=exit.GetTotalLength();
+            float end=Mathf.Min(length,Mathf.Max(start,Mathf.Min(IntersectionExitClearance,length*.5f))+2f);
+            int exitSteps=Mathf.Max(1,Mathf.CeilToInt(end-start));
+            if (exitSteps>40) return false;
+            for (int i=0;i<=exitSteps;i++)
+            {
+                float dist=Mathf.Lerp(start,end,i/(float)exitSteps);
+                path.Add(Planar(exit.GetLanePosition(exit.DistanceToT(forward?dist:length-dist),forward)));
+            }
+            return path.Count>=2;
+        }
+
+        private readonly List<Vector2> previewReservationPath = new List<Vector2>(256);
+        private readonly List<Vector2> previewOtherReservationPath = new List<Vector2>(256);
+
+        private bool PreviewReservedPathsClear(PreviewConnector candidate, JunctionFootprint own,
+            NpcCarAgent owner, RoadIntersection node)
+        {
+            if (owner == null || !owner.districtPreviewGuard || !owner.isActiveAndEnabled ||
+                owner.currentIntersectionReserved != node || owner.districtPreviewFault ||
+                !owner.TryGetJunctionFootprint(out JunctionFootprint foreign,out _) ||
+                !PreviewBuildReservationPath(candidate,node,previewReservationPath) ||
+                !owner.PreviewBuildReservationPath(owner.previewConnectorGranted?owner.previewConnector:null,node,previewOtherReservationPath))
+                return false;
+            float radius=PreviewReservationRadius(own)+PreviewReservationRadius(foreign);
+            float limit=radius*radius;
+            for (int i=1;i<previewReservationPath.Count;i++)
+            {
+                Vector2 a=previewReservationPath[i-1],b=previewReservationPath[i];
+                for (int j=1;j<previewOtherReservationPath.Count;j++)
+                {
+                    Vector2 c=previewOtherReservationPath[j-1],d=previewOtherReservationPath[j];
+                    if (Mathf.Max(a.x,b.x)+radius<Mathf.Min(c.x,d.x) ||
+                        Mathf.Max(c.x,d.x)+radius<Mathf.Min(a.x,b.x) ||
+                        Mathf.Max(a.y,b.y)+radius<Mathf.Min(c.y,d.y) ||
+                        Mathf.Max(c.y,d.y)+radius<Mathf.Min(a.y,b.y)) continue;
+                    if (!(PreviewSegmentDistanceSq(a,b,c,d)>limit)) return false;
+                }
+            }
+            return true;
+        }
+
+        private bool TryPreparePreviewConnector(RoadIntersection node, SplineRoad outgoing, HashSet<NpcCarAgent> owners)
         {
             if (previewConnectorGranted) return previewConnector != null && previewConnector.Node == node &&
                 previewConnector.Outgoing == outgoing && previewConnector.Incoming == currentRoad;
@@ -1252,6 +1372,22 @@ namespace TrafficSystem
             {
                 RejectPreviewConnector(node, outgoing, "passed connector start");
                 return false;
+            }
+            // A second grant is permitted only when both reserved movement
+            // envelopes are disjoint. Current bodies alone cannot prove that.
+            if (owners != null)
+            {
+                foreach (var owner in owners)
+                {
+                    if (!PreviewReservedPathsClear(c,own,owner,node))
+                    {
+                        previewExitBlocker = owner != null ? owner.rb : null;
+                        previewConnectorStatus = "reserved movement conflict";
+                        previewReservedPathBlocks++;
+                        return false;
+                    }
+                }
+                if (owners.Count > 0) previewSharedJunctionGrants++;
             }
             // Pick one conservative speed for this maneuver. The 15% curvature
             // reserve allows ordinary steering corrections without changing it.
@@ -1347,6 +1483,7 @@ namespace TrafficSystem
                 ", early checks/opposing clear " + previewEarlyCheckSteps + "/" + previewOpposingLaneClearSteps +
                 ", dynamic pose retries " + previewDynamicPoseRetries +
                 ", predicted arrival gap blocks " + previewArrivalGapBlocks +
+                ", shared junction grants/path blocks " + previewSharedJunctionGrants + "/" + previewReservedPathBlocks +
                 ", connector speed cap " + previewConnectorSpeedCap.ToString("F1") + "km/h" +
                 ", clear junction cruise samples/avg/max error " + previewCruiseSamples + "/" +
                 (previewCruiseSamples > 0 ? previewCruiseErrorTotal / previewCruiseSamples : 0f).ToString("F2") +
@@ -1377,7 +1514,7 @@ namespace TrafficSystem
 
         // Admission-only check, called by the existing arbiter before a new
         // grant. Never revoke a live owner, never exempt an obstacle.
-        internal bool CanEnterDistrictPreviewExit(RoadIntersection node, SplineRoad outgoing)
+        internal bool CanEnterDistrictPreviewExit(RoadIntersection node, SplineRoad outgoing, HashSet<NpcCarAgent> owners = null)
         {
             previewExitBlocked = true;
             previewExitBlocker = null;
@@ -1406,7 +1543,7 @@ namespace TrafficSystem
                 previewExitBlocker = districtPreviewPlayer;
                 return false;
             }
-            if (!TryPreparePreviewConnector(node, outgoing)) return false;
+            if (!TryPreparePreviewConnector(node, outgoing, owners)) return false;
             previewExitBlocked = false;
             return true;
         }
@@ -1456,6 +1593,7 @@ namespace TrafficSystem
             ResetPreviewFollowing();
             previewFollowSteps = previewFollowComfortSteps = previewFollowEmergencySteps = 0;
             previewArrivalGapBlocks = 0;
+            previewSharedJunctionGrants = previewReservedPathBlocks = 0;
             previewLimitedSideSteps = 0;
             previewRearResponsibilityHits = previewBrakeStarts = 0;
             previewWasEmergency = previewWasFullBrake = false;
