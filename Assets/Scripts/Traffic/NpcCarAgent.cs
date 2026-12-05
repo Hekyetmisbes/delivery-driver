@@ -919,6 +919,7 @@ namespace TrafficSystem
         private Collider previewObstacle;
         private string previewSensor, previewClassification;
         private float previewObstacleDistance;
+        private int previewClearSideHits, previewClearRearHits;
 
         // Forward-only directed connector; planning is not ownership.
         private sealed class PreviewConnector
@@ -1280,6 +1281,7 @@ namespace TrafficSystem
                 "/" + previewCruiseErrorMax.ToString("F2") + "km/h" +
                 ", exit blocked " + previewExitBlocked + " by " + BodyName(previewExitBlocker) +
                 ", predictive " + previewPredictiveStop + " by " + BodyName(previewPredictiveBlocker) +
+                ", lane perception clear side/rear hits " + previewClearSideHits + "/" + previewClearRearHits +
                 ", sensor " + (previewSensor ?? "none") + " obstacle " +
                 (previewObstacle != null ? previewObstacle.name + "/" + BodyName(previewObstacle.attachedRigidbody) : "none") +
                 " " + previewObstacleDistance.ToString("F1") + "m " + (previewClassification ?? "");
@@ -1365,6 +1367,7 @@ namespace TrafficSystem
             districtPreviewFault = false;
             previewStoppedSeconds = previewLongestStop = previewDistance = previewRemaining = previewCommand = previewTargetZ = 0f;
             previewRoadChanges = 0;
+            previewClearSideHits = previewClearRearHits = 0;
             previewConnectorRejects = previewConnectorCompleted = 0;
             previewEarlyCheckSteps = previewOpposingLaneClearSteps = 0;
             previewDynamicPoseRetries = 0;
@@ -2219,7 +2222,10 @@ namespace TrafficSystem
                 // Within lateral distance of 3.8m and longitudinal zone (-1.8m to +5.5m)
                 if (Mathf.Abs(localOther.x) < 3.8f && localOther.z > -1.8f && localOther.z < 5.5f)
                 {
-                    // Check if other is the Player vehicle: NPC always yields to the Player!
+                    // A side/rear detection is not automatically a forward obstacle.
+                    if (districtPreviewGuard && PreviewClearRoadNeighbour(otherRb, targetPosition)) continue;
+
+                    // Legacy priority remains for unproven conflicts and non-preview traffic.
                     bool otherIsPlayer = otherRb.GetComponent<CarController>() != null || col.GetComponentInParent<CarController>() != null;
 
                     // If other is ahead of us, or side-by-side and has priority
@@ -2248,6 +2254,93 @@ namespace TrafficSystem
             return closestDistance < float.MaxValue;
         }
 
+        // Midblock perception only. The broad sensors collect candidates; a
+        // known vehicle is not a lead solely because a wide cast hit its side.
+        // Require physical footprint separation and bounded lateral motion,
+        // and leave the independent relative-motion collision brake intact.
+        private bool PreviewClearRoadNeighbour(Rigidbody other, Vector3 targetPosition)
+        {
+            if (other == null || other == rb || currentRoad == null ||
+                currentIntersectionReserved != null || queuedIntersection != null ||
+                previewConnectorTracking || previewConnectorGranted || reservationExitRoad != null ||
+                isWaitingForTurnaround || previewRemaining <= 22f ||
+                !other.gameObject.activeInHierarchy || other.isKinematic) return false;
+
+            Collider[] otherColliders;
+            if (other == districtPreviewPlayer) otherColliders = districtPreviewPlayerColliders;
+            else
+            {
+                NpcCarAgent agent = other.GetComponent<NpcCarAgent>();
+                if (agent == null || !agent.districtPreviewGuard || !agent.isActiveAndEnabled ||
+                    agent.IsControlledExternally || agent.currentRoad == null ||
+                    agent.currentIntersectionReserved != null || agent.previewConnectorTracking ||
+                    agent.previewConnectorGranted || agent.reservationExitRoad != null ||
+                    agent.previewRemaining <= 22f) return false;
+                otherColliders = agent.obstacleBodyColliders;
+            }
+            if (!TryGetJunctionFootprint(out JunctionFootprint own, out Vector2 heading) ||
+                !TryGetBodyFootprint(other, other.transform, otherColliders, out JunctionFootprint foreign, out Vector2 otherHeading))
+                return false;
+            Vector2 root = Planar(transform.position), otherRoot = Planar(other.transform.position);
+            if (!(FootprintSeparation(own, root, heading, JunctionFootprintMargin, foreign, otherRoot, otherHeading) > 0f))
+                return false;
+
+            Vector3 localTarget = transform.InverseTransformPoint(targetPosition);
+            if (localTarget.z < 5f || Mathf.Abs(Vector2.Dot(heading, otherHeading)) < .98f) return false;
+            float desiredSteer = Mathf.Clamp(Mathf.Atan2(localTarget.x, localTarget.z) * Mathf.Rad2Deg, -maxSteerAngle, maxSteerAngle);
+            float steer = Mathf.Max(Mathf.Abs(desiredSteer), Mathf.Abs(currentSteerAngle));
+            if (steer > 4f) return false;
+            Vector2 front = Planar((frontLeftCollider.transform.position + frontRightCollider.transform.position) * .5f);
+            Vector2 rear = Planar((rearLeftCollider.transform.position + rearRightCollider.transform.position) * .5f);
+            float wheelbase = Vector2.Dot(front - rear, heading);
+            if (!(wheelbase > .5f)) return false;
+
+            Vector2 ownVelocity = Planar(rb.linearVelocity), foreignVelocity = Planar(other.linearVelocity);
+            if (Vector2.Dot(ownVelocity, heading) < -.1f) return false;
+            float speed = Mathf.Max(ownVelocity.magnitude, PreviewCruiseKmh / 3.6f);
+            float horizon = Mathf.Max(2f, PreviewReaction + ownVelocity.magnitude / PreviewDeceleration);
+            // Do not classify beyond the current road approach or at extreme speeds.
+            if (horizon > 5f || speed * horizon + lookAheadDistance > previewRemaining) return false;
+            float ownYaw = Mathf.Max(rb.angularVelocity.magnitude, speed * Mathf.Tan(steer * Mathf.Deg2Rad) / wheelbase);
+            float foreignYaw = other.angularVelocity.magnitude;
+            Vector2 right = RightOf(heading), otherRight = RightOf(otherHeading);
+            Vector2 delta = otherRoot - root + otherRight * foreign.center.x +
+                otherHeading * foreign.center.y - right * own.center.x - heading * own.center.y;
+            float lateral = Vector2.Dot(delta, right);
+            float foreignWidth = Mathf.Abs(Vector2.Dot(otherRight, right)) * foreign.half.x +
+                Mathf.Abs(Vector2.Dot(otherHeading, right)) * foreign.half.y;
+            float gap = Mathf.Abs(lateral) - own.half.x - foreignWidth;
+            float signedClosing = -Mathf.Sign(lateral) * Vector2.Dot(foreignVelocity - ownVelocity, right);
+            // Bound yaw-induced translation and footprint rotation in addition
+            // to measured relative lateral velocity. Unknown/closing geometry
+            // keeps normal braking; this proof is repeated on each sensor hit.
+            float turnBudget = .5f * horizon * horizon * (speed * ownYaw + foreignVelocity.magnitude * foreignYaw) +
+                horizon * (own.Radius * ownYaw + foreign.Radius * foreignYaw);
+            float clearance = gap - Mathf.Max(0f, signedClosing) * horizon - turnBudget;
+            if (clearance > JunctionFootprintMargin)
+            {
+                previewClearSideHits++;
+                return true;
+            }
+
+            // A genuinely rear-only, aligned follower is responsible for its
+            // own stopping distance. Braking its forward-moving leader would
+            // make a rear-end encounter worse. Never exempt existing overlap,
+            // a cut-in, reverse motion, or a turning/side-by-side body.
+            float foreignLength = Mathf.Abs(Vector2.Dot(otherRight, heading)) * foreign.half.x +
+                Mathf.Abs(Vector2.Dot(otherHeading, heading)) * foreign.half.y;
+            float rearGap = -Vector2.Dot(delta, heading) - own.half.y - foreignLength;
+            if (Vector2.Dot(heading, otherHeading) > .98f &&
+                Vector2.Dot(foreignVelocity, heading) >= -.1f &&
+                rearGap > JunctionFootprintMargin && turnBudget < JunctionFootprintMargin &&
+                Mathf.Abs(Vector2.Dot(foreignVelocity - ownVelocity, right)) * horizon < JunctionFootprintMargin)
+            {
+                previewClearRearHits++;
+                return true;
+            }
+            return false;
+        }
+
         private void CheckRay(Vector3 origin, Vector3 dir, float distance, float radius,
             Vector3 targetPosition, SplineRoad junctionOutgoingRoad, string sensor, bool whisker,
             ref float closestDist, ref Rigidbody closestRb)
@@ -2262,7 +2355,8 @@ namespace TrafficSystem
 
             bool blocking = IsBlockingObstacle(hit.collider);
             string classification = "filtered surface or own collider";
-            if (blocking && !IsClearStoppedCrossApproach(hit.rigidbody, targetPosition, junctionOutgoingRoad, whisker, out classification))
+            bool clearNeighbour = blocking && districtPreviewGuard && PreviewClearRoadNeighbour(hit.rigidbody, targetPosition);
+            if (blocking && !clearNeighbour && !IsClearStoppedCrossApproach(hit.rigidbody, targetPosition, junctionOutgoingRoad, whisker, out classification))
             {
                 AcceptObstacle(hit, sensor, classification, ref closestDist, ref closestRb);
                 return;
@@ -2290,12 +2384,13 @@ namespace TrafficSystem
                 return;
             }
 
-            if (blocking) RecordCrossApproachFilter(whisker);
+            if (blocking && !clearNeighbour) RecordCrossApproachFilter(whisker);
             for (int i = 0; i < count; i++)
             {
                 RaycastHit candidate = buffer[i];
                 if (!IsBlockingObstacle(candidate.collider)) continue;
                 if (blocking && candidate.rigidbody == hit.rigidbody) continue; // Whole body checked above.
+                if (districtPreviewGuard && PreviewClearRoadNeighbour(candidate.rigidbody, targetPosition)) continue;
                 if (IsClearStoppedCrossApproach(candidate.rigidbody, targetPosition, junctionOutgoingRoad, whisker, out string candidateClassification))
                 {
                     RecordCrossApproachFilter(whisker);
