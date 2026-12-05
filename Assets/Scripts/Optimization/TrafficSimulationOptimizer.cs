@@ -258,6 +258,16 @@ namespace DeliveryDriver.Optimization
                 float sqrDistance = dx * dx + dz * dz;
                 npcDistances[npc] = Mathf.Sqrt(sqrDistance);
 
+                // The audited preview uses native Rigidbody/WheelCollider
+                // physics at every active distance. Its spawner owns lifetime.
+                // Do not make it kinematic or throttle its driving logic.
+                if (npc.IsDistrictPreviewGuarded)
+                {
+                    npcUpdateIntervals[npc] = 1;
+                    activeNPCs++;
+                    continue;
+                }
+
                 // Determine update interval and state
                 int updateInterval = DetermineUpdateIntervalSqr(sqrDistance, nearSqr, midSqr, farSqr, veryFarSqr);
                 npcUpdateIntervals[npc] = updateInterval;
@@ -414,10 +424,9 @@ namespace DeliveryDriver.Optimization
         /// </summary>
         public bool ShouldNPCUpdate(NpcCarAgent npc)
         {
-            if (!npcUpdateIntervals.ContainsKey(npc))
+            if (npc == null || npc.IsDistrictPreviewGuarded ||
+                !npcUpdateIntervals.TryGetValue(npc, out int interval))
                 return true;
-
-            int interval = npcUpdateIntervals[npc];
             return frameCounter % interval == 0;
         }
 
