@@ -1640,6 +1640,7 @@ namespace DeliveryDriver.EditorTools
         // Batch-only metadata from the same samples that produced the road mesh.
         // Never used to mutate or rebuild a previously saved pilot.
         private Dictionary<SplineRoad, int> batchCrosswalkRows;
+        private readonly Dictionary<SplineRoad, List<Vector3>> batchRoadMouthSamples = new Dictionary<SplineRoad, List<Vector3>>();
         private int batchCrosswalkPlaced, batchCrosswalkOmitted, batchCrosswalkShortened;
         private int batchCornerBadFaces, batchCornerShort;
         private float batchMouthMaxDelta;
@@ -1657,7 +1658,11 @@ namespace DeliveryDriver.EditorTools
             {
                 if (batchCrosswalkRows == null) batchCrosswalkRows = new Dictionary<SplineRoad, int>();
                 SplineRoad batchRoad = roadObj.GetComponent<SplineRoad>();
-                if (batchRoad != null) batchCrosswalkRows[batchRoad] = visualSamples.Count;
+                if (batchRoad != null)
+                {
+                    batchCrosswalkRows[batchRoad] = visualSamples.Count;
+                    batchRoadMouthSamples[batchRoad] = visualSamples;
+                }
             }
 
             GameObject asphalt = EnsureChild(roadObj.transform, "Asphalt");
@@ -3007,7 +3012,9 @@ namespace DeliveryDriver.EditorTools
             for (int i = 1; i < samples.Count - 1; i++)
             {
                 float distance = distances[i];
-                if (distance > fromDistance && distance < toDistance)
+                // Do not create almost-coincident cut rows in a newly baked batch.
+                float tolerance = batchEndpointDegrees != null ? .001f : 0f;
+                if (distance > fromDistance + tolerance && distance < toDistance - tolerance)
                 {
                     trimmed.Add(samples[i]);
                 }
@@ -3040,7 +3047,9 @@ namespace DeliveryDriver.EditorTools
                 if (!batchEndpointDegrees.TryGetValue(endpoint, out int degree) || degree < 3) return 0f;
                 float trim = Mathf.Max(intersectionRoadTrimDistance, roadWidth * 0.5f + sidewalkWidth + 0.5f);
                 if (totalRoadDistance > 0.5f) trim = Mathf.Min(trim, totalRoadDistance * 0.45f);
-                return Mathf.Max(0f, trim - 0.15f);
+                // Batch junctions consume the exact trimmed mouth below.
+                // No deliberate overlap is required at a shared boundary.
+                return Mathf.Max(0f, trim);
             }
             Vector3 intersectionPos;
             if (!TryFindNearbyIntersectionOrVisual(endpoint, out intersectionPos, out int branchCount))
@@ -5094,6 +5103,16 @@ namespace DeliveryDriver.EditorTools
                     }
                 }
 
+                if (batchEndpointDegrees != null)
+                {
+                    if (branchRoad == null || !batchRoadMouthSamples.TryGetValue(branchRoad, out var exact) ||
+                        exact.Count < 2)
+                        throw new System.InvalidOperationException("Missing batch road mouth: " + visual.name);
+                    int row = sortedBranches[i].IsStart ? 0 : exact.Count - 1;
+                    mouthCenters[i] = exact[row];
+                    rights[i] = GetPathRight(exact, row) * (sortedBranches[i].IsStart ? 1f : -1f);
+                    dirs[i] = Vector3.Cross(rights[i], Vector3.up).normalized;
+                }
                 mouthL[i] = mouthCenters[i] - rights[i] * halfRoad;
                 mouthR[i] = mouthCenters[i] + rights[i] * halfRoad;
                 swL[i] = mouthCenters[i] - rights[i] * (halfRoad + sw);
@@ -5156,7 +5175,7 @@ namespace DeliveryDriver.EditorTools
                         cornerInner.Add(innerPt);
                         cornerOuter.Add(outerPt);
 
-                        if (s > 0 && s < throughSteps)
+                        if (batchEndpointDegrees == null && s > 0 && s < throughSteps)
                         {
                             asphaltPerimeter.Add(innerPt);
                         }
@@ -5259,7 +5278,7 @@ namespace DeliveryDriver.EditorTools
                             cornerInner.Add(innerPt);
                             cornerOuter.Add(outerPt);
 
-                            if (sIdx > 0 && sIdx < steps)
+                            if (batchEndpointDegrees == null && sIdx > 0 && sIdx < steps)
                             {
                                 asphaltPerimeter.Add(innerPt);
                             }
@@ -5267,11 +5286,20 @@ namespace DeliveryDriver.EditorTools
                     }
                 }
 
+                if (batchEndpointDegrees != null)
+                {
+                    if (sw > .01f && !TryRepairBatchCornerRows(cornerInner, cornerOuter, startAsphalt, endAsphalt, startSW, endSW))
+                        throw new System.InvalidOperationException("Unresolved batch curb corner: " + visual.name + " arm " + i);
+                    for (int k = 1; k + 1 < cornerInner.Count; k++) asphaltPerimeter.Add(cornerInner[k]);
+                }
                 if (sw > 0.01f)
                 {
                     cornerSidewalks.Add((cornerInner, cornerOuter));
                 }
             }
+
+            if (batchEndpointDegrees != null)
+                ValidateBatchJunctionTop(visual.name, origin, asphaltPerimeter, cornerSidewalks);
 
             // 2. Resolve Materials from Procedural System
             Material aspMat = roadMaterial != null && !AssetDatabase.GetAssetPath(roadMaterial).Contains("LowPolyCity")
@@ -5397,8 +5425,16 @@ namespace DeliveryDriver.EditorTools
 
                 float swTopHeight = roadYOffset + sidewalkHeightOffset;
 
-                foreach (var corner in cornerSidewalks)
+                for (int cornerIndex = 0; cornerIndex < cornerSidewalks.Count; cornerIndex++)
                 {
+                    var corner = cornerSidewalks[cornerIndex];
+                    if (batchEndpointDegrees != null)
+                    {
+                        int next = (cornerIndex + 1) % N;
+                        AppendBatchCornerProfile(swVerts, swUvs, swTris, corner.inner, corner.outer,
+                            mouthCenters[cornerIndex], rights[cornerIndex], mouthCenters[next], rights[next], halfRoad);
+                        continue;
+                    }
                     List<Vector3> inner = corner.inner;
                     List<Vector3> outer = corner.outer;
                     int count = inner.Count;
@@ -5592,6 +5628,125 @@ namespace DeliveryDriver.EditorTools
             public Vector3 Position;
             public BatchMarkingVertex(Vector2 param, Vector3 position)
             { Param = param; Position = position; }
+        }
+
+        // New batch geometry only. The exact road-mouth vertices define both
+        // ends of the corner. Reject folded strips rather than emit holes.
+        private static bool BatchCornerRowsValid(List<Vector3> inner, List<Vector3> outer)
+        {
+            if (inner.Count < 2 || inner.Count != outer.Count) return false;
+            var faces = new List<List<BatchMarkingVertex>>();
+            for (int i = 0; i + 1 < inner.Count; i++)
+            {
+                if (!AddBatchTopFace(faces, inner[i], inner[i+1], outer[i]) ||
+                    !AddBatchTopFace(faces, outer[i], inner[i+1], outer[i+1])) return false;
+            }
+            return true;
+        }
+
+        private static bool AddBatchTopFace(List<List<BatchMarkingVertex>> faces, Vector3 a, Vector3 b, Vector3 c)
+        {
+            if (!(BatchUpArea(a,b,c) > .000001d)) return false;
+            var face = new List<BatchMarkingVertex> {
+                new BatchMarkingVertex(Vector2.zero,a), new BatchMarkingVertex(Vector2.zero,b),
+                new BatchMarkingVertex(Vector2.zero,c) };
+            foreach (var prior in faces)
+                if (BatchMarkingOverlap(prior, face)) return false;
+            faces.Add(face);
+            return true;
+        }
+
+        private static bool TryRepairBatchCornerRows(List<Vector3> inner, List<Vector3> outer,
+            Vector3 a, Vector3 b, Vector3 c, Vector3 d)
+        {
+            if (BatchCornerRowsValid(inner,outer)) return true;
+            // First retain the asphalt fillet and replace only its folding
+            // offset. If still invalid, try the simple matched chord strip.
+            if (inner.Count >= 2)
+            {
+                outer.Clear();
+                for (int i = 0; i < inner.Count; i++)
+                    outer.Add(Vector3.Lerp(c,d,i/(float)(inner.Count-1)));
+                if (BatchCornerRowsValid(inner,outer)) return true;
+            }
+            inner.Clear(); outer.Clear();
+            inner.Add(a); inner.Add(b); outer.Add(c); outer.Add(d);
+            return BatchCornerRowsValid(inner,outer);
+        }
+
+        private static void ValidateBatchJunctionTop(string name, Vector3 origin, List<Vector3> perimeter,
+            List<(List<Vector3> inner, List<Vector3> outer)> corners)
+        {
+            var faces = new List<List<BatchMarkingVertex>>();
+            for (int i = 0; i < perimeter.Count; i++)
+                if (!AddBatchTopFace(faces,origin,perimeter[(i+1)%perimeter.Count],perimeter[i]))
+                    throw new System.InvalidOperationException("Folded or overlapping batch asphalt fan: " + name);
+            foreach (var corner in corners)
+                for (int i = 0; i + 1 < corner.inner.Count; i++)
+                    if (!AddBatchTopFace(faces,corner.inner[i],corner.inner[i+1],corner.outer[i]) ||
+                        !AddBatchTopFace(faces,corner.outer[i],corner.inner[i+1],corner.outer[i+1]))
+                        throw new System.InvalidOperationException("Overlapping batch curb/asphalt boundary: " + name);
+        }
+
+        private void AppendBatchCornerProfile(List<Vector3> vertices, List<Vector2> uv, List<int> tris,
+            List<Vector3> inner, List<Vector3> outer, Vector3 startCenter, Vector3 startRight,
+            Vector3 endCenter, Vector3 endRight, float halfRoad)
+        {
+            int columns = Mathf.Max(2, sidewalkCrossSegments + 2);
+            float bevel = Mathf.Clamp(sidewalkBevelWidth,0f,sidewalkWidth);
+            int start = vertices.Count;
+            for (int row = 0; row < inner.Count; row++)
+            {
+                float v = row/(float)(inner.Count-1);
+                for (int col = 0; col < columns; col++)
+                {
+                    float u = col/(float)(columns-1);
+                    float distance = sidewalkWidth*u;
+                    Vector3 p = Vector3.Lerp(inner[row],outer[row],u);
+                    // Same expression and height profile as AppendSidewalkSide
+                    // at both seams, including its road-side bevel.
+                    if (row == 0) p = startCenter - startRight*(halfRoad+distance);
+                    else if (row == inner.Count-1) p = endCenter + endRight*(halfRoad+distance);
+                    float ramp = bevel > .001f ? Mathf.Clamp01(distance/bevel) : 1f;
+                    vertices.Add(AdjustRoadVertexToGround(p,roadYOffset+Mathf.SmoothStep(0f,sidewalkHeightOffset,ramp),false));
+                    uv.Add(new Vector2(u,v));
+                }
+            }
+            for (int row = 0; row+1 < inner.Count; row++)
+                for (int col = 0; col+1 < columns; col++)
+                {
+                    int a = start+row*columns+col, b = a+1, c = a+columns, d = c+1;
+                    if (!(BatchUpArea(vertices[a],vertices[c],vertices[b]) > .000001d) ||
+                        !(BatchUpArea(vertices[b],vertices[c],vertices[d]) > .000001d))
+                        throw new System.InvalidOperationException("Folded batch curb profile");
+                    tris.Add(a); tris.Add(c); tris.Add(b);
+                    tris.Add(b); tris.Add(c); tris.Add(d);
+                }
+            // Keep a separate wall normal at the outer skirt. With a bevel
+            // the inner edge is already the asphalt height; no duplicate step.
+            AppendBatchCornerWall(vertices,uv,tris,inner.Count,start,columns,columns-1,false);
+            if (bevel <= .001f && sidewalkHeightOffset > .001f)
+                AppendBatchCornerWall(vertices,uv,tris,inner.Count,start,columns,0,true);
+        }
+
+        private void AppendBatchCornerWall(List<Vector3> vertices, List<Vector2> uv, List<int> tris,
+            int rows,int start,int columns,int column,bool inside)
+        {
+            int wall = vertices.Count;
+            for (int i = 0; i < rows; i++)
+            {
+                Vector3 top = vertices[start+i*columns+column];
+                Vector3 bottom = top - Vector3.up*(sidewalkHeightOffset+(inside?0f:.35f));
+                vertices.Add(top); vertices.Add(bottom);
+                uv.Add(new Vector2(0f,i/(float)(rows-1)));
+                uv.Add(new Vector2(1f,i/(float)(rows-1)));
+            }
+            for (int i = 0; i+1 < rows; i++)
+            {
+                int a=wall+i*2,b=a+1,c=a+2,d=a+3;
+                if (inside) { tris.Add(a);tris.Add(b);tris.Add(c);tris.Add(c);tris.Add(b);tris.Add(d); }
+                else { tris.Add(a);tris.Add(c);tris.Add(b);tris.Add(c);tris.Add(d);tris.Add(b); }
+            }
         }
 
         private static double BatchUpArea(Vector3 a, Vector3 b, Vector3 c)
