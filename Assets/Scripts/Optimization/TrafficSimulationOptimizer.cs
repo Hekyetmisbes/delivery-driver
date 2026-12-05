@@ -249,7 +249,7 @@ namespace DeliveryDriver.Optimization
             for (int i = registeredNPCs.Count - 1; i >= 0; i--)
             {
                 NpcCarAgent npc = registeredNPCs[i];
-                if (npc == null) continue;
+                if (npc == null || !npc.gameObject.activeInHierarchy) continue;
 
                 // Calculate distance
                 Vector3 npcPos = npc.transform.position;
