@@ -332,7 +332,7 @@ namespace DeliveryDriver.EditorTools
                     scenes=new[]{scenePath},
                     locationPathName=exe,
                     target=BuildTarget.StandaloneWindows64,
-                    options=BuildOptions.Development|BuildOptions.StrictMode
+                    options=BuildOptions.Development|BuildOptions.StrictMode|BuildOptions.CleanBuildCache
                 });
             }
             finally
@@ -535,6 +535,30 @@ namespace DeliveryDriver.EditorTools
             previewJunctionWait=previewTrafficWait=previewStationary=0;
             previewLastFrame=-1;previewSlow33=previewSlow50=previewSlow100=0;previewWarmupMax=0f;
             previewActive.Clear();previewLive.Clear();previewGone.Clear();
+        }
+    }
+
+    // Operates only on the transient scene supplied by the district build.
+    // No asset import, saved scene edits, or project-wide batching changes.
+    internal sealed class DistrictCurbVisualBuildProcessor : UnityEditor.Build.IProcessSceneWithReport
+    {
+        public int callbackOrder => -1000;
+
+        public void OnProcessScene(Scene scene, BuildReport report)
+        {
+            string expected = SessionState.GetString("DeliveryDriver.PlayableDistrict.BuildOutput", "");
+            if (report == null || string.IsNullOrEmpty(expected) ||
+                !BuildPipeline.isBuildingPlayer ||
+                report.summary.platform != BuildTarget.StandaloneWindows64 ||
+                !string.Equals(Path.GetFullPath(report.summary.outputPath), Path.GetFullPath(expected),
+                    StringComparison.OrdinalIgnoreCase) ||
+                !scene.path.StartsWith("Assets/ProceduralPilotTests/", StringComparison.Ordinal) ||
+                !scene.name.StartsWith("PlayableDistrict_RoadRepairPilot_", StringComparison.Ordinal)) return;
+            var entries = scene.GetRootGameObjects().SelectMany(o =>
+                o.GetComponentsInChildren<PlayableDistrictBootstrap>(true)).ToArray();
+            if (entries.Length != 1 || !entries[0].isActiveAndEnabled)
+                throw new InvalidOperationException("Expected exactly one district bootstrap in build scene.");
+            entries[0].BakeCurbVisualsForDistrictBuild();
         }
     }
 }
