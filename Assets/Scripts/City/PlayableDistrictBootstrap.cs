@@ -158,6 +158,97 @@ namespace DeliveryDriver.City
             return true;
         }
 
+        private static double CurbPlaneY(Vector3[] t,CurbPoint p)
+        {
+            var a=new CurbPoint(t[0]); var b=new CurbPoint(t[1]); var c=new CurbPoint(t[2]);
+            double den=CurbCross(a,b,c);
+            if (Math.Abs(den)<1e-12) return double.NaN;
+            return t[0].y+(t[1].y-t[0].y)*CurbCross(a,p,c)/den+
+                (t[2].y-t[0].y)*CurbCross(a,b,p)/den;
+        }
+
+        // Partition a projected mask by height as well as by its three
+        // edges. Road wins ties within .5mm; the complementary corner rule
+        // prevents both sides from deleting a shared surface.
+        private static bool SubtractHigherCurbMask(List<CurbPoint> polygon,Vector3[] subject,Vector3[] mask,
+            bool roadWinsTie,List<List<CurbPoint>> output,out double removed,out double error)
+        {
+            removed=error=0d;
+            var edges=new[]{new CurbPoint(mask[0]),new CurbPoint(mask[1]),new CurbPoint(mask[2])};
+            double cross=CurbCross(edges[0],edges[1],edges[2]);
+            if (Math.Abs(cross)<1e-12) { output.Add(polygon); return true; }
+            double sign=Math.Sign(cross);
+            var pending=polygon;
+            var outside=new List<List<CurbPoint>>(4);
+            for (int i=0;i<3 && pending.Count>=3;i++)
+            {
+                var piece=CurbHalfPlane(pending,edges[i],edges[(i+1)%3],sign,false);
+                if (piece.Count>=3 && CurbArea(piece)>1e-12) outside.Add(piece);
+                pending=CurbHalfPlane(pending,edges[i],edges[(i+1)%3],sign,true);
+            }
+            if (pending.Count>=3)
+            {
+                double threshold=roadWinsTie?-.0005d:.0005d;
+                double Height(CurbPoint p)=>CurbPlaneY(mask,p)-CurbPlaneY(subject,p)-threshold;
+                var high=new List<CurbPoint>(pending.Count+1);
+                var low=new List<CurbPoint>(pending.Count+1);
+                CurbPoint prev=pending[pending.Count-1]; double dp=Height(prev);
+                if (double.IsNaN(dp)||double.IsInfinity(dp)) return false;
+                bool lastHigh=roadWinsTie?dp>=0d:dp>0d;
+                foreach (var p in pending)
+                {
+                    double dn=Height(p);
+                    if (double.IsNaN(dn)||double.IsInfinity(dn)) return false;
+                    bool isHigh=roadWinsTie?dn>=0d:dn>0d;
+                    if (isHigh!=lastHigh)
+                    {
+                        double t=dp/(dp-dn);
+                        var q=new CurbPoint(prev.X+(p.X-prev.X)*t,prev.Z+(p.Z-prev.Z)*t);
+                        high.Add(q);low.Add(q);
+                    }
+                    if (isHigh) high.Add(p); else low.Add(p);
+                    prev=p;dp=dn;lastHigh=isHigh;
+                }
+                if (low.Count>=3 && CurbArea(low)>1e-12) outside.Add(low);
+                removed=CurbArea(high);
+            }
+            if (removed<=1e-12) { output.Add(polygon);removed=0d;return true; }
+            double retained=0d;
+            foreach (var piece in outside) retained+=CurbArea(piece);
+            error=Math.Abs(CurbArea(polygon)-retained-removed);
+            if (double.IsNaN(error)||double.IsInfinity(error)||error>.0001d) return false;
+            output.AddRange(outside);return true;
+        }
+
+        private static bool CurbBoundsOverlap(Vector3 a,Vector3 b,Vector3 c,Vector3[] mask)=>
+            Mathf.Max(a.x,b.x,c.x)>=Mathf.Min(mask[0].x,mask[1].x,mask[2].x) &&
+            Mathf.Min(a.x,b.x,c.x)<=Mathf.Max(mask[0].x,mask[1].x,mask[2].x) &&
+            Mathf.Max(a.z,b.z,c.z)>=Mathf.Min(mask[0].z,mask[1].z,mask[2].z) &&
+            Mathf.Min(a.z,b.z,c.z)<=Mathf.Max(mask[0].z,mask[1].z,mask[2].z);
+
+        // A backwards flat face is not a hole to flip blindly. Remove from
+        // the render copy only if upward coplanar faces already cover it.
+        private static bool CoveredBackFacingCurb(Vector3 a,Vector3 b,Vector3 c,List<Vector3[]> top)
+        {
+            Vector3 n=Vector3.Cross(b-a,c-a);
+            if (!(n.y < -2f*CurbAreaTolerance && n.normalized.y<-.999f) ||
+                Mathf.Max(a.y,b.y,c.y)-Mathf.Min(a.y,b.y,c.y)>CurbPlaneTolerance) return false;
+            var fragments=new List<List<CurbPoint>> {new List<CurbPoint>{new CurbPoint(a),new CurbPoint(b),new CurbPoint(c)}};
+            foreach (var mask in top)
+            {
+                if (!CurbBoundsOverlap(a,b,c,mask)||!SameCurbPlane(c,b,a,mask,true)) continue;
+                var next=new List<List<CurbPoint>>();
+                foreach (var poly in fragments)
+                    if (!SubtractCurbMask(poly,mask,next,out _,out _)) return false;
+                fragments=next;
+                if (fragments.Count==0) return true;
+                if (fragments.Count>128) return false;
+            }
+            double remaining=0d;
+            foreach (var poly in fragments) remaining+=CurbArea(poly);
+            return remaining<=1e-7;
+        }
+
         // The same bounded subtraction can remove duplicate paint triangles
         // within a junction without moving the crossing or touching physics.
         private string PrepareCrosswalkVisuals()
@@ -299,12 +390,11 @@ namespace DeliveryDriver.City
             var details = new List<string>(corners.Count);
             int roadChanged = 0, roadSkipped = 0;
             float roadRemoved = 0f;
-            var noMasks = new List<MeshFilter>();
             foreach (var road in roads)
             {
                 try
                 {
-                    if (!TryCleanCurbVisual(road,noMasks,out float area,out string reason))
+                    if (!TryCleanCurbVisual(road,corners,out float area,out string reason))
                     { roadSkipped++; details.Add(road.transform.parent.name + " retained: " + reason); }
                     else if (area > 0f) { roadChanged++; roadRemoved += area; }
                     if (reason != "none") details.Add(road.transform.parent.name + ": " + reason);
@@ -337,7 +427,7 @@ namespace DeliveryDriver.City
                 ", skipped " + skipped + ", duplicate top area removed " + removed.ToString("F5") +
                 "m2; road sidewalks inspected/changed/skipped " + roads.Count + "/" + roadChanged + "/" + roadSkipped +
                 ", road duplicate top area removed " + roadRemoved.ToString("F5") +
-                "m2; render-only, physical meshes unchanged.\n[ProceduralWorld] CURB VISUAL DETAILS: " + string.Join("; ", details);
+                "m2; height-envelope ownership and top-normal repair; render-only, physical meshes unchanged.\n[ProceduralWorld] CURB VISUAL DETAILS: " + string.Join("; ", details);
             Debug.Log("[ProceduralWorld] " + summary);
             return summary;
         }
@@ -401,6 +491,15 @@ namespace DeliveryDriver.City
                 }
             }
 
+            int externalMaskCount=masks.Count;
+            var allTop=new List<Vector3[]>(masks);
+            if (allowSlope)
+                for (int i=0;i<indices.Length;i+=3)
+                {
+                    Vector3 a=points[indices[i]],b=points[indices[i+1]],c=points[indices[i+2]];
+                    if (IsCurbTop(a,b,c,true)) allTop.Add(new[]{a,b,c});
+                }
+            int backFacesRemoved=0;
             var vertices = new List<Vector3>(original);
             var ns = new List<Vector3>(normals);
             var ts = new List<Vector4>(tangents);
@@ -414,6 +513,7 @@ namespace DeliveryDriver.City
                 Vector3 a=points[ia], b=points[ib], c=points[ic];
                 if (!IsCurbTop(a,b,c,allowSlope))
                 {
+                    if (allowSlope && CoveredBackFacingCurb(a,b,c,allTop)) { backFacesRemoved++; continue; }
                     tris.Add(ia); tris.Add(ib); tris.Add(ic);
                     continue;
                 }
@@ -421,18 +521,22 @@ namespace DeliveryDriver.City
                 var fragments = new List<List<CurbPoint>> { new List<CurbPoint> {pa,pb,pc} };
                 double cut = 0d;
                 bool partitionFailed = false;
-                foreach (var mask in masks)
+                var subject=new[]{a,b,c};
+                for (int maskIndex=0;maskIndex<masks.Count;maskIndex++)
                 {
                     if (fragments.Count == 0) break;
-                    if (Mathf.Max(a.x,b.x,c.x) < Mathf.Min(mask[0].x,mask[1].x,mask[2].x) ||
-                        Mathf.Min(a.x,b.x,c.x) > Mathf.Max(mask[0].x,mask[1].x,mask[2].x) ||
-                        Mathf.Max(a.z,b.z,c.z) < Mathf.Min(mask[0].z,mask[1].z,mask[2].z) ||
-                        Mathf.Min(a.z,b.z,c.z) > Mathf.Max(mask[0].z,mask[1].z,mask[2].z)) continue;
-                    if (!SameCurbPlane(a,b,c,mask,allowSlope)) continue;
+                    var mask=masks[maskIndex];
+                    if (!CurbBoundsOverlap(a,b,c,mask)) continue;
+                    bool heightEnvelope=allowSlope && maskIndex<externalMaskCount;
+                    if (!heightEnvelope && !SameCurbPlane(a,b,c,mask,allowSlope)) continue;
                     var next = new List<List<CurbPoint>>();
                     foreach (var poly in fragments)
                     {
-                        if (!SubtractCurbMask(poly,mask,next,out double area,out double error))
+                        double area,error;
+                        bool ok=heightEnvelope ?
+                            SubtractHigherCurbMask(poly,subject,mask,corner.name=="SidewalkBase",next,out area,out error) :
+                            SubtractCurbMask(poly,mask,next,out area,out error);
+                        if (!ok)
                         { partitionFailed = true; worstAreaError = Math.Max(worstAreaError, error); break; }
                         cut += area;
                     }
@@ -508,7 +612,40 @@ namespace DeliveryDriver.City
             if (retainedGuardFaces > 0)
                 reason = "partial/unresolved faces retained " + retainedGuardFaces +
                     ", max area error " + worstAreaError.ToString("G9") + "m2";
-            if (removed <= CurbAreaTolerance) { removed = 0f; return true; }
+            if (backFacesRemoved>0) reason=(reason=="none"?"":reason+"; ")+"covered back faces removed "+backFacesRemoved;
+            int normalRepairs=0;
+            // Split only upward faces whose normals disagree with their
+            // geometry. Keep wall shading and all original physical faces.
+            if (allowSlope && ns.Count==vertices.Count)
+            {
+                for (int i=0;i<tris.Count;i+=3)
+                {
+                    int a=tris[i],b=tris[i+1],c=tris[i+2];
+                    Vector3 normal=Vector3.Cross(vertices[b]-vertices[a],vertices[c]-vertices[a]).normalized;
+                    Vector3 worldNormal=corner.transform.worldToLocalMatrix.transpose.MultiplyVector(normal).normalized;
+                    if (worldNormal.y<.65f ||
+                        (Vector3.Dot(ns[a],normal)>.999f && Vector3.Dot(ns[b],normal)>.999f && Vector3.Dot(ns[c],normal)>.999f)) continue;
+                    if (vertices.Count+3>60000) { reason="normal split budget";return false; }
+                    for (int j=0;j<3;j++)
+                    {
+                        int oldIndex=tris[i+j],newIndex=vertices.Count;
+                        vertices.Add(vertices[oldIndex]);ns.Add(normal);
+                        if (ts.Count==newIndex)
+                        {
+                            Vector4 oldT=ts[oldIndex];
+                            Vector3 tangent=Vector3.ProjectOnPlane(new Vector3(oldT.x,oldT.y,oldT.z),normal).normalized;
+                            if (tangent.sqrMagnitude<.5f)
+                                tangent=Vector3.Cross(normal,Mathf.Abs(normal.y)>.9f?Vector3.forward:Vector3.up).normalized;
+                            ts.Add(new Vector4(tangent.x,tangent.y,tangent.z,oldT.w));
+                        }
+                        if (uvs.Count==newIndex) uvs.Add(uvs[oldIndex]);
+                        tris[i+j]=newIndex;
+                    }
+                    normalRepairs++;
+                }
+            }
+            if (normalRepairs>0) reason=(reason=="none"?"":reason+"; ")+"top normal repairs "+normalRepairs;
+            if (removed <= CurbAreaTolerance && backFacesRemoved==0 && normalRepairs==0) { removed=0f;return true; }
 
             Mesh mesh = new Mesh { name = source.name + " (district visual only)" };
             try
