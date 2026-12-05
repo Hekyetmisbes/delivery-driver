@@ -1637,6 +1637,13 @@ namespace DeliveryDriver.EditorTools
             }
         }
 
+        // Batch-only metadata from the same samples that produced the road mesh.
+        // Never used to mutate or rebuild a previously saved pilot.
+        private Dictionary<SplineRoad, int> batchCrosswalkRows;
+        private int batchCrosswalkPlaced, batchCrosswalkOmitted, batchCrosswalkShortened;
+        private int batchCornerBadFaces, batchCornerShort;
+        private float batchMouthMaxDelta;
+
         private void RebuildRoadVisuals(GameObject roadObj, List<Vector3> samples)
         {
             if (roadObj == null || samples == null || samples.Count < 2) return;
@@ -1646,6 +1653,12 @@ namespace DeliveryDriver.EditorTools
             }
 
             List<Vector3> visualSamples = BuildTrimmedVisualSamples(samples);
+            if (batchEndpointDegrees != null)
+            {
+                if (batchCrosswalkRows == null) batchCrosswalkRows = new Dictionary<SplineRoad, int>();
+                SplineRoad batchRoad = roadObj.GetComponent<SplineRoad>();
+                if (batchRoad != null) batchCrosswalkRows[batchRoad] = visualSamples.Count;
+            }
 
             GameObject asphalt = EnsureChild(roadObj.transform, "Asphalt");
             GameObject sidewalks = EnsureChild(roadObj.transform, "Sidewalks");
@@ -5389,6 +5402,20 @@ namespace DeliveryDriver.EditorTools
                     List<Vector3> inner = corner.inner;
                     List<Vector3> outer = corner.outer;
                     int count = inner.Count;
+                    // A collapsed corner has one row and no top faces. Keep
+                    // its existing physical vertices/indices, but never emit NaN UVs.
+                    float uvDenominator = Mathf.Max(1, count - 1);
+                    if (batchEndpointDegrees != null)
+                    {
+                        if (count < 2) batchCornerShort++;
+                        for (int s = 0; s + 1 < count; s++)
+                        {
+                            if (!(BatchUpArea(inner[s], inner[s + 1], outer[s]) > 1e-8))
+                                batchCornerBadFaces++;
+                            if (!(BatchUpArea(outer[s], inner[s + 1], outer[s + 1]) > 1e-8))
+                                batchCornerBadFaces++;
+                        }
+                    }
 
                     int startIndex = swVerts.Count;
 
@@ -5401,7 +5428,7 @@ namespace DeliveryDriver.EditorTools
                         swVerts.Add(inPos);
                         swVerts.Add(outPos);
 
-                        float v = s / (float)(count - 1);
+                        float v = s / uvDenominator;
                         swUvs.Add(new Vector2(0f, v));
                         swUvs.Add(new Vector2(1f, v));
                     }
@@ -5435,8 +5462,8 @@ namespace DeliveryDriver.EditorTools
 
                         swVerts.Add(topOuter);
                         swVerts.Add(bottomOuter);
-                        swUvs.Add(new Vector2(0f, s / (float)(count - 1)));
-                        swUvs.Add(new Vector2(1f, s / (float)(count - 1)));
+                        swUvs.Add(new Vector2(0f, s / uvDenominator));
+                        swUvs.Add(new Vector2(1f, s / uvDenominator));
                     }
 
                     for (int s = 0; s < count - 1; s++)
@@ -5463,8 +5490,8 @@ namespace DeliveryDriver.EditorTools
 
                         swVerts.Add(topInner);
                         swVerts.Add(bottomInner);
-                        swUvs.Add(new Vector2(0f, s / (float)(count - 1)));
-                        swUvs.Add(new Vector2(1f, s / (float)(count - 1)));
+                        swUvs.Add(new Vector2(0f, s / uvDenominator));
+                        swUvs.Add(new Vector2(1f, s / uvDenominator));
                     }
 
                     for (int s = 0; s < count - 1; s++)
@@ -5517,14 +5544,31 @@ namespace DeliveryDriver.EditorTools
             List<Vector2> cwUvs = new List<Vector2>();
             List<int> cwTris = new List<int>();
 
+            // Procedural batch roads already have their exact asphalt meshes.
+            // Use those as the source of marking geometry rather than laying
+            // independent rectangles across potentially intersecting mouths.
+            var acceptedBands = batchEndpointDegrees != null
+                ? new List<List<BatchMarkingVertex>>() : null;
             for (int i = 0; i < N; i++)
             {
-                Vector3 mouthCenter = mouthCenters[i];
-                Vector3 dir = dirs[i];
-                Vector3 across = rights[i];
+                if (acceptedBands != null)
+                {
+                    if (!TryAppendBatchCrosswalk(sortedBranches[i], mouthL[i], mouthR[i],
+                        acceptedBands, cwVerts, cwUvs, cwTris))
+                    {
+                        batchCrosswalkOmitted++;
+                        if (batchCrosswalkOmitted <= 24)
+                            Debug.LogWarning("[Procedural World] Crosswalk omitted: " + visual.name +
+                                " / " + (sortedBranches[i].Road != null ? sortedBranches[i].Road.name : "missing road") +
+                                " (insufficient verified road surface or overlapping band).");
+                    }
+                    continue;
+                }
 
-                AppendCrosswalkAtBoundary(cwVerts, cwUvs, cwTris, mouthCenter, dir, across);
+                AppendCrosswalkAtBoundary(cwVerts, cwUvs, cwTris, mouthCenters[i], dirs[i], rights[i]);
             }
+
+            if (cwVerts.Count > 65535) cwMesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
 
             cwMesh.SetVertices(cwVerts);
             cwMesh.SetUVs(0, cwUvs);
@@ -5537,6 +5581,248 @@ namespace DeliveryDriver.EditorTools
             cwf.sharedMesh = cwMesh;
             cwr.sharedMaterial = laneMarkingMaterial != null ? laneMarkingMaterial : GetOrCreateLaneMarkingMaterial();
             crosswalks.SetActive(true);
+        }
+
+        // Parameter coordinates are metres across the road and metres from
+        // the selected trimmed endpoint. Position is interpolated from the
+        // actual generated top triangle, not from the spline or terrain.
+        private struct BatchMarkingVertex
+        {
+            public Vector2 Param;
+            public Vector3 Position;
+            public BatchMarkingVertex(Vector2 param, Vector3 position)
+            { Param = param; Position = position; }
+        }
+
+        private static double BatchUpArea(Vector3 a, Vector3 b, Vector3 c)
+        {
+            return ((double)b.z-a.z)*((double)c.x-a.x) -
+                ((double)b.x-a.x)*((double)c.z-a.z);
+        }
+
+        private static double BatchParamArea(List<BatchMarkingVertex> polygon)
+        {
+            double area = 0;
+            for (int i = 1; i + 1 < polygon.Count; i++)
+            {
+                Vector2 a = polygon[0].Param, b = polygon[i].Param, c = polygon[i+1].Param;
+                area += ((double)b.x-a.x)*((double)c.y-a.y) -
+                    ((double)b.y-a.y)*((double)c.x-a.x);
+            }
+            return System.Math.Abs(area) * .5;
+        }
+
+        private static List<BatchMarkingVertex> ClipBatchMarking(
+            List<BatchMarkingVertex> input, bool lateral, float limit, bool keepGreater)
+        {
+            var output = new List<BatchMarkingVertex>(input.Count + 1);
+            if (input.Count == 0) return output;
+            BatchMarkingVertex previous = input[input.Count - 1];
+            float last = (lateral ? previous.Param.x : previous.Param.y) - limit;
+            if (!keepGreater) last = -last;
+            foreach (var current in input)
+            {
+                float distance = (lateral ? current.Param.x : current.Param.y) - limit;
+                if (!keepGreater) distance = -distance;
+                if ((last >= 0f) != (distance >= 0f))
+                {
+                    float t = last / (last - distance);
+                    output.Add(new BatchMarkingVertex(
+                        Vector2.LerpUnclamped(previous.Param, current.Param, t),
+                        Vector3.LerpUnclamped(previous.Position, current.Position, t)));
+                }
+                if (distance >= 0f) output.Add(current);
+                previous = current;
+                last = distance;
+            }
+            return output;
+        }
+
+        private static bool BatchMarkingSeparated(List<BatchMarkingVertex> a,
+            List<BatchMarkingVertex> b, List<BatchMarkingVertex> axes)
+        {
+            // SAT on convex clipped triangles in XZ. A shared edge is not
+            // positive-area overlap. Use a small relative projection tolerance.
+            Vector3 origin = a[0].Position;
+            for (int i = 0; i < axes.Count; i++)
+            {
+                Vector3 p = axes[i].Position, q = axes[(i + 1) % axes.Count].Position;
+                double x = (double)q.z-p.z, z = (double)p.x-q.x;
+                double length = System.Math.Sqrt(x*x + z*z);
+                if (length < 1e-7) continue;
+                x /= length; z /= length;
+                double minA = double.PositiveInfinity, maxA = double.NegativeInfinity;
+                double minB = double.PositiveInfinity, maxB = double.NegativeInfinity;
+                foreach (var v in a)
+                {
+                    double d = ((double)v.Position.x-origin.x)*x + ((double)v.Position.z-origin.z)*z;
+                    minA = System.Math.Min(minA,d); maxA = System.Math.Max(maxA,d);
+                }
+                foreach (var v in b)
+                {
+                    double d = ((double)v.Position.x-origin.x)*x + ((double)v.Position.z-origin.z)*z;
+                    minB = System.Math.Min(minB,d); maxB = System.Math.Max(maxB,d);
+                }
+                if (maxA <= minB + .0005 || maxB <= minA + .0005) return true;
+            }
+            return false;
+        }
+
+        private static bool BatchMarkingOverlap(List<BatchMarkingVertex> a,
+            List<BatchMarkingVertex> b) =>
+            !BatchMarkingSeparated(a,b,a) && !BatchMarkingSeparated(a,b,b);
+
+        private bool TryAppendBatchCrosswalk(RoadBranchInfo branch, Vector3 mouthLeft, Vector3 mouthRight,
+            List<List<BatchMarkingVertex>> accepted, List<Vector3> vertices, List<Vector2> uvs, List<int> triangles)
+        {
+            if (branch.Road == null || batchCrosswalkRows == null ||
+                !batchCrosswalkRows.TryGetValue(branch.Road, out int rows) || rows < 2) return false;
+            Transform asphalt = branch.Road.transform.Find("Asphalt");
+            MeshFilter filter = asphalt != null ? asphalt.GetComponent<MeshFilter>() : null;
+            Mesh mesh = filter != null ? filter.sharedMesh : null;
+            if (mesh == null || !mesh.isReadable || mesh.subMeshCount != 1) return false;
+            int columns = Mathf.Max(1,roadCrossSegments) + 1;
+            long topVertexCount = (long)rows * columns;
+            long topIndexCount = (long)(rows - 1) * (columns - 1) * 6;
+            if (topVertexCount > mesh.vertexCount || topIndexCount > (long)mesh.GetIndexCount(0)) return false;
+            Vector3[] positions = mesh.vertices;
+            Vector2[] tex = mesh.uv;
+            int[] indices = mesh.triangles;
+            if (tex.Length != positions.Length || topIndexCount > indices.Length) return false;
+            // Batch mesh vertices are authored in the same world-coordinate
+            // frame as the junction. The original top rows precede skirts/caps.
+            int endpoint = branch.IsStart ? 0 : (rows - 1)*columns;
+            Vector3 actualLeft = positions[endpoint + (branch.IsStart ? 0 : columns-1)];
+            Vector3 actualRight = positions[endpoint + (branch.IsStart ? columns-1 : 0)];
+            batchMouthMaxDelta = Mathf.Max(batchMouthMaxDelta,
+                Mathf.Max(Vector3.Distance(actualLeft - Vector3.up*roadYOffset,mouthLeft),
+                          Vector3.Distance(actualRight - Vector3.up*roadYOffset,mouthRight)));
+
+            float tile = Mathf.Max(1f,tileLength);
+            float total = tex[(rows-1)*columns].y * tile;
+            float usable = roadWidth - 1f;
+            // Same reserved lane-marking margin as ApplyLaneMarkingsMesh.
+            // Half-road cap also keeps opposite-end crossings disjoint in
+            // road station, including short arms.
+            float far = Mathf.Min(total*.5f - .10f, crosswalkStripeLength*.5f + 1.10f);
+            float maxLength = Mathf.Min(crosswalkStripeLength,far-.10f);
+            if (!float.IsFinite(total) || !(usable >= .15f) || !(maxLength >= .6f)) return false;
+            float lateralMin = .5f, lateralMax = roadWidth - .5f;
+
+            // Collect only source top triangles in the reserved station band.
+            var source = new List<List<BatchMarkingVertex>>();
+            int segmentIndices = (columns-1)*6;
+            for (int k = 0; k < rows-1; k++)
+            {
+                int row = branch.IsStart ? k : rows-2-k;
+                float near = branch.IsStart ? tex[row*columns].y*tile : total-tex[(row+1)*columns].y*tile;
+                float end = branch.IsStart ? tex[(row+1)*columns].y*tile : total-tex[row*columns].y*tile;
+                if (!float.IsFinite(near) || !float.IsFinite(end) || end < near) return false;
+                if (near >= far) break;
+                if (end <= .10f) continue;
+                int first = row*segmentIndices;
+                for (int j = first; j < first+segmentIndices; j += 3)
+                {
+                    var polygon = new List<BatchMarkingVertex>(3);
+                    for (int n = 0; n < 3; n++)
+                    {
+                        int index = indices[j+n];
+                        if (index < row*columns || index >= (row+2)*columns) return false;
+                        float station = tex[index].y*tile;
+                        Vector3 p = positions[index];
+                        if (!float.IsFinite(station) || !float.IsFinite(tex[index].x) ||
+                            !float.IsFinite(p.x) || !float.IsFinite(p.y) || !float.IsFinite(p.z)) return false;
+                        polygon.Add(new BatchMarkingVertex(
+                            new Vector2(tex[index].x*roadWidth,branch.IsStart ? station : total-station),p));
+                    }
+                    source.Add(polygon);
+                    if (source.Count > 512) return false; // bounded generator work
+                }
+            }
+            if (source.Count == 0) return false;
+            float stripe = Mathf.Clamp(crosswalkStripeWidth,.15f,usable);
+            float gap = Mathf.Max(.1f,crosswalkStripeGap);
+            int count = Mathf.Clamp(Mathf.FloorToInt((usable+gap)/(stripe+gap)),1,64);
+            float pitch = count > 1 ? (usable-stripe)/(count-1) : 0f;
+            float stripeStart = count > 1 ? lateralMin : (roadWidth-stripe)*.5f;
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                float length = maxLength * (attempt/2 == 0 ? 1f : attempt/2 == 1 ? .75f : .5f);
+                if (length < .6f) continue;
+                float start = attempt%2 == 0 ? .10f : far-length;
+                float end = start + length;
+                var band = new List<List<BatchMarkingVertex>>();
+                double area = 0;
+                bool valid = true;
+                foreach (var tri in source)
+                {
+                    var p = ClipBatchMarking(tri,true,lateralMin,true);
+                    p = ClipBatchMarking(p,true,lateralMax,false);
+                    p = ClipBatchMarking(p,false,start,true);
+                    p = ClipBatchMarking(p,false,end,false);
+                    double part = BatchParamArea(p);
+                    if (part <= 1e-8) continue;
+                    double up = 0;
+                    for (int i = 1; i+1 < p.Count; i++)
+                        up += BatchUpArea(p[0].Position,p[i].Position,p[i+1].Position);
+                    if (!(up > 1e-8)) { valid = false; break; }
+                    foreach (var old in band)
+                        if (BatchMarkingOverlap(p,old)) { valid = false; break; }
+                    if (!valid) break;
+                    foreach (var old in accepted)
+                        if (BatchMarkingOverlap(p,old)) { valid = false; break; }
+                    if (!valid) break;
+                    area += part;
+                    band.Add(p);
+                }
+                if (!valid || band.Count == 0 ||
+                    System.Math.Abs(area-(double)usable*length) > .001) continue;
+
+                int previousVertices = vertices.Count, previousTriangles = triangles.Count;
+                float height = Mathf.Max(crosswalkYOffset,laneMarkingYOffset+.012f);
+                for (int i = 0; i < count; i++)
+                {
+                    float from = stripeStart+i*pitch;
+                    foreach (var p in band)
+                    {
+                        var paint = ClipBatchMarking(p,true,from,true);
+                        paint = ClipBatchMarking(paint,true,from+stripe,false);
+                        if (BatchParamArea(paint) <= 1e-8) continue;
+                        for (int j = 1; j+1 < paint.Count; j++)
+                        {
+                            if (!(BatchUpArea(paint[0].Position,paint[j].Position,paint[j+1].Position)>1e-8)) continue;
+                            int index = vertices.Count;
+                            foreach (int n in new[] {0,j,j+1})
+                            {
+                                var v = paint[n];
+                                vertices.Add(v.Position + Vector3.up*height);
+                                uvs.Add(new Vector2((v.Param.x-from)/stripe,(v.Param.y-start)/length));
+                            }
+                            triangles.Add(index); triangles.Add(index+1); triangles.Add(index+2);
+                        }
+                    }
+                }
+                if (triangles.Count == previousTriangles)
+                {
+                    vertices.RemoveRange(previousVertices,vertices.Count-previousVertices);
+                    uvs.RemoveRange(previousVertices,uvs.Count-previousVertices);
+                    continue;
+                }
+                accepted.AddRange(band);
+                batchCrosswalkPlaced++;
+                if (length < crosswalkStripeLength-.001f) batchCrosswalkShortened++;
+                return true;
+            }
+            return false;
+        }
+
+        private void ReportBatchMarkingGeometry()
+        {
+            Debug.Log("[Procedural World] GENERATOR GEOMETRY: crosswalk placed/shortened/omitted " +
+                batchCrosswalkPlaced + "/" + batchCrosswalkShortened + "/" + batchCrosswalkOmitted +
+                ", collapsed corners " + batchCornerShort + ", nonpositive projected curb top faces " +
+                batchCornerBadFaces + ", maximum raw road-mouth endpoint delta " + batchMouthMaxDelta.ToString("F3") +
+                "m. Geometry diagnostics only; no physical clearance certification.");
         }
 
         private void AppendCrosswalkAtBoundary(
