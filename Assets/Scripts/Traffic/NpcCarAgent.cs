@@ -936,6 +936,8 @@ namespace TrafficSystem
         private bool previewConnectorGranted, previewConnectorTracking;
         private int previewConnectorVariant, previewConnectorRejects, previewConnectorCompleted;
         private float previewConnectorRetry;
+        private float previewDynamicBlockedSince = -1f;
+        private int previewDynamicPoseRetries;
         private string previewConnectorStatus;
         private int previewEarlyCheckSteps, previewOpposingLaneClearSteps;
         private float previewConnectorSpeedCap;
@@ -949,6 +951,7 @@ namespace TrafficSystem
             previewConnectorGranted = previewConnectorTracking = false;
             previewConnectorVariant = 0;
             previewConnectorRetry = 0f;
+            previewDynamicBlockedSince = -1f;
             previewConnectorStatus = null;
             previewConnectorSpeedCap = 0f;
             previewPassSpeed = 0f;
@@ -1030,6 +1033,7 @@ namespace TrafficSystem
         private void RejectPreviewConnector(RoadIntersection node, SplineRoad outgoing, string reason)
         {
             previewConnector = null;
+            previewDynamicBlockedSince = -1f;
             previewConnectorRejects++;
             previewConnectorVariant = (previewConnectorVariant + 1) % 12;
             previewConnectorRetry = Time.time + (previewConnectorVariant == 0 ? 1f : .2f);
@@ -1095,7 +1099,24 @@ namespace TrafficSystem
             {
                 int i = c.Checked;
                 float yaw = Vector3.SignedAngle(c.Heading, c.Tangent[i], Vector3.up) * Mathf.Deg2Rad;
-                int rejection = c.Clearance.CheckPose(c.Rear[i], yaw);
+                int rejection = c.Clearance.CheckPreviewConnectorPose(c.Rear[i], yaw);
+                if (rejection == 3)
+                {
+                    // Wait briefly for traffic to clear the same sample rather
+                    // than throw away an otherwise viable turn. Never grant
+                    // while blocked. A bounded retry still permits alternatives.
+                    if (previewDynamicBlockedSince < 0f) previewDynamicBlockedSince = Time.time;
+                    previewDynamicPoseRetries++;
+                    if (Time.time - previewDynamicBlockedSince < 2f)
+                    {
+                        previewConnectorRetry = Time.time + .25f;
+                        previewConnectorStatus = "waiting for moving-body clearance " + i + "/" + c.Rear.Length;
+                        return false;
+                    }
+                    RejectPreviewConnector(node, outgoing, "persistent dynamic body overlap");
+                    return false;
+                }
+                previewDynamicBlockedSince = -1f;
                 if (rejection != 0)
                 {
                     RejectPreviewConnector(node, outgoing, rejection == 1 ? "asphalt support" : "body overlap");
@@ -1234,6 +1255,7 @@ namespace TrafficSystem
                 isWaitingAtIntersection + "/" + isWaitingInTraffic + "/" + isWaitingForTurnaround + "/" + districtPreviewFault +
                 ", connector " + (previewConnectorStatus ?? "none") + ", rejects/completed " + previewConnectorRejects + "/" + previewConnectorCompleted +
                 ", early checks/opposing clear " + previewEarlyCheckSteps + "/" + previewOpposingLaneClearSteps +
+                ", dynamic pose retries " + previewDynamicPoseRetries +
                 ", connector speed cap " + previewConnectorSpeedCap.ToString("F1") + "km/h" +
                 ", clear junction cruise samples/avg/max error " + previewCruiseSamples + "/" +
                 (previewCruiseSamples > 0 ? previewCruiseErrorTotal / previewCruiseSamples : 0f).ToString("F2") +
@@ -1327,6 +1349,7 @@ namespace TrafficSystem
             previewRoadChanges = 0;
             previewConnectorRejects = previewConnectorCompleted = 0;
             previewEarlyCheckSteps = previewOpposingLaneClearSteps = 0;
+            previewDynamicPoseRetries = 0;
             previewCruiseSamples = 0;
             previewCruiseErrorTotal = previewCruiseErrorMax = 0f;
             ResetPreviewConnector();
