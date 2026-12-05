@@ -1504,6 +1504,8 @@ namespace TrafficSystem
                 previewDistance.ToString("F1") + "m, road changes " + previewRoadChanges +
                 ", owner " + NodeName(currentIntersectionReserved) + "/" +
                 (currentIntersectionReserved != null && currentIntersectionReserved.HasEntry(this)) +
+                ", node owners/bypasses " + (currentIntersectionReserved != null ? currentIntersectionReserved.DistrictPreviewOwnerCount : 0) +
+                "/" + (currentIntersectionReserved != null ? currentIntersectionReserved.DistrictPreviewBypassGrants : 0) +
                 ", queued " + NodeName(queuedIntersection) + "/" +
                 (queuedIntersection != null && queuedIntersection.HasQueuedEntry(this)) +
                 ", held exit " + RoadName(reservationExitRoad) + ", wait junction/traffic/terminal/fault " +
