@@ -20,6 +20,10 @@ namespace TrafficSystem.Spline
         // Mode tags for the existing owner set and FIFO, not a
         // second reservation arbiter.
         private NpcCarAgent terminalOwner;
+        private NpcCarAgent previewBypassedHead;
+        private int previewBypassGrants;
+        internal int DistrictPreviewOwnerCount => vehiclesInIntersection.Count;
+        internal int DistrictPreviewBypassGrants => previewBypassGrants;
         private readonly HashSet<NpcCarAgent> terminalWaiters = new HashSet<NpcCarAgent>();
 
         private void Awake()
@@ -125,9 +129,12 @@ namespace TrafficSystem.Spline
             // Legacy and terminal maneuvers stay exclusive, FIFO is retained.
             bool mayShare = districtPreview && !terminal && terminalOwner == null &&
                 vehiclesInIntersection.Count == 1;
+            if (waitingVehicles.Count == 0 || waitingVehicles.Peek() != previewBypassedHead)
+                previewBypassedHead = null;
+            bool bypass = mayShare && CanBypassPreviewHead(vehicle);
             if (vehiclesInIntersection.Count == 0 || mayShare)
             {
-                if (waitingVehicles.Count == 0 || waitingVehicles.Peek() == vehicle)
+                if (waitingVehicles.Count == 0 || waitingVehicles.Peek() == vehicle || bypass)
                 {
                     // Only check when a new grant could actually be issued.
                     // An unavailable exit must not monopolize the empty node's
@@ -144,6 +151,12 @@ namespace TrafficSystem.Spline
                     {
                         waitingVehicles.Dequeue();
                     }
+                    if (bypass)
+                    {
+                        previewBypassedHead = waitingVehicles.Peek();
+                        previewBypassGrants++;
+                        RemoveFromQueue(vehicle);
+                    }
                     terminalWaiters.Remove(vehicle);
                     vehiclesInIntersection.Add(vehicle);
                     if (terminal) terminalOwner = vehicle;
@@ -159,6 +172,23 @@ namespace TrafficSystem.Spline
             }
 
             return false;
+        }
+
+        // At most one bypass per waiting head, only on a distinct directed
+        // approach. Never overtake another queued car on the same lane or
+        // bypass a legacy/terminal request. The owner conflict proof remains
+        // mandatory; once empty, the head has exclusive first opportunity.
+        private bool CanBypassPreviewHead(NpcCarAgent vehicle)
+        {
+            if (waitingVehicles.Count == 0 || previewBypassedHead != null ||
+                waitingVehicles.Peek() == vehicle) return false;
+            foreach (var prior in waitingVehicles)
+            {
+                if (prior == vehicle) break;
+                if (prior == null || !prior.IsDistrictPreviewGuarded ||
+                    terminalWaiters.Contains(prior) || vehicle.SharesDistrictPreviewApproach(prior)) return false;
+            }
+            return true;
         }
 
         public void ExitIntersection(NpcCarAgent vehicle)
