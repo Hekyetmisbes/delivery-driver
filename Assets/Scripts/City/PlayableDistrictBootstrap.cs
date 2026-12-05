@@ -383,6 +383,8 @@ namespace DeliveryDriver.City
                 MeshRenderer rr = road.GetComponent<MeshRenderer>();
                 if (rr == null || !rr.enabled || !bounds.Intersects(rr.bounds)) continue;
                 Mesh m = road.sharedMesh;
+                foreach (var copy in curbVisualCopies)
+                    if (copy.filter == road) { m = copy.original; break; }
                 if (rr.isPartOfStaticBatch) { reason = "road already static batched: " + road.transform.parent.name; return false; }
                 if (m == null || (!m.isReadable && Application.isPlaying) || m.subMeshCount != 1 ||
                     m.GetTopology(0) != MeshTopology.Triangles)
@@ -421,11 +423,12 @@ namespace DeliveryDriver.City
                 bool partitionFailed = false;
                 foreach (var mask in masks)
                 {
-                    if (!SameCurbPlane(a,b,c,mask,allowSlope) || fragments.Count == 0) continue;
+                    if (fragments.Count == 0) break;
                     if (Mathf.Max(a.x,b.x,c.x) < Mathf.Min(mask[0].x,mask[1].x,mask[2].x) ||
                         Mathf.Min(a.x,b.x,c.x) > Mathf.Max(mask[0].x,mask[1].x,mask[2].x) ||
                         Mathf.Max(a.z,b.z,c.z) < Mathf.Min(mask[0].z,mask[1].z,mask[2].z) ||
                         Mathf.Min(a.z,b.z,c.z) > Mathf.Max(mask[0].z,mask[1].z,mask[2].z)) continue;
+                    if (!SameCurbPlane(a,b,c,mask,allowSlope)) continue;
                     var next = new List<List<CurbPoint>>();
                     foreach (var poly in fragments)
                     {
@@ -552,7 +555,7 @@ namespace DeliveryDriver.City
         {
             public string path, role, mesh, cooking, error;
             public bool enabled;
-            public Matrix4x4 localToWorld;
+            public float[] localToWorldRowMajor;
             public Vector3[] vertices;
             public int[] triangles;
         }
@@ -591,6 +594,13 @@ namespace DeliveryDriver.City
                         collider.enabled,collider.cookingOptions.ToString());
                 AddDistrictSurfaceEvidence(evidence,filter.transform,visuals,filter.sharedMesh,"render",
                     renderer != null && renderer.enabled,"");
+                foreach (var copy in curbVisualCopies)
+                    if (copy.filter == filter)
+                    {
+                        AddDistrictSurfaceEvidence(evidence,filter.transform,visuals,copy.original,"original-render",
+                            renderer != null && renderer.enabled,"");
+                        break;
+                    }
             }
             string directory = System.IO.Path.GetFullPath(System.IO.Path.Combine(Application.dataPath,"..","Builds","PlayableDistrict"));
             System.IO.Directory.CreateDirectory(directory);
@@ -605,7 +615,10 @@ namespace DeliveryDriver.City
         {
             var record = new DistrictSurfaceEvidence { path = EvidencePath(item,root), role = role,
                 mesh = mesh != null ? mesh.name : "missing", enabled = enabled, cooking = cooking,
-                localToWorld = item.localToWorldMatrix };
+                localToWorldRowMajor = new float[16] };
+            Matrix4x4 matrix = item.localToWorldMatrix;
+            for (int row=0;row<4;row++)
+                for (int col=0;col<4;col++) record.localToWorldRowMajor[row*4+col] = matrix[row,col];
             evidence.surfaces.Add(record);
             try
             {
