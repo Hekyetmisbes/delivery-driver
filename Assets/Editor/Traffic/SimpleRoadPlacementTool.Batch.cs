@@ -100,6 +100,7 @@ namespace DeliveryDriver.EditorTools
                     tool.BuildProceduralIntersection(visual, junction.transform.position, branches);
                     SetAsphaltLayer(visual.transform, layer);
                 }
+                tool.ReportBatchMarkingGeometry();
             }
             finally
             {
