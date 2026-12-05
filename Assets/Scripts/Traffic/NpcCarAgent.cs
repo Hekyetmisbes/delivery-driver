@@ -1008,12 +1008,16 @@ namespace TrafficSystem
             var tangents = new Vector3[count + 1];
             float maxCurvature = .9f * Mathf.Tan(maxSteerAngle * Mathf.Deg2Rad) / clearance.Wheelbase;
             float peakCurvature = 0f;
+            // Same cubic and derivatives, using local differences rather
+            // than summing large absolute city coordinates at each sample.
+            Vector3 ab = b-a, bc = cc-b, cd = d-cc, ac = cc-a, ad = d-a;
+            Vector3 accStart = bc-ab, accEnd = cd-bc;
             for (int i = 0; i <= count; i++)
             {
                 float t = i / (float)count, u = 1f - t;
-                Vector3 p = u*u*u*a + 3f*u*u*t*b + 3f*u*t*t*cc + t*t*t*d;
-                Vector3 v = 3f*u*u*(b-a) + 6f*u*t*(cc-b) + 3f*t*t*(d-cc);
-                Vector3 acc = 6f*u*(cc-2f*b+a) + 6f*t*(d-2f*cc+b);
+                Vector3 p = i == count ? d : a + (3f*u*u*t*ab + 3f*u*t*t*ac + t*t*t*ad);
+                Vector3 v = 3f*u*u*ab + 6f*u*t*bc + 3f*t*t*cd;
+                Vector3 acc = 6f*u*accStart + 6f*t*accEnd;
                 v.y = acc.y = 0f;
                 float speed = v.magnitude;
                 if (!(speed > .1f)) return false;
@@ -1077,12 +1081,16 @@ namespace TrafficSystem
             if (other == null || !other.gameObject.activeInHierarchy) return false;
             if (!TryGetBodyFootprint(other, other.transform, colliders, out JunctionFootprint foreign,
                 out Vector2 foreignHeading)) return true;
+            // One current Rigidbody snapshot per synchronous occupancy query,
+            // not one Unity native property read per sampled pose.
+            Vector3 otherPosition = other.position;
+            Vector2 otherRoot = Planar(otherPosition);
             for (int i = 0; i < c.Rear.Length; i++)
             {
                 Vector2 heading = Planar(c.Tangent[i]);
                 Vector2 root = Planar(c.Rear[i]) - heading * c.RearZ - RightOf(heading) * c.RearX;
-                if (Mathf.Abs(other.position.y - c.Rear[i].y) <= 3f &&
-                    FootprintSeparation(own, root, heading, .5f, foreign, Planar(other.position), foreignHeading) <= 0f)
+                if (Mathf.Abs(otherPosition.y - c.Rear[i].y) <= 3f &&
+                    FootprintSeparation(own, root, heading, .5f, foreign, otherRoot, foreignHeading) <= 0f)
                     return true;
             }
             return false;
