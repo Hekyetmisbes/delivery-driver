@@ -926,6 +926,7 @@ namespace TrafficSystem
         private Rigidbody previewFollowBody;
         private float previewFollowGap, previewFollowSpeed, previewFollowClosing, previewFollowDesired, previewFollowCap;
         private int previewFollowSteps, previewFollowComfortSteps, previewFollowEmergencySteps;
+        private int previewArrivalGapBlocks;
 
         // Forward-only directed connector; planning is not ownership.
         private sealed class PreviewConnector
@@ -1103,6 +1104,46 @@ namespace TrafficSystem
             return false;
         }
 
+        // Admission-only short look ahead. Preserve the full existing
+        // current-pose check. A body arriving within the next second can
+        // block a new grant even if it does not yet occupy the connector.
+        // This is deliberately not a timed reservation or permission to
+        // ignore a body predicted to leave.
+        private bool PreviewConnectorArrivalBlocks(PreviewConnector c, JunctionFootprint own,
+            Rigidbody other, Collider[] colliders)
+        {
+            if (other == null || !other.gameObject.activeInHierarchy) return false;
+            Vector3 position = other.position;
+            Vector3 velocity3 = other.linearVelocity;
+            float yaw = other.angularVelocity.y;
+            Vector2 velocity = Planar(velocity3);
+            if (!float.IsFinite(velocity3.x) || !float.IsFinite(velocity3.y) ||
+                !float.IsFinite(velocity3.z) || !float.IsFinite(yaw)) return true;
+            if (velocity3.sqrMagnitude == 0f && yaw == 0f) return false; // current pose checked already
+            if (!TryGetBodyFootprint(other, other.transform, colliders, out JunctionFootprint foreign,
+                out Vector2 foreignHeading)) return true;
+            const int steps = 4;
+            const float dt = .25f;
+            Vector2 foreignRoot = Planar(position);
+            float reach = own.Radius + foreign.Radius + .5f +
+                velocity.magnitude + Mathf.Abs(yaw) * foreign.Radius;
+            float pad = .5f + .5f * dt * (velocity.magnitude + Mathf.Abs(yaw) * foreign.Radius);
+            for (int i = 0; i < c.Rear.Length; i++)
+            {
+                Vector2 heading = Planar(c.Tangent[i]);
+                Vector2 root = Planar(c.Rear[i]) - heading * c.RearZ - RightOf(heading) * c.RearX;
+                if ((root - foreignRoot).sqrMagnitude > reach * reach ||
+                    Mathf.Abs(position.y - c.Rear[i].y) > 3f + Mathf.Abs(velocity3.y)) continue;
+                for (int j = 0; j < steps; j++)
+                {
+                    float t = (j + .5f) * dt;
+                    if (FootprintSeparation(own, root, heading, pad, foreign,
+                        foreignRoot + velocity * t, RotatePlanar(foreignHeading, yaw * t)) <= 0f) return true;
+                }
+            }
+            return false;
+        }
+
         private bool TryCheckPreviewConnectorGeometry(RoadIntersection node, SplineRoad outgoing)
         {
             if (!districtPreviewGuard || node == null || outgoing == null || outgoing == currentRoad ||
@@ -1174,11 +1215,25 @@ namespace TrafficSystem
                     previewConnectorStatus = "live connector occupied";
                     return false;
                 }
+                if (PreviewConnectorArrivalBlocks(c, own, other.rb, other.obstacleBodyColliders))
+                {
+                    previewExitBlocker = other.rb;
+                    previewConnectorStatus = "approaching NPC predicted connector conflict";
+                    previewArrivalGapBlocks++;
+                    return false;
+                }
             }
             if (PreviewConnectorBodyBlocks(c, own, districtPreviewPlayer, districtPreviewPlayerColliders))
             {
                 previewExitBlocker = districtPreviewPlayer;
                 previewConnectorStatus = "player occupies connector";
+                return false;
+            }
+            if (PreviewConnectorArrivalBlocks(c, own, districtPreviewPlayer, districtPreviewPlayerColliders))
+            {
+                previewExitBlocker = districtPreviewPlayer;
+                previewConnectorStatus = "approaching player predicted connector conflict";
+                previewArrivalGapBlocks++;
                 return false;
             }
             float station = currentRoad.TToDistance(currentT);
@@ -1281,6 +1336,7 @@ namespace TrafficSystem
                 ", connector " + (previewConnectorStatus ?? "none") + ", rejects/completed " + previewConnectorRejects + "/" + previewConnectorCompleted +
                 ", early checks/opposing clear " + previewEarlyCheckSteps + "/" + previewOpposingLaneClearSteps +
                 ", dynamic pose retries " + previewDynamicPoseRetries +
+                ", predicted arrival gap blocks " + previewArrivalGapBlocks +
                 ", connector speed cap " + previewConnectorSpeedCap.ToString("F1") + "km/h" +
                 ", clear junction cruise samples/avg/max error " + previewCruiseSamples + "/" +
                 (previewCruiseSamples > 0 ? previewCruiseErrorTotal / previewCruiseSamples : 0f).ToString("F2") +
@@ -1384,6 +1440,7 @@ namespace TrafficSystem
             previewNeighbourGap = previewNeighbourBudget = 0f;
             ResetPreviewFollowing();
             previewFollowSteps = previewFollowComfortSteps = previewFollowEmergencySteps = 0;
+            previewArrivalGapBlocks = 0;
             previewConnectorRejects = previewConnectorCompleted = 0;
             previewEarlyCheckSteps = previewOpposingLaneClearSteps = 0;
             previewDynamicPoseRetries = 0;
@@ -1501,9 +1558,20 @@ namespace TrafficSystem
             // Do not exempt side approaches, opposing cars or existing overlap.
             float initial = FootprintSeparation(own, root, heading, .15f, foreign, otherRoot, otherHeading);
             if (initial <= 0f) return true;
-            if (Vector2.Dot(heading, otherHeading) > .85f &&
-                Vector2.Dot(offset, heading) < -own.half.y &&
-                Mathf.Abs(Vector2.Dot(offset, RightOf(heading))) < own.half.x + foreign.half.x)
+            Vector2 right = RightOf(heading), otherRight = RightOf(otherHeading);
+            Vector2 centers = offset + otherRight * foreign.center.x + otherHeading * foreign.center.y -
+                right * own.center.x - heading * own.center.y;
+            float foreignLength = Mathf.Abs(Vector2.Dot(otherRight, heading)) * foreign.half.x +
+                Mathf.Abs(Vector2.Dot(otherHeading, heading)) * foreign.half.y;
+            float rearGap = -Vector2.Dot(centers, heading) - own.half.y - foreignLength;
+            if (currentIntersectionReserved == null && queuedIntersection == null &&
+                !previewConnectorTracking && reservationExitRoad == null &&
+                Vector2.Dot(heading, otherHeading) > .98f && rearGap > .15f &&
+                Mathf.Abs(Vector2.Dot(centers, right)) < own.half.x + foreign.half.x &&
+                Vector2.Dot(velocity, heading) >= 0f && Vector2.Dot(otherVelocity, heading) >= 0f &&
+                Mathf.Abs(Vector2.Dot(otherVelocity - velocity, right)) * horizon < .5f &&
+                Mathf.Abs(currentSteerAngle) < 4f && rb.angularVelocity.magnitude < .05f &&
+                other.angularVelocity.magnitude < .05f)
                 return false;
 
             const int steps = 10;
