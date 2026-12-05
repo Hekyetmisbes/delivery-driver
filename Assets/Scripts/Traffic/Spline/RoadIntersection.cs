@@ -17,7 +17,7 @@ namespace TrafficSystem.Spline
         // Runtime data for traffic yield logic
         private readonly HashSet<NpcCarAgent> vehiclesInIntersection = new HashSet<NpcCarAgent>();
         private readonly Queue<NpcCarAgent> waitingVehicles = new Queue<NpcCarAgent>();
-        // Mode tags for the existing exclusive owner set and FIFO, not a
+        // Mode tags for the existing owner set and FIFO, not a
         // second reservation arbiter.
         private NpcCarAgent terminalOwner;
         private readonly HashSet<NpcCarAgent> terminalWaiters = new HashSet<NpcCarAgent>();
@@ -121,17 +121,23 @@ namespace TrafficSystem.Spline
             if (waitingVehicles.Contains(vehicle) && terminalWaiters.Contains(vehicle) != terminal)
                 return false;
 
-            // 4. If empty and either queue is empty or this vehicle is first in queue
-            if (vehiclesInIntersection.Count == 0)
+            // Preview-only: up to two compatible directed movement owners.
+            // Legacy and terminal maneuvers stay exclusive, FIFO is retained.
+            bool mayShare = districtPreview && !terminal && terminalOwner == null &&
+                vehiclesInIntersection.Count == 1;
+            if (vehiclesInIntersection.Count == 0 || mayShare)
             {
                 if (waitingVehicles.Count == 0 || waitingVehicles.Peek() == vehicle)
                 {
                     // Only check when a new grant could actually be issued.
                     // An unavailable exit must not monopolize the empty node's
                     // FIFO; a blocked approach can retry on the next tick.
-                    if (districtPreview && !vehicle.CanEnterDistrictPreviewExit(this, outgoing))
+                    if (districtPreview && !vehicle.CanEnterDistrictPreviewExit(this, outgoing, vehiclesInIntersection))
                     {
-                        RemoveFromQueue(vehicle);
+                        // A conflict with an active owner keeps FIFO position;
+                        // at an empty node preserve the existing blocked-exit policy.
+                        if (!mayShare) RemoveFromQueue(vehicle);
+                        else if (!waitingVehicles.Contains(vehicle)) waitingVehicles.Enqueue(vehicle);
                         return false;
                     }
                     if (waitingVehicles.Count > 0 && waitingVehicles.Peek() == vehicle)
