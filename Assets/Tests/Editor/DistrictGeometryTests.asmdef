@@ -1,0 +1,6 @@
+{
+    "name": "DistrictGeometryTests",
+    "references": ["GameScripts"],
+    "includePlatforms": ["Editor"],
+    "optionalUnityReferences": ["TestAssemblies"]
+}
