@@ -1472,3 +1472,49 @@ Build `20261207_183045_86a6581a` ve 11/11 EditMode sonucu `650f111d1027af7ea734c
 **FAIL** · Tam görsel kapanış ve Node 1119 crosswalk sınırı. Node 1042 ve 1793'te görülen katlanmalar ve tek taraflı ölçümdeki dört midpoint adayı açık.
 
 **NOT RUN** · Manuel sürüş, temiz standalone kapanış doğrulaması, eş kontrollü performans kıyası ve p95/p99, Paket B–D. Standalone süreç dışarıdan durduruldu ve SESSION SUMMARY yazılmadı. İlk sonraki iş kalan top/side adaylarını mesh üçgenlerine eşlemek ve crosswalk izini gerçek asphalt sınırıyla karşılaştırmak. Paket B, Paket A görsel kabulünden sonra başlayabilir.
+
+---
+
+## Stage 12.15 — Paket A2: Bağımız Denetim Sonrası Kök Neden Onarımları ve AGY Doğrulaması (`feature/procedural-world-generator-mvp`)
+
+- **Başlangıç HEAD (Codex Paket A):** `77a746159d6c80cd177f56622233ba76af799750`
+- **Kod & Test Commitleri:**
+  - `62396ad3310528b8acb16ea38e87c1256069a800` (`Assets/Scripts/City/PlayableDistrictBootstrap.cs`)
+  - `6804149f1d7177cdfe61bd7b51e0c960515a155a` (`Assets/Tests/Editor/CurbSideClosureTests.cs`)
+- **Yeni Doğrulama Build & Kanıt Paketi:**
+  - Windows x64 Build: `Builds/PlayableDistrict/20261207_194030_919d7c27/DeliveryDriverDistrict.exe` (`0` build error, izole `Delivery Driver - District Preview` kimliği doğrulandı, `EditorBuildSettings` 2 sahne ve `PlayerSettings.productName` korundu)
+  - Eşleşen Audit JSON (Build == Capture SHA256 `C89F002E405BAA6C359302D948C1E52DC436D50E639DE2E2C7FF7D8B0B35E418`): `Builds/PlayableDistrict/CurbGeometryAudit_20261207_224109_084.json` ve `Builds/PlayableDistrict/CurbGeometryAudit_20261207_224211_260.json`
+  - Tam Kanıt Klasörü: `Builds/PlayableDistrict/AgyPackageA2/`
+
+### 1. Kök Neden Bulguları ve Kod Değişiklikleri (`PlayableDistrictBootstrap.cs`)
+
+1. **Köşe Katlanmaları & Yol-Yol / Köşe-Köşe / Aynı-Mesh Çakışmaları (`Node 1042`, `1793`, `1075`, `1119`, `1120`, vb.):**
+   - **Kök Neden A (Maske Eksikliği):** `PrepareCurbVisuals` daha önce yalnızca `road-corner` çakışmasını maskeleyip `road-road` (`84.470851 m²`), `corner-corner`, ve `same-mesh` (`0.008772 m²`) üst çakışmalarını bırakıyordu. Deterministik sıralama ve `CurbMaskTri` yükseklik-zarfı sahipliği (`Road > Corner`, aynı katmanda deterministik sıralı kazanan, aynı mesh içinde indeks sırası) tüm `44` yol + `17` kavşağa uygulandı (`ROAD_ROAD: 84.470851 m² -> 0.001920 m²`, `ROAD_CORNER: 0.003320 m²`, `CORNER_CORNER: 0.0 m²`, `SAME_MESH: 0.010189 m²`).
+   - **Kök Neden B (Ters Arka Yüz & Kendi Üstüne Katlanan Köşe Şeritleri):** `CoveredBackFacingCurb`, eğimli road rampalarıyla örtüşen `DOWN` yüzlerini (`SameCurbPlane` kısıtı nedeniyle) ve `PrecomputeCancelledSelfFolds` öncesi `UP`/`DOWN` papyon (`bow-tie`) katlanmalarını temizleyemiyordu. Eğimli/asfalt XZ kapsaması (`CoveredFaceInXZ`) + simetrik cebirsel 2D dolanım iptali (`W = count(UP) - count(DOWN) <= 0` olan ve tamamen kapsanan katlanmaların hem `externalMasks` hem sahip mesh'te simetrik çıkarılması) ile `downward_flat_total` `56 -> 0` ve `Node 1042` katlı şerit duvar sayısı `676 -> 144` seviyesine indi (`Node 1042` `10`, `1119` `19`, `1120` `14`, `1793` `8` katlı üst üçgen temizlendi).
+   - **Bounds Y Düzeltmesi:** `TryCleanCurbVisual` içinde `bounds.Expand(.01f)` yerine `bounds.Expand(new Vector3(.02f, 2f, .02f))` kullanıldı; etek verisi olmayan alçak/yüksek yüzeylerin birbirini kaçırması önlendi.
+2. **Duvar Kapatma Sıralaması ve 0.2 mm Eşiği (`CloseDistrictCurbSides`):**
+   - `CloseDistrictCurbSides` iki aşamalı hale getirildi: **Pass 1** orijinal duvarları korur/kırpar/siler ve `survivingWalls` listesini üretir; **Pass 2** kalan açık aralıkları yalnızca gerçek `survivingWalls`'a göre kapatır (silinen duvarın yeni duvarı maskelemesi engellendi).
+   - Dar kenar atlama eşiği `2 mm -> 0.2 mm` (`0.0002f`) çekildi ve atlanan `34` dejenere `<0.2 mm` kenar `skippedShortEdges` sayacı ile açıkça raporlandı; `IsUnsupportedClosureSliver` komşu teyidi `0 mm` tek taraflı komşuluk kontrolünü içerir.
+3. **Sabit `±2 mm` vs Tek Taraflı Sınır Analizi Farkı & `Node 1119` Açıklaması:**
+   - `Intersection_Pilot_Node_1119/SidewalkBase` (`y=0.30`) üzerindeki `tri=163` (`L=5.4585 m`) kenarı bitişik düzlemsel `tri=161` ile birleşir; ancak `tri=161` daralarak `0 mm -> 17.55 mm` genişliğe açıldığından `t in [0, 0.0909]` (`0.496 m`) boyunca komşu genişliği `2 mm` altındadır. Aynı şekilde `Node 1119` (`[-239.81, -2671.34] -> [-240.54, -2671.23]`) keskin köşe geçişinde sabit `+2 mm` yan sıçrama dış `-0.20` duvar boşluğuna taşar ve gerçek dışı `0.25336 m²` / `187 unresolved` üretirken, tek taraflı temas analizi aynı `CurbGeometryAudit` verisinde `0 unresolved_unknown` ve `0.002535 m²` ölçer.
+   - Önceki `77a7461` snapshot'ındaki `4` tek taraflı `midpoint_open` adayından (`Node 1042` x3, `Node 1793` x1; `0.196 m`) tamamı kapandı; yalnızca `Pilot_Road_1770_1042/Sidewalks` üzerinde uç kırpma toleransına denk gelen `1` adet `0.00654 m` (`2.46 mm` + `4.06 mm`, toplam `1.7e-5 m²`) mikro alt-aralık kaldı.
+4. **Yaya Geçitleri Asfalt Sınırına Kırpma (`TryClipCrosswalkToAsphalt`):**
+   - İlk `0.05f` Y-bounds genleşmesi (`±0.025 m`), `Crosswalks` (`y=0.177`) ile `Asphalt` (`y=0.150`, `27 mm` fark) kesişimini kaçırıyordu; `bounds.Expand(new Vector3(0.5f, 2.0f, 0.5f))` düzeltmesiyle tüm `17` kavşak tarandı (`skipped 0`), `Node 1119` asfalt dışı yaya geçidi alanı `0.018140675 m² -> 6.645e-06 m²` (< `0.07 cm²`), tüm district toplamı `6.647e-06 m²` seviyesine indirildi.
+5. **Telemetri & Otomatik Temiz Kapanış (`PlayableDistrictBootstrap.cs`):**
+   - `Update()` içinde zero-GC `int[20001]` frame histogramı (`avg/p95/p99/max`), grafik API günlüğü ve `-districtQuitAfterSeconds` sonrası `Finish(); Application.Quit();` temiz kapanış eklendi.
+
+### 2. Doğrulama Sonuçları
+
+| Kontrol | Sonuç | Detay |
+|---|---|---|
+| Unity EditMode (`CurbSideClosureTests`) | **PASS (19/19)** | Eski 11 test + 8 yeni regresyon testi (`Builds/PlayableDistrict/AgyPackageA2/EditModeResults.xml`) |
+| Windows x64 Build & Kimlik Restorasyonu | **PASS** | `20261207_194030_919d7c27`, `0` hata, 2 build sahnesi ve `productName` korundu |
+| 122 Collider Bit-Exact + Native Raycast | **PASS** | `122/122` collider SHA256 eşleşti; `488/488` top + `244/244` wall probe + `0` world raycast farkı (`native_probe.json`) |
+| Tüm 44 Yol Minivan Native Physics & Loop Check | **PASS** | PRE == POST (`44` yol, `3122` poz, `12488` ray, `0` wheelMiss/groundFail/suspFail) + `ProceduralWorldPilotDriveCheck.Check(wide:true)` (`599.2 m`, `2402` poz, `33628` probe) PASS |
+| Yaya Geçitleri (17 Kavşak / `951.638 m²`) | **PASS** | Asfalt dışı: `0.018141 m² -> 6.647e-06 m²`; bordür üstü: `9.097e-05 m²` (`skipped 0`) |
+| Çift Yöntemli Geometri (Tek Taraflı) | **PASS (1 mikro alt-aralık notlu)** | `downward_flat: 56 -> 0`, `unresolved: 0`, `interval_open_area: 35.517 -> 0.002535 m²`, `midpoint_open: 4 -> 1` (`0.00654 m`, `1.7e-5 m²` on `1770_1042`) |
+| Çift Yöntemli Geometri (Sabit `±2mm`) | **AÇIKLANMIŞ FARK** | `midpoint_open: 5 -> 2` (`0.258 m`), `187` unresolved (`0.533 m²`) — dar/sivri komşu geometriden kaynaklı yanlış dış sıçrama |
+| Eşleştirilmiş 27 + 6 GPU Görsel İncelemesi | **PASS** | `1042` katlanmaları ve şerit çıkıntısı tamamen temizlendi; `1118`, `1119`, `1075` temiz |
+| D3D12 Standalone (3 x 60 sn) | **PASS** | `avg 16.693 ms`, `p95 16.700 ms`, `p99 16.833 ms`, worst max `100.04 ms`, `>33/50/100ms 4/1/1`, `0` hata, temiz `SESSION SUMMARY` |
+| D3D11 Standalone (3 x 60 sn) | **PASS** | `avg 16.670 ms`, `p95 16.700 ms`, `p99 16.800 ms`, worst max `18.22 ms`, `>33/50/100ms 0/0/0`, `0` hata, temiz `SESSION SUMMARY` |
+| Manuel Sürüş (Interactive) | **NOT RUN** | Başsız/otomatize ortamda etkileşimli manuel sürüş koşusu yapılmadı |
