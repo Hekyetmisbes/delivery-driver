@@ -227,37 +227,99 @@ namespace DeliveryDriver.City
             Mathf.Min(a.z,b.z,c.z)<=Mathf.Max(mask[0].z,mask[1].z,mask[2].z);
 
         // A backwards flat face is not a hole to flip blindly. Remove from
-        // the render copy only if upward coplanar faces already cover it.
-        private static bool CoveredBackFacingCurb(Vector3 a,Vector3 b,Vector3 c,List<Vector3[]> top)
+        // the render copy only if upward curb or asphalt faces cover its
+        // XZ footprint.
+        private static bool IsDownwardFlatCurb(Vector3 a, Vector3 b, Vector3 c)
         {
-            Vector3 n=Vector3.Cross(b-a,c-a);
-            if (!(n.y < -2f*CurbAreaTolerance && n.normalized.y<-.999f) ||
-                Mathf.Max(a.y,b.y,c.y)-Mathf.Min(a.y,b.y,c.y)>CurbPlaneTolerance) return false;
-            var fragments=new List<List<CurbPoint>> {new List<CurbPoint>{new CurbPoint(a),new CurbPoint(b),new CurbPoint(c)}};
-            foreach (var mask in top)
-            {
-                if (!CurbBoundsOverlap(a,b,c,mask)||!SameCurbPlane(c,b,a,mask,true)) continue;
-                var next=new List<List<CurbPoint>>();
-                foreach (var poly in fragments)
-                    if (!SubtractCurbMask(poly,mask,next,out _,out _)) return false;
-                fragments=next;
-                if (fragments.Count==0) return true;
-                if (fragments.Count>128) return false;
-            }
-            double remaining=0d;
-            foreach (var poly in fragments) remaining+=CurbArea(poly);
-            return remaining<=1e-7;
+            Vector3 n = Vector3.Cross(b - a, c - a);
+            return n.y < -1e-9f && n.normalized.y < -.999f &&
+                Mathf.Max(a.y, b.y, c.y) - Mathf.Min(a.y, b.y, c.y) <= CurbPlaneTolerance;
         }
 
-        // The same bounded subtraction can remove duplicate paint triangles
-        // within a junction without moving the crossing or touching physics.
+        private static bool PointInTriXZ(double px, double pz, Vector3[] t)
+        {
+            double x0 = t[0].x, z0 = t[0].z, x1 = t[1].x, z1 = t[1].z, x2 = t[2].x, z2 = t[2].z;
+            double c1 = (x1 - x0) * (pz - z0) - (z1 - z0) * (px - x0);
+            double c2 = (x2 - x1) * (pz - z1) - (z2 - z1) * (px - x1);
+            double c3 = (x0 - x2) * (pz - z2) - (z0 - z2) * (px - x2);
+            return (c1 >= -1e-9d && c2 >= -1e-9d && c3 >= -1e-9d) ||
+                (c1 <= 1e-9d && c2 <= 1e-9d && c3 <= 1e-9d);
+        }
+
+        private static bool IsSelfFoldedTopTri(Vector3[] tri, List<Vector3[]> meshUps, List<Vector3[]> meshDowns)
+        {
+            if (meshDowns == null || meshDowns.Count == 0) return false;
+            double cx = (tri[0].x + tri[1].x + tri[2].x) / 3d;
+            double cy = (tri[0].y + tri[1].y + tri[2].y) / 3d;
+            double cz = (tri[0].z + tri[1].z + tri[2].z) / 3d;
+            int downHits = 0;
+            foreach (var d in meshDowns)
+            {
+                if (Math.Max(d[0].x, Math.Max(d[1].x, d[2].x)) < cx - 1e-6d ||
+                    Math.Min(d[0].x, Math.Min(d[1].x, d[2].x)) > cx + 1e-6d ||
+                    Math.Max(d[0].z, Math.Max(d[1].z, d[2].z)) < cz - 1e-6d ||
+                    Math.Min(d[0].z, Math.Min(d[1].z, d[2].z)) > cz + 1e-6d) continue;
+                double dy = (d[0].y + d[1].y + d[2].y) / 3d;
+                if (Math.Abs(dy - cy) <= .005d && PointInTriXZ(cx, cz, d)) downHits++;
+            }
+            if (downHits == 0) return false;
+            int upHits = 0;
+            foreach (var u in meshUps)
+            {
+                if (Math.Max(u[0].x, Math.Max(u[1].x, u[2].x)) < cx - 1e-6d ||
+                    Math.Min(u[0].x, Math.Min(u[1].x, u[2].x)) > cx + 1e-6d ||
+                    Math.Max(u[0].z, Math.Max(u[1].z, u[2].z)) < cz - 1e-6d ||
+                    Math.Min(u[0].z, Math.Min(u[1].z, u[2].z)) > cz + 1e-6d) continue;
+                double uy = (u[0].y + u[1].y + u[2].y) / 3d;
+                if (Math.Abs(uy - cy) <= .005d && PointInTriXZ(cx, cz, u)) upHits++;
+            }
+            return upHits - downHits <= 0;
+        }
+
+        private static bool CoveredFaceInXZ(Vector3 a, Vector3 b, Vector3 c, List<Vector3[]> top)
+        {
+            var initial = new List<CurbPoint> { new CurbPoint(a), new CurbPoint(b), new CurbPoint(c) };
+            double origArea = CurbArea(initial);
+            if (origArea <= 1e-12d) return true;
+            var fragments = new List<List<CurbPoint>> { initial };
+            foreach (var mask in top)
+            {
+                if (!CurbBoundsOverlap(a, b, c, mask)) continue;
+                var next = new List<List<CurbPoint>>();
+                foreach (var poly in fragments)
+                    if (!SubtractCurbMask(poly, mask, next, out _, out _)) return false;
+                fragments = next;
+                if (fragments.Count == 0) return true;
+                if (fragments.Count > 512) return false;
+            }
+            double remaining = 0d;
+            foreach (var poly in fragments) remaining += CurbArea(poly);
+            return remaining <= Math.Max(1e-4d, origArea * .01d);
+        }
+
+        private static bool CoveredBackFacingCurb(Vector3 a, Vector3 b, Vector3 c, List<Vector3[]> top)
+        {
+            if (!IsDownwardFlatCurb(a, b, c)) return false;
+            return CoveredFaceInXZ(a, b, c, top);
+        }
+
+        // Remove duplicate paint within a junction and clip crosswalk stripes
+        // to the real asphalt surface so none spill over onto curbs.
         private string PrepareCrosswalkVisuals()
         {
             Transform visuals = districtRoot != null ? districtRoot.transform.Find("Roads and junction visuals") : null;
             if (visuals == null) return "CROSSWALK VISUAL: no road visuals";
-            var noMasks = new List<MeshFilter>();
+            var noMasks = new List<(MeshFilter, bool)>();
+            var asphalts = new List<MeshFilter>();
+            var curbs = new List<MeshFilter>();
+            foreach (var f in visuals.GetComponentsInChildren<MeshFilter>(false))
+            {
+                if (f.sharedMesh == null) continue;
+                if (f.name == "Asphalt") asphalts.Add(f);
+                else if (f.name == "Sidewalks" || f.name == "SidewalkBase") curbs.Add(f);
+            }
             int inspected = 0, changed = 0, skipped = 0;
-            float removed = 0f;
+            float removed = 0f, clippedOffAsphalt = 0f;
             var details = new List<string>();
             foreach (var filter in visuals.GetComponentsInChildren<MeshFilter>(false))
             {
@@ -267,15 +329,291 @@ namespace DeliveryDriver.City
                 inspected++;
                 try
                 {
+                    bool anyChanged = false;
                     if (!TryCleanCurbVisual(filter, noMasks, out float area, out string reason))
-                    { skipped++; details.Add(filter.transform.parent.name + ": " + reason); }
-                    else if (area > 0f) { changed++; removed += area; }
+                    { skipped++; details.Add(filter.transform.parent.name + ": " + reason); continue; }
+                    if (area > 0f) { anyChanged = true; removed += area; }
                     if (reason != "none") details.Add(filter.transform.parent.name + ": " + reason);
+
+                    if (!TryClipCrosswalkToAsphalt(filter, asphalts, curbs, out float offArea, out string clipReason))
+                    { skipped++; details.Add(filter.transform.parent.name + " clip: " + clipReason); continue; }
+                    if (offArea > 0f)
+                    {
+                        anyChanged = true;
+                        clippedOffAsphalt += offArea;
+                        details.Add(filter.transform.parent.name + " off-asphalt clipped " + offArea.ToString("F5") + "m2");
+                    }
+                    if (clipReason != "none") details.Add(filter.transform.parent.name + " clip: " + clipReason);
+                    if (anyChanged) changed++;
                 }
                 catch (Exception ex) { skipped++; details.Add(filter.transform.parent.name + ": " + ex.Message); }
             }
             return "CROSSWALK VISUAL: inspected " + inspected + ", changed " + changed + ", skipped " + skipped +
-                ", duplicate area removed " + removed.ToString("F5") + "m2; " + string.Join("; ", details);
+                ", duplicate area removed " + removed.ToString("F5") + "m2, off-asphalt area clipped " +
+                clippedOffAsphalt.ToString("F5") + "m2; " + string.Join("; ", details);
+        }
+
+        private bool TryClipCrosswalkToAsphalt(MeshFilter crosswalk, List<MeshFilter> asphalts, List<MeshFilter> curbs,
+            out float clippedArea, out string reason)
+        {
+            clippedArea = 0f;
+            reason = "none";
+            Mesh source = crosswalk.sharedMesh;
+            MeshRenderer renderer = crosswalk.GetComponent<MeshRenderer>();
+            if (renderer == null || !renderer.enabled) { reason = "renderer unavailable"; return false; }
+            if (renderer.isPartOfStaticBatch) { reason = "already static batched"; return false; }
+            if (!source.isReadable && Application.isPlaying) { reason = "mesh not readable"; return false; }
+            if (source.subMeshCount != 1 || source.GetTopology(0) != MeshTopology.Triangles)
+            { reason = "unsupported submesh topology: " + source.subMeshCount; return false; }
+            foreach (var attr in source.GetVertexAttributes())
+                if (attr.attribute != UnityEngine.Rendering.VertexAttribute.Position &&
+                    attr.attribute != UnityEngine.Rendering.VertexAttribute.Normal &&
+                    attr.attribute != UnityEngine.Rendering.VertexAttribute.Tangent &&
+                    attr.attribute != UnityEngine.Rendering.VertexAttribute.TexCoord0)
+                { reason = "unsupported vertex attribute " + attr.attribute; return false; }
+
+            Vector3[] original = source.vertices;
+            Vector3[] normals = source.normals;
+            Vector4[] tangents = source.tangents;
+            Vector2[] uv = source.uv;
+            int[] indices = source.GetTriangles(0);
+            if (indices.Length > 6000 || source.vertexCount > 20000)
+            { reason = "source mesh budget"; return false; }
+
+            Vector3 origin = renderer.bounds.center;
+            var points = new Vector3[original.Length];
+            for (int i = 0; i < points.Length; i++) points[i] = crosswalk.transform.TransformPoint(original[i]) - origin;
+
+            Bounds bounds = renderer.bounds;
+            bounds.Expand(new Vector3(0.5f, 2.0f, 0.5f));
+            var asphaltTris = new List<Vector3[]>();
+            foreach (var asp in asphalts)
+            {
+                MeshRenderer ar = asp.GetComponent<MeshRenderer>();
+                if (ar == null || !ar.enabled || !bounds.Intersects(ar.bounds)) continue;
+                Mesh am = asp.sharedMesh;
+                if (am == null || (!am.isReadable && Application.isPlaying) || am.subMeshCount != 1 ||
+                    am.GetTopology(0) != MeshTopology.Triangles) continue;
+                Vector3[] v = am.vertices;
+                int[] t = am.GetTriangles(0);
+                for (int i = 0; i + 2 < t.Length; i += 3)
+                {
+                    Vector3 a = asp.transform.TransformPoint(v[t[i]]) - origin;
+                    Vector3 b = asp.transform.TransformPoint(v[t[i + 1]]) - origin;
+                    Vector3 c = asp.transform.TransformPoint(v[t[i + 2]]) - origin;
+                    if (IsCurbTop(a, b, c, true)) asphaltTris.Add(new[] { a, b, c });
+                }
+            }
+            if (asphaltTris.Count == 0) { reason = "no overlapping asphalt"; return false; }
+
+            var higherCurbTris = new List<Vector3[]>();
+            foreach (var curb in curbs)
+            {
+                MeshRenderer cr = curb.GetComponent<MeshRenderer>();
+                if (cr == null || !cr.enabled || !bounds.Intersects(cr.bounds)) continue;
+                Mesh cm = curb.sharedMesh;
+                if (cm == null || (!cm.isReadable && Application.isPlaying) || cm.subMeshCount != 1 ||
+                    cm.GetTopology(0) != MeshTopology.Triangles) continue;
+                Vector3[] v = cm.vertices;
+                int[] t = cm.GetTriangles(0);
+                for (int i = 0; i + 2 < t.Length; i += 3)
+                {
+                    Vector3 a = curb.transform.TransformPoint(v[t[i]]) - origin;
+                    Vector3 b = curb.transform.TransformPoint(v[t[i + 1]]) - origin;
+                    Vector3 c = curb.transform.TransformPoint(v[t[i + 2]]) - origin;
+                    if (IsCurbTop(a, b, c, true)) higherCurbTris.Add(new[] { a, b, c });
+                }
+            }
+
+            var vertices = new List<Vector3>(original);
+            var ns = new List<Vector3>(normals);
+            var ts = new List<Vector4>(tangents);
+            var uvs = new List<Vector2>(uv);
+            var tris = new List<int>(indices.Length);
+            int retainedGuardFaces = 0;
+            double worstError = 0d;
+
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                int ia = indices[i], ib = indices[i + 1], ic = indices[i + 2];
+                Vector3 a = points[ia], b = points[ib], c = points[ic];
+                if (!IsCurbTop(a, b, c, false))
+                {
+                    tris.Add(ia); tris.Add(ib); tris.Add(ic);
+                    continue;
+                }
+                var pa = new CurbPoint(a); var pb = new CurbPoint(b); var pc = new CurbPoint(c);
+                double denom = CurbCross(pa, pb, pc);
+                double origArea = Math.Abs(denom) * .5d;
+                if (origArea <= 1e-12) { tris.Add(ia); tris.Add(ib); tris.Add(ic); continue; }
+
+                // Partition T against union of asphalt triangles disjointly:
+                // remainingOutside holds T \ union(seen asphalt), keptInside collects disjoint pieces inside asphalt.
+                var remainingOutside = new List<List<CurbPoint>> { new List<CurbPoint> { pa, pb, pc } };
+                var keptInside = new List<List<CurbPoint>>();
+                bool failed = false;
+                foreach (var mask in asphaltTris)
+                {
+                    if (remainingOutside.Count == 0) break;
+                    if (!CurbBoundsOverlap(a, b, c, mask)) continue;
+                    var ma = new CurbPoint(mask[0]); var mb = new CurbPoint(mask[1]); var mc = new CurbPoint(mask[2]);
+                    double mcross = CurbCross(ma, mb, mc);
+                    if (Math.Abs(mcross) <= 1e-12) continue;
+                    double msign = Math.Sign(mcross);
+                    var medges = new[] { ma, mb, mc };
+                    var nextOutside = new List<List<CurbPoint>>();
+                    foreach (var poly in remainingOutside)
+                    {
+                        double pArea = CurbArea(poly);
+                        var pending = poly;
+                        var outside = new List<List<CurbPoint>>(3);
+                        for (int e = 0; e < 3 && pending.Count >= 3; e++)
+                        {
+                            var frag = CurbHalfPlane(pending, medges[e], medges[(e + 1) % 3], msign, false);
+                            if (frag.Count >= 3 && CurbArea(frag) > 1e-12) outside.Add(frag);
+                            pending = CurbHalfPlane(pending, medges[e], medges[(e + 1) % 3], msign, true);
+                        }
+                        double inArea = pending.Count >= 3 ? CurbArea(pending) : 0d;
+                        if (inArea <= 1e-12) { nextOutside.Add(poly); continue; }
+                        double outArea = 0d;
+                        foreach (var op in outside) outArea += CurbArea(op);
+                        double err = Math.Abs(pArea - outArea - inArea);
+                        if (double.IsNaN(err) || double.IsInfinity(err) || err > .0001d)
+                        { failed = true; worstError = Math.Max(worstError, err); break; }
+                        keptInside.Add(pending);
+                        nextOutside.AddRange(outside);
+                    }
+                    if (failed || nextOutside.Count > 128 || keptInside.Count > 256) { failed = true; break; }
+                    remainingOutside = nextOutside;
+                }
+
+                // Subtract any strictly higher curb triangles (>3mm above crosswalk) from keptInside.
+                if (!failed && keptInside.Count > 0)
+                {
+                    var subjectTri = new[] { a, b, c };
+                    foreach (var cmask in higherCurbTris)
+                    {
+                        if (!CurbBoundsOverlap(a, b, c, cmask)) continue;
+                        var nextKept = new List<List<CurbPoint>>(keptInside.Count);
+                        foreach (var poly in keptInside)
+                        {
+                            if (!SubtractHigherCurbMask(poly, subjectTri, cmask, true, nextKept, out _, out double err))
+                            { failed = true; worstError = Math.Max(worstError, err); break; }
+                        }
+                        if (failed || nextKept.Count > 256) { failed = true; break; }
+                        keptInside = nextKept;
+                    }
+                }
+
+                if (failed)
+                {
+                    retainedGuardFaces++;
+                    tris.Add(ia); tris.Add(ib); tris.Add(ic);
+                    continue;
+                }
+
+                double keptArea = 0d;
+                foreach (var poly in keptInside) keptArea += CurbArea(poly);
+                double removedFaceArea = origArea - keptArea;
+                if (removedFaceArea <= CurbAreaTolerance)
+                {
+                    tris.Add(ia); tris.Add(ib); tris.Add(ic);
+                    continue;
+                }
+
+                int vertexStart = vertices.Count, normalStart = ns.Count, tangentStart = ts.Count,
+                    uvStart = uvs.Count, triangleStart = tris.Count;
+                double emittedArea = 0d;
+                foreach (var poly in keptInside)
+                {
+                    if (poly.Count < 3 || CurbArea(poly) <= 1e-12) continue;
+                    int start = vertices.Count;
+                    foreach (CurbPoint p in poly)
+                    {
+                        float wb = (float)(CurbCross(pa, p, pc) / denom);
+                        float wc = (float)(CurbCross(pa, pb, p) / denom);
+                        float wa = 1f - wb - wc;
+                        vertices.Add(original[ia] + (original[ib] - original[ia]) * wb + (original[ic] - original[ia]) * wc);
+                        if (normals.Length == original.Length)
+                            ns.Add((normals[ia] * wa + normals[ib] * wb + normals[ic] * wc).normalized);
+                        if (tangents.Length == original.Length)
+                        {
+                            Vector4 t = tangents[ia] * wa + tangents[ib] * wb + tangents[ic] * wc;
+                            t.w = t.w < 0f ? -1f : 1f;
+                            ts.Add(t);
+                        }
+                        if (uv.Length == original.Length) uvs.Add(uv[ia] * wa + uv[ib] * wb + uv[ic] * wc);
+                    }
+                    for (int k = 1; k + 1 < poly.Count; k++)
+                    {
+                        double planned = CurbCross(poly[0], poly[k], poly[k + 1]);
+                        if (Math.Abs(planned) <= 1e-12) continue;
+                        Vector3 va = crosswalk.transform.TransformPoint(vertices[start]) - origin;
+                        Vector3 vb = crosswalk.transform.TransformPoint(vertices[start + k]) - origin;
+                        Vector3 vc = crosswalk.transform.TransformPoint(vertices[start + k + 1]) - origin;
+                        double actual = CurbCross(new CurbPoint(va), new CurbPoint(vb), new CurbPoint(vc));
+                        if (actual * denom <= 0d) continue;
+                        emittedArea += Math.Abs(actual) * .5d;
+                        tris.Add(start); tris.Add(start + k); tris.Add(start + k + 1);
+                    }
+                    if (vertices.Count > 60000) { reason = "output vertex budget"; return false; }
+                }
+                double emissionError = Math.Abs(keptArea - emittedArea);
+                if (double.IsNaN(emissionError) || double.IsInfinity(emissionError) || emissionError > .001d)
+                {
+                    retainedGuardFaces++;
+                    worstError = Math.Max(worstError, emissionError);
+                    vertices.RemoveRange(vertexStart, vertices.Count - vertexStart);
+                    ns.RemoveRange(normalStart, ns.Count - normalStart);
+                    ts.RemoveRange(tangentStart, ts.Count - tangentStart);
+                    uvs.RemoveRange(uvStart, uvs.Count - uvStart);
+                    tris.RemoveRange(triangleStart, tris.Count - triangleStart);
+                    tris.Add(ia); tris.Add(ib); tris.Add(ic);
+                }
+                else clippedArea += (float)removedFaceArea;
+            }
+
+            if (retainedGuardFaces > 0)
+                reason = "partial/unresolved clip faces retained " + retainedGuardFaces +
+                    ", max area error " + worstError.ToString("G9") + "m2";
+            if (clippedArea <= CurbAreaTolerance) { clippedArea = 0f; return true; }
+
+            Mesh trueOriginal = source;
+            int existingIdx = -1;
+            for (int i = 0; i < curbVisualCopies.Count; i++)
+            {
+                if (curbVisualCopies[i].filter == crosswalk)
+                {
+                    existingIdx = i;
+                    trueOriginal = curbVisualCopies[i].original;
+                    break;
+                }
+            }
+            Mesh mesh = new Mesh { name = trueOriginal.name + " (clipped crosswalk visual)" };
+            try
+            {
+                mesh.SetVertices(vertices);
+                if (ns.Count == vertices.Count) mesh.SetNormals(ns);
+                if (ts.Count == vertices.Count) mesh.SetTangents(ts);
+                if (uvs.Count == vertices.Count) mesh.SetUVs(0, uvs);
+                mesh.SetTriangles(tris, 0);
+                mesh.RecalculateBounds();
+                crosswalk.sharedMesh = mesh;
+                if (existingIdx >= 0)
+                {
+                    var prev = curbVisualCopies[existingIdx];
+                    curbVisualCopies[existingIdx] = (crosswalk, trueOriginal, mesh);
+                    ReleaseCurbVisualMesh(prev.visual);
+                }
+                else curbVisualCopies.Add((crosswalk, trueOriginal, mesh));
+                return true;
+            }
+            catch
+            {
+                if (crosswalk.sharedMesh == mesh) crosswalk.sharedMesh = source;
+                ReleaseCurbVisualMesh(mesh);
+                throw;
+            }
         }
 
         // Audit the original collider mesh, not its render replacement.
@@ -371,41 +709,68 @@ namespace DeliveryDriver.City
                     string.Join("\n[ProceduralWorld] CURB FACE: ",faceEvidence));
         }
 
+        private readonly struct CurbMaskTri
+        {
+            public readonly Vector3[] Tri;
+            public readonly bool MaskWinsTie;
+            public CurbMaskTri(Vector3[] tri, bool maskWinsTie)
+            {
+                Tri = tri;
+                MaskWinsTie = maskWinsTie;
+            }
+        }
+
         private string PrepareCurbVisuals()
         {
             Transform visuals = districtRoot != null ? districtRoot.transform.Find("Roads and junction visuals") : null;
             if (visuals == null) return "CURB VISUAL skipped: no road visuals";
             var roads = new List<MeshFilter>();
             var corners = new List<MeshFilter>();
+            var asphalts = new List<MeshFilter>();
             foreach (MeshFilter filter in visuals.GetComponentsInChildren<MeshFilter>(false))
             {
                 if (filter.sharedMesh == null) continue;
                 if (filter.name == "Sidewalks") roads.Add(filter);
                 else if (filter.name == "SidewalkBase" && filter.transform.parent != null &&
                     filter.transform.parent.name.StartsWith("Intersection_", StringComparison.Ordinal)) corners.Add(filter);
+                else if (filter.name == "Asphalt") asphalts.Add(filter);
             }
+            roads.Sort((a, b) => StringComparer.Ordinal.Compare(a.transform.parent.name, b.transform.parent.name));
+            corners.Sort((a, b) => StringComparer.Ordinal.Compare(a.transform.parent.name, b.transform.parent.name));
+            var cancelledSelfFolds = PrecomputeCancelledSelfFolds(corners, roads, asphalts);
 
             int changed = 0, skipped = 0;
             float removed = 0f;
-            var details = new List<string>(corners.Count);
+            var details = new List<string>(corners.Count + roads.Count);
             int roadChanged = 0, roadSkipped = 0;
             float roadRemoved = 0f;
-            foreach (var road in roads)
+            var externalMasks = new List<(MeshFilter filter, bool maskWinsTie)>();
+            for (int i = 0; i < roads.Count; i++)
             {
+                var road = roads[i];
+                externalMasks.Clear();
+                for (int c = 0; c < corners.Count; c++) externalMasks.Add((corners[c], false));
+                for (int j = 0; j < roads.Count; j++)
+                    if (j != i) externalMasks.Add((roads[j], j < i));
                 try
                 {
-                    if (!TryCleanCurbVisual(road,corners,out float area,out string reason))
+                    if (!TryCleanCurbVisual(road, externalMasks, out float area, out string reason, asphalts, cancelledSelfFolds))
                     { roadSkipped++; details.Add(road.transform.parent.name + " retained: " + reason); }
                     else if (area > 0f) { roadChanged++; roadRemoved += area; }
                     if (reason != "none") details.Add(road.transform.parent.name + ": " + reason);
                 }
                 catch (Exception ex) { roadSkipped++; details.Add(road.transform.parent.name + ": " + ex.Message); }
             }
-            foreach (var corner in corners)
+            for (int i = 0; i < corners.Count; i++)
             {
+                var corner = corners[i];
+                externalMasks.Clear();
+                for (int r = 0; r < roads.Count; r++) externalMasks.Add((roads[r], true));
+                for (int j = 0; j < corners.Count; j++)
+                    if (j != i) externalMasks.Add((corners[j], j < i));
                 try
                 {
-                    if (TryCleanCurbVisual(corner, roads, out float area, out string reason))
+                    if (TryCleanCurbVisual(corner, externalMasks, out float area, out string reason, asphalts, cancelledSelfFolds))
                     {
                         if (area > 0f) { changed++; removed += area; details.Add(corner.transform.parent.name + " removed " + area.ToString("F5") + "m2"); }
                         else details.Add(corner.transform.parent.name + " no eligible overlap");
@@ -427,12 +792,98 @@ namespace DeliveryDriver.City
                 ", skipped " + skipped + ", duplicate top area removed " + removed.ToString("F5") +
                 "m2; road sidewalks inspected/changed/skipped " + roads.Count + "/" + roadChanged + "/" + roadSkipped +
                 ", road duplicate top area removed " + roadRemoved.ToString("F5") +
-                "m2; height-envelope ownership and top-normal repair; render-only, physical meshes unchanged.\n[ProceduralWorld] CURB VISUAL DETAILS: " + string.Join("; ", details);
+                "m2; height-envelope ownership (road-road, road-corner, corner-corner, same-mesh) and top-normal repair; render-only, physical meshes unchanged.\n[ProceduralWorld] CURB VISUAL DETAILS: " + string.Join("; ", details);
             Debug.Log("[ProceduralWorld] " + summary);
             return summary;
         }
 
-        private bool TryCleanCurbVisual(MeshFilter corner, List<MeshFilter> roads, out float removed, out string reason)
+        private static Dictionary<MeshFilter, HashSet<int>> PrecomputeCancelledSelfFolds(
+            List<MeshFilter> corners, List<MeshFilter> roads, List<MeshFilter> asphalts)
+        {
+            var result = new Dictionary<MeshFilter, HashSet<int>>();
+            foreach (var corner in corners)
+            {
+                MeshRenderer renderer = corner.GetComponent<MeshRenderer>();
+                Mesh source = corner.sharedMesh;
+                if (renderer == null || !renderer.enabled || renderer.isPartOfStaticBatch ||
+                    source == null || (!source.isReadable && Application.isPlaying) ||
+                    source.subMeshCount != 1 || source.GetTopology(0) != MeshTopology.Triangles) continue;
+                int[] indices = source.GetTriangles(0);
+                if (indices.Length > 6000 || source.vertexCount > 20000) continue;
+
+                Vector3 origin = renderer.bounds.center;
+                Vector3[] original = source.vertices;
+                var points = new Vector3[original.Length];
+                for (int i = 0; i < points.Length; i++) points[i] = corner.transform.TransformPoint(original[i]) - origin;
+
+                var ownAllUps = new List<(int offset, Vector3[] tri)>();
+                var ownUpTris = new List<Vector3[]>();
+                var ownDowns = new List<Vector3[]>();
+                for (int i = 0; i + 2 < indices.Length; i += 3)
+                {
+                    Vector3 a = points[indices[i]], b = points[indices[i + 1]], c = points[indices[i + 2]];
+                    if (IsCurbTop(a, b, c, true))
+                    {
+                        var tri = new[] { a, b, c };
+                        ownAllUps.Add((i, tri));
+                        ownUpTris.Add(tri);
+                    }
+                    else if (IsDownwardFlatCurb(a, b, c)) ownDowns.Add(new[] { a, b, c });
+                }
+                if (ownDowns.Count == 0) continue;
+
+                var candSet = new HashSet<int>();
+                foreach (var item in ownAllUps)
+                    if (IsSelfFoldedTopTri(item.tri, ownUpTris, ownDowns)) candSet.Add(item.offset);
+                if (candSet.Count == 0) continue;
+
+                var coverageTops = new List<Vector3[]>(ownAllUps.Count + 256);
+                foreach (var item in ownAllUps)
+                    if (!candSet.Contains(item.offset)) coverageTops.Add(item.tri);
+
+                Bounds bounds = renderer.bounds;
+                bounds.Expand(new Vector3(.02f, 2f, .02f));
+                void AddTops(List<MeshFilter> filters, MeshFilter self)
+                {
+                    if (filters == null) return;
+                    foreach (var other in filters)
+                    {
+                        if (other == self) continue;
+                        MeshRenderer rr = other.GetComponent<MeshRenderer>();
+                        if (rr == null || !rr.enabled || !bounds.Intersects(rr.bounds)) continue;
+                        Mesh m = other.sharedMesh;
+                        if (m == null || (!m.isReadable && Application.isPlaying) ||
+                            m.subMeshCount != 1 || m.GetTopology(0) != MeshTopology.Triangles) continue;
+                        Vector3[] v = m.vertices;
+                        int[] t = m.GetTriangles(0);
+                        for (int i = 0; i + 2 < t.Length; i += 3)
+                        {
+                            Vector3 a = other.transform.TransformPoint(v[t[i]]) - origin;
+                            Vector3 b = other.transform.TransformPoint(v[t[i + 1]]) - origin;
+                            Vector3 c = other.transform.TransformPoint(v[t[i + 2]]) - origin;
+                            if (IsCurbTop(a, b, c, true)) coverageTops.Add(new[] { a, b, c });
+                        }
+                    }
+                }
+                AddTops(roads, corner);
+                AddTops(corners, corner);
+                AddTops(asphalts, corner);
+
+                var skipSet = new HashSet<int>();
+                foreach (var item in ownAllUps)
+                {
+                    if (!candSet.Contains(item.offset)) continue;
+                    if (CoveredFaceInXZ(item.tri[0], item.tri[1], item.tri[2], coverageTops))
+                        skipSet.Add(item.offset);
+                }
+                if (skipSet.Count > 0) result[corner] = skipSet;
+            }
+            return result;
+        }
+
+        private bool TryCleanCurbVisual(MeshFilter corner, List<(MeshFilter filter, bool maskWinsTie)> externalFilters,
+            out float removed, out string reason, List<MeshFilter> asphalts = null,
+            Dictionary<MeshFilter, HashSet<int>> cancelledSelfFolds = null)
         {
             removed = 0f;
             reason = "none";
@@ -464,42 +915,75 @@ namespace DeliveryDriver.City
             // render bounds origin rather than a possibly distant pivot.
             Vector3 origin = renderer.bounds.center;
             var points = new Vector3[original.Length];
-            for (int i=0;i<points.Length;i++) points[i] = corner.transform.TransformPoint(original[i]) - origin;
-            var masks = new List<Vector3[]>();
+            for (int i = 0; i < points.Length; i++) points[i] = corner.transform.TransformPoint(original[i]) - origin;
+            var externalMasks = new List<CurbMaskTri>();
             Bounds bounds = renderer.bounds;
-            bounds.Expand(.01f);
-            foreach (var road in roads)
+            bounds.Expand(new Vector3(.02f, 2f, .02f));
+            foreach (var entry in externalFilters)
             {
-                MeshRenderer rr = road.GetComponent<MeshRenderer>();
+                var other = entry.filter;
+                MeshRenderer rr = other.GetComponent<MeshRenderer>();
                 if (rr == null || !rr.enabled || !bounds.Intersects(rr.bounds)) continue;
-                Mesh m = road.sharedMesh;
+                Mesh m = other.sharedMesh;
                 foreach (var copy in curbVisualCopies)
-                    if (copy.filter == road) { m = copy.original; break; }
-                if (rr.isPartOfStaticBatch) { reason = "road already static batched: " + road.transform.parent.name; return false; }
+                    if (copy.filter == other) { m = copy.original; break; }
+                if (rr.isPartOfStaticBatch) { reason = "mask already static batched: " + other.transform.parent.name; return false; }
                 if (m == null || (!m.isReadable && Application.isPlaying) || m.subMeshCount != 1 ||
                     m.GetTopology(0) != MeshTopology.Triangles)
-                { reason = "road mask unavailable: " + road.transform.parent.name; return false; }
+                { reason = "mask unavailable: " + other.transform.parent.name; return false; }
                 Vector3[] v = m.vertices;
                 int[] t = m.GetTriangles(0);
-                for (int i=0;i<t.Length;i+=3)
+                HashSet<int> otherSkip = (allowSlope && cancelledSelfFolds != null && cancelledSelfFolds.TryGetValue(other, out var s)) ? s : null;
+                for (int i = 0; i < t.Length; i += 3)
                 {
-                    Vector3 a = road.transform.TransformPoint(v[t[i]]) - origin;
-                    Vector3 b = road.transform.TransformPoint(v[t[i+1]]) - origin;
-                    Vector3 c = road.transform.TransformPoint(v[t[i+2]]) - origin;
-                    if (IsCurbTop(a,b,c,allowSlope)) masks.Add(new[] {a,b,c});
-                    if (masks.Count > 6000) { reason = "road mask budget"; return false; }
+                    if (otherSkip != null && otherSkip.Contains(i)) continue;
+                    Vector3 a = other.transform.TransformPoint(v[t[i]]) - origin;
+                    Vector3 b = other.transform.TransformPoint(v[t[i + 1]]) - origin;
+                    Vector3 c = other.transform.TransformPoint(v[t[i + 2]]) - origin;
+                    if (IsCurbTop(a, b, c, allowSlope)) externalMasks.Add(new CurbMaskTri(new[] { a, b, c }, entry.maskWinsTie));
+                    if (externalMasks.Count > 12000) { reason = "external mask budget"; return false; }
                 }
             }
 
-            int externalMaskCount=masks.Count;
-            var allTop=new List<Vector3[]>(masks);
-            if (allowSlope)
-                for (int i=0;i<indices.Length;i+=3)
+            HashSet<int> selfFoldOffsets = (allowSlope && cancelledSelfFolds != null && cancelledSelfFolds.TryGetValue(corner, out var mySkip)) ? mySkip : null;
+            var ownTops = new List<(int offset, Vector3[] tri)>();
+            var allTop = new List<Vector3[]>(externalMasks.Count + indices.Length / 3);
+            foreach (var ext in externalMasks) allTop.Add(ext.Tri);
+            for (int i = 0; i < indices.Length; i += 3)
+            {
+                Vector3 a = points[indices[i]], b = points[indices[i + 1]], c = points[indices[i + 2]];
+                if (IsCurbTop(a, b, c, allowSlope))
                 {
-                    Vector3 a=points[indices[i]],b=points[indices[i+1]],c=points[indices[i+2]];
-                    if (IsCurbTop(a,b,c,true)) allTop.Add(new[]{a,b,c});
+                    var tri = new[] { a, b, c };
+                    if (allowSlope) allTop.Add(tri);
+                    if (selfFoldOffsets == null || !selfFoldOffsets.Contains(i)) ownTops.Add((i, tri));
                 }
-            int backFacesRemoved=0;
+            }
+            if (externalMasks.Count + ownTops.Count > 16000) { reason = "total mask budget"; return false; }
+
+            if (allowSlope && asphalts != null)
+            {
+                foreach (var asp in asphalts)
+                {
+                    MeshRenderer ar = asp.GetComponent<MeshRenderer>();
+                    if (ar == null || !ar.enabled || !bounds.Intersects(ar.bounds)) continue;
+                    Mesh am = asp.sharedMesh;
+                    if (am == null || (!am.isReadable && Application.isPlaying) || am.subMeshCount != 1 ||
+                        am.GetTopology(0) != MeshTopology.Triangles) continue;
+                    Vector3[] av = am.vertices;
+                    int[] at = am.GetTriangles(0);
+                    for (int i = 0; i + 2 < at.Length; i += 3)
+                    {
+                        Vector3 a = asp.transform.TransformPoint(av[at[i]]) - origin;
+                        Vector3 b = asp.transform.TransformPoint(av[at[i + 1]]) - origin;
+                        Vector3 c = asp.transform.TransformPoint(av[at[i + 2]]) - origin;
+                        if (IsCurbTop(a, b, c, true)) allTop.Add(new[] { a, b, c });
+                    }
+                }
+            }
+
+            int backFacesRemoved = 0;
+            int selfFoldsRemoved = 0;
             var vertices = new List<Vector3>(original);
             var ns = new List<Vector3>(normals);
             var ts = new List<Vector4>(tangents);
@@ -507,47 +991,60 @@ namespace DeliveryDriver.City
             var tris = new List<int>(indices.Length);
             int retainedGuardFaces = 0;
             double worstAreaError = 0d;
-            for (int i=0;i<indices.Length;i+=3)
+            for (int i = 0; i < indices.Length; i += 3)
             {
-                int ia=indices[i], ib=indices[i+1], ic=indices[i+2];
-                Vector3 a=points[ia], b=points[ib], c=points[ic];
-                if (!IsCurbTop(a,b,c,allowSlope))
+                int ia = indices[i], ib = indices[i + 1], ic = indices[i + 2];
+                Vector3 a = points[ia], b = points[ib], c = points[ic];
+                if (!IsCurbTop(a, b, c, allowSlope))
                 {
-                    if (allowSlope && CoveredBackFacingCurb(a,b,c,allTop)) { backFacesRemoved++; continue; }
+                    if (allowSlope && CoveredBackFacingCurb(a, b, c, allTop)) { backFacesRemoved++; continue; }
                     tris.Add(ia); tris.Add(ib); tris.Add(ic);
                     continue;
                 }
+                if (selfFoldOffsets != null && selfFoldOffsets.Contains(i))
+                {
+                    selfFoldsRemoved++;
+                    removed += (float)(Math.Abs(CurbCross(new CurbPoint(a), new CurbPoint(b), new CurbPoint(c))) * .5d);
+                    continue;
+                }
                 var pa = new CurbPoint(a); var pb = new CurbPoint(b); var pc = new CurbPoint(c);
-                var fragments = new List<List<CurbPoint>> { new List<CurbPoint> {pa,pb,pc} };
+                var fragments = new List<List<CurbPoint>> { new List<CurbPoint> { pa, pb, pc } };
                 double cut = 0d;
                 bool partitionFailed = false;
-                var subject=new[]{a,b,c};
-                for (int maskIndex=0;maskIndex<masks.Count;maskIndex++)
+                var subject = new[] { a, b, c };
+
+                void ApplyMask(Vector3[] mask, bool heightEnvelope, bool maskWinsTie)
                 {
-                    if (fragments.Count == 0) break;
-                    var mask=masks[maskIndex];
-                    if (!CurbBoundsOverlap(a,b,c,mask)) continue;
-                    bool heightEnvelope=allowSlope && maskIndex<externalMaskCount;
-                    if (!heightEnvelope && !SameCurbPlane(a,b,c,mask,allowSlope)) continue;
+                    if (partitionFailed || fragments.Count == 0 || !CurbBoundsOverlap(a, b, c, mask)) return;
+                    if (!heightEnvelope && !SameCurbPlane(a, b, c, mask, allowSlope)) return;
                     var next = new List<List<CurbPoint>>();
                     foreach (var poly in fragments)
                     {
-                        double area,error;
-                        bool ok=heightEnvelope ?
-                            SubtractHigherCurbMask(poly,subject,mask,corner.name=="SidewalkBase",next,out area,out error) :
-                            SubtractCurbMask(poly,mask,next,out area,out error);
+                        double area, error;
+                        bool ok = heightEnvelope ?
+                            SubtractHigherCurbMask(poly, subject, mask, maskWinsTie, next, out area, out error) :
+                            SubtractCurbMask(poly, mask, next, out area, out error);
                         if (!ok)
-                        { partitionFailed = true; worstAreaError = Math.Max(worstAreaError, error); break; }
+                        { partitionFailed = true; worstAreaError = Math.Max(worstAreaError, error); return; }
                         cut += area;
                     }
-                    if (partitionFailed) break;
-                    if (next.Count > 128) { partitionFailed = true; break; }
+                    if (next.Count > 128) { partitionFailed = true; return; }
                     fragments = next;
                 }
-                // Earlier original top triangles are also masks: their union
-                // is already represented by the road or retained fragments.
-                masks.Add(new[] {a,b,c});
-                if (masks.Count > 8000) { reason = "total mask budget"; return false; }
+
+                for (int maskIndex = 0; maskIndex < externalMasks.Count && !partitionFailed && fragments.Count > 0; maskIndex++)
+                {
+                    var ext = externalMasks[maskIndex];
+                    ApplyMask(ext.Tri, allowSlope, ext.MaskWinsTie);
+                }
+                for (int ownIndex = 0; ownIndex < ownTops.Count && !partitionFailed && fragments.Count > 0; ownIndex++)
+                {
+                    var own = ownTops[ownIndex];
+                    if (own.offset == i) continue;
+                    if (!allowSlope && own.offset > i) continue;
+                    ApplyMask(own.tri, allowSlope, own.offset < i);
+                }
+
                 if (partitionFailed) retainedGuardFaces++;
                 if (partitionFailed || cut <= CurbAreaTolerance)
                 {
@@ -556,42 +1053,42 @@ namespace DeliveryDriver.City
                 }
                 int vertexStart = vertices.Count, normalStart = ns.Count, tangentStart = ts.Count,
                     uvStart = uvs.Count, triangleStart = tris.Count;
-                double denominator = CurbCross(pa,pb,pc);
+                double denominator = CurbCross(pa, pb, pc);
                 double emittedArea = 0d;
                 foreach (var poly in fragments)
                 {
                     int start = vertices.Count;
                     foreach (CurbPoint p in poly)
                     {
-                        float wb = (float)(CurbCross(pa,p,pc)/denominator);
-                        float wc = (float)(CurbCross(pa,pb,p)/denominator);
-                        float wa = 1f-wb-wc;
-                        vertices.Add(original[ia] + (original[ib]-original[ia])*wb + (original[ic]-original[ia])*wc);
+                        float wb = (float)(CurbCross(pa, p, pc) / denominator);
+                        float wc = (float)(CurbCross(pa, pb, p) / denominator);
+                        float wa = 1f - wb - wc;
+                        vertices.Add(original[ia] + (original[ib] - original[ia]) * wb + (original[ic] - original[ia]) * wc);
                         if (normals.Length == original.Length)
-                            ns.Add((normals[ia]*wa+normals[ib]*wb+normals[ic]*wc).normalized);
+                            ns.Add((normals[ia] * wa + normals[ib] * wb + normals[ic] * wc).normalized);
                         if (tangents.Length == original.Length)
                         {
-                            Vector4 t = tangents[ia]*wa+tangents[ib]*wb+tangents[ic]*wc;
+                            Vector4 t = tangents[ia] * wa + tangents[ib] * wb + tangents[ic] * wc;
                             t.w = t.w < 0f ? -1f : 1f;
                             ts.Add(t);
                         }
-                        if (uv.Length == original.Length) uvs.Add(uv[ia]*wa+uv[ib]*wb+uv[ic]*wc);
+                        if (uv.Length == original.Length) uvs.Add(uv[ia] * wa + uv[ib] * wb + uv[ic] * wc);
                     }
-                    for (int k=1;k+1<poly.Count;k++)
+                    for (int k = 1; k + 1 < poly.Count; k++)
                     {
-                        double planned = CurbCross(poly[0],poly[k],poly[k+1]);
+                        double planned = CurbCross(poly[0], poly[k], poly[k + 1]);
                         if (Math.Abs(planned) <= 1e-12) continue;
-                        Vector3 va = corner.transform.TransformPoint(vertices[start])-origin;
-                        Vector3 vb = corner.transform.TransformPoint(vertices[start+k])-origin;
-                        Vector3 vc = corner.transform.TransformPoint(vertices[start+k+1])-origin;
-                        double actual = CurbCross(new CurbPoint(va),new CurbPoint(vb),new CurbPoint(vc));
-                        if (actual*denominator <= 0d) continue; // collapsed or flipped numerical sliver
-                        emittedArea += Math.Abs(actual)*.5d;
-                        tris.Add(start); tris.Add(start+k); tris.Add(start+k+1);
+                        Vector3 va = corner.transform.TransformPoint(vertices[start]) - origin;
+                        Vector3 vb = corner.transform.TransformPoint(vertices[start + k]) - origin;
+                        Vector3 vc = corner.transform.TransformPoint(vertices[start + k + 1]) - origin;
+                        double actual = CurbCross(new CurbPoint(va), new CurbPoint(vb), new CurbPoint(vc));
+                        if (actual * denominator <= 0d) continue; // collapsed or flipped numerical sliver
+                        emittedArea += Math.Abs(actual) * .5d;
+                        tris.Add(start); tris.Add(start + k); tris.Add(start + k + 1);
                     }
                     if (vertices.Count > 60000) { reason = "output vertex budget"; return false; }
                 }
-                double emissionError = Math.Abs(Math.Abs(denominator)*.5d-cut-emittedArea);
+                double emissionError = Math.Abs(Math.Abs(denominator) * .5d - cut - emittedArea);
                 // Float vertex storage has a finite resolution at this world position.
                 // Keep the original mesh rather than commit a visibly lost patch.
                 if (double.IsNaN(emissionError) || double.IsInfinity(emissionError) || emissionError > .001d)
@@ -600,11 +1097,11 @@ namespace DeliveryDriver.City
                     // independently verified repairs on other faces.
                     retainedGuardFaces++;
                     worstAreaError = Math.Max(worstAreaError, emissionError);
-                    vertices.RemoveRange(vertexStart, vertices.Count-vertexStart);
-                    ns.RemoveRange(normalStart, ns.Count-normalStart);
-                    ts.RemoveRange(tangentStart, ts.Count-tangentStart);
-                    uvs.RemoveRange(uvStart, uvs.Count-uvStart);
-                    tris.RemoveRange(triangleStart, tris.Count-triangleStart);
+                    vertices.RemoveRange(vertexStart, vertices.Count - vertexStart);
+                    ns.RemoveRange(normalStart, ns.Count - normalStart);
+                    ts.RemoveRange(tangentStart, ts.Count - tangentStart);
+                    uvs.RemoveRange(uvStart, uvs.Count - uvStart);
+                    tris.RemoveRange(triangleStart, tris.Count - triangleStart);
                     tris.Add(ia); tris.Add(ib); tris.Add(ic);
                 }
                 else removed += (float)cut;
@@ -612,40 +1109,41 @@ namespace DeliveryDriver.City
             if (retainedGuardFaces > 0)
                 reason = "partial/unresolved faces retained " + retainedGuardFaces +
                     ", max area error " + worstAreaError.ToString("G9") + "m2";
-            if (backFacesRemoved>0) reason=(reason=="none"?"":reason+"; ")+"covered back faces removed "+backFacesRemoved;
-            int normalRepairs=0;
+            if (backFacesRemoved > 0) reason = (reason == "none" ? "" : reason + "; ") + "covered back faces removed " + backFacesRemoved;
+            if (selfFoldsRemoved > 0) reason = (reason == "none" ? "" : reason + "; ") + "self-folded top faces removed " + selfFoldsRemoved;
+            int normalRepairs = 0;
             // Split only upward faces whose normals disagree with their
             // geometry. Keep wall shading and all original physical faces.
-            if (allowSlope && ns.Count==vertices.Count)
+            if (allowSlope && ns.Count == vertices.Count)
             {
-                for (int i=0;i<tris.Count;i+=3)
+                for (int i = 0; i < tris.Count; i += 3)
                 {
-                    int a=tris[i],b=tris[i+1],c=tris[i+2];
-                    Vector3 normal=Vector3.Cross(vertices[b]-vertices[a],vertices[c]-vertices[a]).normalized;
-                    Vector3 worldNormal=corner.transform.worldToLocalMatrix.transpose.MultiplyVector(normal).normalized;
-                    if (worldNormal.y<.65f ||
-                        (Vector3.Dot(ns[a],normal)>.999f && Vector3.Dot(ns[b],normal)>.999f && Vector3.Dot(ns[c],normal)>.999f)) continue;
-                    if (vertices.Count+3>60000) { reason="normal split budget";return false; }
-                    for (int j=0;j<3;j++)
+                    int a = tris[i], b = tris[i + 1], c = tris[i + 2];
+                    Vector3 normal = Vector3.Cross(vertices[b] - vertices[a], vertices[c] - vertices[a]).normalized;
+                    Vector3 worldNormal = corner.transform.worldToLocalMatrix.transpose.MultiplyVector(normal).normalized;
+                    if (worldNormal.y < .65f ||
+                        (Vector3.Dot(ns[a], normal) > .999f && Vector3.Dot(ns[b], normal) > .999f && Vector3.Dot(ns[c], normal) > .999f)) continue;
+                    if (vertices.Count + 3 > 60000) { reason = "normal split budget"; return false; }
+                    for (int j = 0; j < 3; j++)
                     {
-                        int oldIndex=tris[i+j],newIndex=vertices.Count;
-                        vertices.Add(vertices[oldIndex]);ns.Add(normal);
-                        if (ts.Count==newIndex)
+                        int oldIndex = tris[i + j], newIndex = vertices.Count;
+                        vertices.Add(vertices[oldIndex]); ns.Add(normal);
+                        if (ts.Count == newIndex)
                         {
-                            Vector4 oldT=ts[oldIndex];
-                            Vector3 tangent=Vector3.ProjectOnPlane(new Vector3(oldT.x,oldT.y,oldT.z),normal).normalized;
-                            if (tangent.sqrMagnitude<.5f)
-                                tangent=Vector3.Cross(normal,Mathf.Abs(normal.y)>.9f?Vector3.forward:Vector3.up).normalized;
-                            ts.Add(new Vector4(tangent.x,tangent.y,tangent.z,oldT.w));
+                            Vector4 oldT = ts[oldIndex];
+                            Vector3 tangent = Vector3.ProjectOnPlane(new Vector3(oldT.x, oldT.y, oldT.z), normal).normalized;
+                            if (tangent.sqrMagnitude < .5f)
+                                tangent = Vector3.Cross(normal, Mathf.Abs(normal.y) > .9f ? Vector3.forward : Vector3.up).normalized;
+                            ts.Add(new Vector4(tangent.x, tangent.y, tangent.z, oldT.w));
                         }
-                        if (uvs.Count==newIndex) uvs.Add(uvs[oldIndex]);
-                        tris[i+j]=newIndex;
+                        if (uvs.Count == newIndex) uvs.Add(uvs[oldIndex]);
+                        tris[i + j] = newIndex;
                     }
                     normalRepairs++;
                 }
             }
-            if (normalRepairs>0) reason=(reason=="none"?"":reason+"; ")+"top normal repairs "+normalRepairs;
-            if (removed <= CurbAreaTolerance && backFacesRemoved==0 && normalRepairs==0) { removed=0f;return true; }
+            if (normalRepairs > 0) reason = (reason == "none" ? "" : reason + "; ") + "top normal repairs " + normalRepairs;
+            if (removed <= CurbAreaTolerance && backFacesRemoved == 0 && selfFoldsRemoved == 0 && normalRepairs == 0) { removed = 0f; return true; }
 
             Mesh mesh = new Mesh { name = source.name + " (district visual only)" };
             try
@@ -653,10 +1151,10 @@ namespace DeliveryDriver.City
                 mesh.SetVertices(vertices);
                 if (ns.Count == vertices.Count) mesh.SetNormals(ns);
                 if (ts.Count == vertices.Count) mesh.SetTangents(ts);
-                if (uvs.Count == vertices.Count) mesh.SetUVs(0,uvs);
-                mesh.SetTriangles(tris,0);
+                if (uvs.Count == vertices.Count) mesh.SetUVs(0, uvs);
+                mesh.SetTriangles(tris, 0);
                 mesh.RecalculateBounds();
-                curbVisualCopies.Add((corner,source,mesh));
+                curbVisualCopies.Add((corner, source, mesh));
                 corner.sharedMesh = mesh;
                 return true;
             }
@@ -830,6 +1328,10 @@ namespace DeliveryDriver.City
                 if (ClosureFaceIsBelow(other, face)) continue;
                 for (int side = -1; side <= 1; side += 2)
                 {
+                    if (other.Filter != null &&
+                        ClosureClip(other.P,innerA,innerB,out double cLo,out double cHi,side*x,side*z) &&
+                        (cHi-cLo)*length > .001d)
+                        return false;
                     double offset = side*.002d;
                     var a = new CurbPoint(innerA.X+x*offset, innerA.Z+z*offset);
                     var b = new CurbPoint(innerB.X+x*offset, innerB.Z+z*offset);
@@ -1164,6 +1666,7 @@ namespace DeliveryDriver.City
             Transform root=districtRoot.transform.Find("Roads and junction visuals");
             if(root==null)return "CURB SIDE CLOSURE: blocked missing visuals";
             var tops=new ClosureGrid();var walls=new ClosureGrid();
+            var asphaltWalls=new List<ClosureFace>();
             var edges=new Dictionary<(Vector3,Vector3),ClosureEdge>();
             var outputs=new Dictionary<MeshFilter,ClosureOutput>();
             var curbTops = new List<ClosureFace>();
@@ -1214,6 +1717,7 @@ namespace DeliveryDriver.City
                             face.TriangleOffset = i;
                             outputs[filter].OriginalWalls.Add(face);
                         }
+                        else asphaltWalls.Add(face);
                         walls.Add(face);
                     }
                 }
@@ -1244,17 +1748,54 @@ namespace DeliveryDriver.City
                 }
             }
             var spans=new List<ClosureSpan>();var cuts=new List<double>();
-            int candidates=0,intervals=0,unresolved=0,added=0;double area=0d;
+            int candidates=0,intervals=0,unresolved=0,added=0,skippedShortEdges=0;double area=0d;
             var orderedEdges=new List<ClosureEdge>(edges.Values);
             orderedEdges.Sort((x,y)=>ClosureLex(x.A,y.A)?-1:ClosureLex(y.A,x.A)?1:ClosureLex(x.B,y.B)?-1:ClosureLex(y.B,x.B)?1:0);
+            var activeEdges = new List<ClosureEdge>(orderedEdges.Count);
+            // Pass 1: retain supported portions of original walls and discard
+            // orphaned walls before new wall occlusion checks run.
             foreach(var edge in orderedEdges)
             {
                 if(edge.Count==2&&edge.Opposite)continue;
                 Vector3 a=edge.A,b=edge.B;
                 Vector3 outward=new Vector3(a.z-b.z,0f,b.x-a.x);
-                float len=outward.magnitude;if(len<.002f)continue;outward/=len;
+                float len=outward.magnitude;if(len<.0002f){skippedShortEdges++;continue;}outward/=len;
                 if (!RetainOriginalWallsAtEdge(walls,wallNearby,a,b,outward))
                     return "CURB SIDE CLOSURE: blocked original wall partition budget; no walls applied";
+                activeEdges.Add(edge);
+            }
+            double removedWallArea = 0d;
+            int removedWalls = 0, trimmedWalls = 0;
+            foreach (var output in outputs.Values)
+            {
+                if (!TrimOriginalClosureWalls(output, ref removedWallArea))
+                    return "CURB SIDE CLOSURE: blocked original wall partition/output budget; no walls applied";
+                removedWalls += output.RemovedWalls;
+                trimmedWalls += output.TrimmedWalls;
+            }
+            var survivingWalls = new ClosureGrid();
+            foreach (var asphaltWall in asphaltWalls) survivingWalls.Add(asphaltWall);
+            foreach (var output in outputs.Values)
+            {
+                var tr = output.Filter.transform;
+                for (int i = 0; i + 2 < output.I.Count; i += 3)
+                {
+                    Vector3 wa = tr.TransformPoint(output.V[output.I[i]]);
+                    Vector3 wb = tr.TransformPoint(output.V[output.I[i + 1]]);
+                    Vector3 wc = tr.TransformPoint(output.V[output.I[i + 2]]);
+                    Vector3 wn = Vector3.Cross(wb - wa, wc - wa);
+                    if (wn.sqrMagnitude < 1e-16f) continue;
+                    Vector3 wnu = wn.normalized;
+                    if (Mathf.Abs(wnu.y) < .01f)
+                        survivingWalls.Add(new ClosureFace { P = new[] { wa, wb, wc }, N = wnu, TriangleOffset = -1 });
+                }
+            }
+            // Pass 2: emit new outward walls against surviving walls only.
+            foreach(var edge in activeEdges)
+            {
+                Vector3 a=edge.A,b=edge.B;
+                Vector3 outward=new Vector3(a.z-b.z,0f,b.x-a.x);
+                float len=outward.magnitude;outward/=len;
                 candidates++;tops.Query(a,b,nearby);spans.Clear();cuts.Clear();cuts.Add(0d);cuts.Add(1d);
                 foreach(var face in nearby)
                 {
@@ -1321,7 +1862,7 @@ namespace DeliveryDriver.City
                 cuts.Sort();
                 for(int k=1;k<cuts.Count;k++)
                 {
-                    double lo=cuts[k-1],hi=cuts[k];if((hi-lo)*len<.001d)continue;
+                    double lo=cuts[k-1],hi=cuts[k];if((hi-lo)*len<.0002d)continue;
                     double mid=(lo+hi)*.5d;
                     var p=ClosurePoint(a,b,lo);var q=ClosurePoint(a,b,hi);
                     double highA=a.y+((double)b.y-a.y)*lo,highB=a.y+((double)b.y-a.y)*hi;
@@ -1345,20 +1886,11 @@ namespace DeliveryDriver.City
                         if(ga<0d){lo=lo+(hi-lo)*t;lowA=a.y+((double)b.y-a.y)*lo;}
                         else{hi=lo+(hi-lo)*t;lowB=a.y+((double)b.y-a.y)*hi;}
                     }
-                    if((hi-lo)*len<.001d)continue;
+                    if((hi-lo)*len<.0002d)continue;
                     intervals++;
-                    if(!EmitClosure(outputs[edge.Filter],walls,wallNearby,a,b,outward,lo,hi,lowA,lowB,ref added,ref area,ref unresolved))
+                    if(!EmitClosure(outputs[edge.Filter],survivingWalls,wallNearby,a,b,outward,lo,hi,lowA,lowB,ref added,ref area,ref unresolved))
                         return "CURB SIDE CLOSURE: blocked partition/output budget; no walls applied";
                 }
-            }
-            double removedWallArea = 0d;
-            int removedWalls = 0, trimmedWalls = 0;
-            foreach (var output in outputs.Values)
-            {
-                if (!TrimOriginalClosureWalls(output, ref removedWallArea))
-                    return "CURB SIDE CLOSURE: blocked original wall partition/output budget; no walls applied";
-                removedWalls += output.RemovedWalls;
-                trimmedWalls += output.TrimmedWalls;
             }
             var replacements=new List<(ClosureOutput output,Mesh mesh)>();
             try
@@ -1399,7 +1931,8 @@ namespace DeliveryDriver.City
                     details.Add(output.Filter.transform.parent.name+"="+output.Added+"/"+output.RemovedWalls+"/"+
                         output.TrimmedWalls+"/"+output.RemovedTopOffsets.Count);
             return "CURB SIDE CLOSURE: inspected "+outputs.Count+", changed "+replacements.Count+
-                ", edge candidates "+candidates+", exposed intervals "+intervals+", unresolved intervals "+unresolved+
+                ", edge candidates "+candidates+", skipped degenerate edges (<0.2mm) "+skippedShortEdges+
+                ", exposed intervals "+intervals+", unresolved intervals "+unresolved+
                 ", added faces "+added+", wall area "+area.ToString("F5")+"m2, removed original faces "+
                 removedWalls+", trimmed original faces "+trimmedWalls+", removed wall area "+removedWallArea.ToString("F5")+
                 "m2, removed unsupported render top slivers "+removedTopSlivers+"; render only, colliders unchanged"+
@@ -1515,7 +2048,44 @@ namespace DeliveryDriver.City
         private int priorRate;
         private bool ownsRate;
         private bool summaryWritten;
-        private double started, nextReport;
+        private double started, nextReport, autoQuitSeconds;
+        private bool autoQuitTriggered;
+        private const int FrameBinCount = 20001;
+        private int[] frameBins;
+        private readonly List<float> frameOverflow = new List<float>(32);
+        private int postWarmupFrames, postWarmupSlow33, postWarmupSlow50, postWarmupSlow100;
+        private double postWarmupSumMs;
+        private float postWarmupMaxMs;
+
+        private static double ParseAutoQuitSeconds()
+        {
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-districtQuitAfterSeconds", StringComparison.OrdinalIgnoreCase) &&
+                    double.TryParse(args[i + 1], System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out double seconds) &&
+                    double.IsFinite(seconds) && seconds > 0d)
+                    return seconds;
+            }
+            return 0d;
+        }
+
+        private float FramePercentile(double quantile)
+        {
+            if (postWarmupFrames <= 0) return 0f;
+            int target = Mathf.Clamp((int)Math.Ceiling(quantile * postWarmupFrames), 1, postWarmupFrames);
+            int seen = 0;
+            for (int i = 0; i < FrameBinCount; i++)
+            {
+                seen += frameBins[i];
+                if (seen >= target) return i * .1f;
+            }
+            if (frameOverflow.Count == 0) return postWarmupMaxMs;
+            frameOverflow.Sort();
+            int idx = Mathf.Clamp(target - seen - 1, 0, frameOverflow.Count - 1);
+            return frameOverflow[idx];
+        }
 
         public void ConfigureExport(GameObject root, GameObject player, GameObject npc,
             Vector3 position, Quaternion rotation, string road, string source, int roads, int asphalt)
@@ -1643,11 +2213,19 @@ namespace DeliveryDriver.City
                 priorRate = Application.targetFrameRate;
                 Application.targetFrameRate = 60;
                 ownsRate = true;
+                frameBins = new int[FrameBinCount];
+                frameOverflow.Clear();
+                postWarmupFrames = postWarmupSlow33 = postWarmupSlow50 = postWarmupSlow100 = 0;
+                postWarmupSumMs = 0d;
+                postWarmupMaxMs = 0f;
+                autoQuitSeconds = ParseAutoQuitSeconds();
+                autoQuitTriggered = false;
                 started = Time.realtimeSinceStartupAsDouble;
                 nextReport = started + 15d;
                 Debug.Log("[ProceduralWorld] PLAYABLE COPY READY: " + sourceScene + "; " + expectedRoads +
                     " roads, player " + spawnRoad + ", target 6 NPCs; through-route roads " +
-                    session.Spawner.DistrictPreviewThroughRoadCount + "; Full Generate locked.");
+                    session.Spawner.DistrictPreviewThroughRoadCount + "; graphics " +
+                    SystemInfo.graphicsDeviceType + " (" + SystemInfo.graphicsDeviceName + "); Full Generate locked.");
             }
             catch (Exception ex)
             {
@@ -1658,8 +2236,35 @@ namespace DeliveryDriver.City
 
         private void Update()
         {
-            if (session == null || Time.realtimeSinceStartupAsDouble < nextReport) return;
-            nextReport = Time.realtimeSinceStartupAsDouble + 15d;
+            if (session == null) return;
+            double now = Time.realtimeSinceStartupAsDouble;
+            double elapsed = now - started;
+            if (elapsed >= 5d && frameBins != null)
+            {
+                float ms = Time.unscaledDeltaTime * 1000f;
+                if (float.IsFinite(ms) && ms > 0f)
+                {
+                    postWarmupFrames++;
+                    postWarmupSumMs += ms;
+                    if (ms > postWarmupMaxMs) postWarmupMaxMs = ms;
+                    if (ms > 33.33f) postWarmupSlow33++;
+                    if (ms > 50f) postWarmupSlow50++;
+                    if (ms > 100f) postWarmupSlow100++;
+                    int bin = (int)(ms * 10f + .5f);
+                    if (bin < 0) bin = 0;
+                    if (bin < FrameBinCount) frameBins[bin]++;
+                    else frameOverflow.Add(ms);
+                }
+            }
+            if (autoQuitSeconds > 0d && !autoQuitTriggered && elapsed >= autoQuitSeconds)
+            {
+                autoQuitTriggered = true;
+                Finish();
+                Application.Quit();
+                return;
+            }
+            if (now < nextReport) return;
+            nextReport = now + 15d;
             Report("LIVE");
         }
 
@@ -1669,6 +2274,9 @@ namespace DeliveryDriver.City
         private void Report(string label)
         {
             if (session == null || session.Spawner == null || session.Controller == null || session.Follow == null) return;
+            double avgMs = postWarmupFrames > 0 ? postWarmupSumMs / postWarmupFrames : 0d;
+            float p95Ms = FramePercentile(.95d);
+            float p99Ms = FramePercentile(.99d);
             LogDistrictSample("[ProceduralWorld] PLAYABLE COPY " + label + ": elapsed " +
                 (Time.realtimeSinceStartupAsDouble - started).ToString("F1") + "s; NPC active " +
                 session.Spawner.ActiveNpcCount + "; NPC-NPC contacts " + NpcCarAgent.DistrictPreviewNpcContacts +
@@ -1677,6 +2285,10 @@ namespace DeliveryDriver.City
                 "; player position " + (session.Player != null ? session.Player.position.ToString("F1") : "unavailable") +
                 "; " + session.Spawner.DistrictPreviewSpawnSummary() +
                 "; " + session.Controller.DistrictPreviewDrivingSummary() +
+                "; bootstrap post-warmup frames " + postWarmupFrames + ", avg/p95/p99/max " +
+                avgMs.ToString("F2") + "/" + p95Ms.ToString("F2") + "/" + p99Ms.ToString("F2") + "/" +
+                postWarmupMaxMs.ToString("F2") + "ms, >33/50/100ms " + postWarmupSlow33 + "/" +
+                postWarmupSlow50 + "/" + postWarmupSlow100 +
                 "; " + session.Follow.DistrictCameraSummary() +
                 "; observational telemetry, not automated acceptance.");
             session.Spawner.CopyDistrictPreviewActiveAgents(trafficReportAgents);
