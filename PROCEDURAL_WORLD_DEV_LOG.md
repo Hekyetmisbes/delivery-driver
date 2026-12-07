@@ -1462,3 +1462,13 @@ Unity 6000.3.12f1 EditMode 11/11, Windows x64 Development build `20261207_183045
 **Paket A kabulü FAIL.** 27 eş alçak açı görüntüsünde Node 1118 ve Node 1042'deki bağımsız duvar şeritleri temizlendi. Köşe katlanmaları, çapraz geçit taşması ve dört tek taraflı midpoint adayı açık. AGY'nin sabit ±2 mm yöntemi 0,005326 → 0,367074 m² ve 4 → 5 midpoint ölçtü. İki sürüme aynı şekilde uygulanan tek taraflı temas analizi 0,004337 → 0,004108 m² ve 4 → 4 midpoint ölçtü. Node 1119 yöntem farkının büyük kısmını taşıyor. Gate için iki ölçüm ve görseller birlikte değerlendirildi. Node 1119 crosswalk asfalt dışı alanı 0,018140675 m². Manuel sürüş NOT RUN. Paket B–D, Paket A kabulüne bağlı.
 
 Ham kanıt ve tekrar komutları `Builds/PlayableDistrict/CodexPackageA/HANDOFF_REPORT.md` altında. Bu girdinin commit SHA'sı yerel devir raporunda kayıtlı.
+
+## 2026-12-07 — Paket A bağımsız denetim teslimi
+
+Build `20261207_183045_86a6581a` ve 11/11 EditMode sonucu `650f111d1027af7ea734c7232a33e27c46067618` kod revizyonuna ait. Build callback ve ayrı GPU capture audit dosyalarının SHA256 değeri `3497da3c884a0a0f6cd1056143ad2146849d297c81b966483522c1d2f4f232c4`. Bu teslimde kaynak ve sahne değişiklikleri yeniden denetlendi. Full Generate ve otomatik U-turn kontrolleri korundu. Yerel build, log ve audit dosyaları Git dışında tutuldu.
+
+**PASS** · Standalone smoke, D3D11 batch, son LIVE 90,0 s, 6 aktif NPC, 0 temas ve 0 log hatası. 5.100 ölçülen karede 16,67/27,21 ms ortalama/maksimum ve >33/>50/>100 ms için 0/0/0. AGY D3D12 baseline ve Codex D3D11 koşusunun altışar kümülatif LIVE örneği `PERFORMANCE_RECORDS.csv` içinde kaynak log ve build ID ile kayıtlı.
+
+**FAIL** · Tam görsel kapanış ve Node 1119 crosswalk sınırı. Node 1042 ve 1793'te görülen katlanmalar ve tek taraflı ölçümdeki dört midpoint adayı açık.
+
+**NOT RUN** · Manuel sürüş, temiz standalone kapanış doğrulaması, eş kontrollü performans kıyası ve p95/p99, Paket B–D. Standalone süreç dışarıdan durduruldu ve SESSION SUMMARY yazılmadı. İlk sonraki iş kalan top/side adaylarını mesh üçgenlerine eşlemek ve crosswalk izini gerçek asphalt sınırıyla karşılaştırmak. Paket B, Paket A görsel kabulünden sonra başlayabilir.
