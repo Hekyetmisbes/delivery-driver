@@ -1654,8 +1654,13 @@ namespace DeliveryDriver.EditorTools
             }
 
             List<Vector3> visualSamples = BuildTrimmedVisualSamples(samples);
+            bool seamStart = false, seamEnd = false;
             if (batchEndpointDegrees != null)
             {
+                seamStart = batchMouthSeams.TryGetValue((samples, true), out var startSeam);
+                seamEnd = batchMouthSeams.TryGetValue((samples, false), out var endSeam);
+                if (seamStart) batchMouthSeams[(visualSamples, true)] = startSeam;
+                if (seamEnd) batchMouthSeams[(visualSamples, false)] = endSeam;
                 if (batchCrosswalkRows == null) batchCrosswalkRows = new Dictionary<SplineRoad, int>();
                 SplineRoad batchRoad = roadObj.GetComponent<SplineRoad>();
                 if (batchRoad != null)
@@ -1678,7 +1683,8 @@ namespace DeliveryDriver.EditorTools
                 Material mat = roadMaterial != null && !AssetDatabase.GetAssetPath(roadMaterial).Contains("LowPolyCity")
                     ? roadMaterial
                     : GetOrCreatePlainAsphaltMaterial();
-                ApplyStripMesh(asphalt, visualSamples, -roadWidth * 0.5f, roadWidth * 0.5f, mat, "Smooth Road Asphalt", capStart, capEnd);
+                ApplyStripMesh(asphalt, visualSamples, -roadWidth * 0.5f, roadWidth * 0.5f, mat, "Smooth Road Asphalt",
+                    capStart && !seamStart, capEnd && !seamEnd);
                 asphalt.SetActive(true);
             }
             else
@@ -1688,7 +1694,7 @@ namespace DeliveryDriver.EditorTools
 
             if (sidewalkWidth > 0.01f && visualSamples.Count >= 2)
             {
-                ApplySidewalkMesh(sidewalks, visualSamples, capStart, capEnd);
+                ApplySidewalkMesh(sidewalks, visualSamples, capStart && !seamStart, capEnd && !seamEnd);
                 sidewalks.SetActive(true);
             }
             else
@@ -1698,7 +1704,8 @@ namespace DeliveryDriver.EditorTools
 
             if (createLaneMarkings && visualSamples.Count >= 2)
             {
-                ApplyLaneMarkingsMesh(laneMarkings, visualSamples, !capStart, !capEnd);
+                Mesh batchAsphalt = batchEndpointDegrees != null ? asphalt.GetComponent<MeshFilter>().sharedMesh : null;
+                ApplyLaneMarkingsMesh(laneMarkings, visualSamples, !capStart, !capEnd, batchAsphalt);
                 laneMarkings.SetActive(true);
             }
             else
@@ -1776,14 +1783,13 @@ namespace DeliveryDriver.EditorTools
             GameObject target,
             List<Vector3> samples,
             bool isStartAtIntersection = false,
-            bool isEndAtIntersection = false)
+            bool isEndAtIntersection = false,
+            Mesh batchAsphalt = null)
         {
             Mesh mesh = new Mesh { name = "Smooth Road Lane Markings Mesh" };
             List<Vector3> vertices = new List<Vector3>(samples.Count * 8);
             List<Vector2> uvs = new List<Vector2>(samples.Count * 8);
             List<int> triangles = new List<int>(samples.Count * 12);
-            List<float> cumulativeDistances = BuildCumulativeDistances(samples);
-
             if (!isStartAtIntersection && samples.Count > 0)
             {
                 isStartAtIntersection = GetEndpointTrimDistance(samples[0]) > 0.01f;
@@ -1797,13 +1803,20 @@ namespace DeliveryDriver.EditorTools
             float startMargin = isStartAtIntersection ? crosswalkClearance : 0f;
             float endMargin = isEndAtIntersection ? crosswalkClearance : 0f;
 
-            AppendDashedLine(vertices, uvs, triangles, samples, cumulativeDistances, 0f, startMargin, endMargin);
-
-            if (createSideEdgeLines)
+            if (batchAsphalt != null)
             {
-                float sideOffset = Mathf.Max(0f, roadWidth * 0.5f - laneMarkingWidth * 1.5f);
-                AppendContinuousLine(vertices, uvs, triangles, samples, cumulativeDistances, -sideOffset, startMargin, endMargin);
-                AppendContinuousLine(vertices, uvs, triangles, samples, cumulativeDistances, sideOffset, startMargin, endMargin);
+                AppendBatchLaneMarkings(batchAsphalt, samples.Count, startMargin, endMargin, vertices, uvs, triangles);
+            }
+            else
+            {
+                List<float> cumulativeDistances = BuildCumulativeDistances(samples);
+                AppendDashedLine(vertices, uvs, triangles, samples, cumulativeDistances, 0f, startMargin, endMargin);
+                if (createSideEdgeLines)
+                {
+                    float sideOffset = Mathf.Max(0f, roadWidth * 0.5f - laneMarkingWidth * 1.5f);
+                    AppendContinuousLine(vertices, uvs, triangles, samples, cumulativeDistances, -sideOffset, startMargin, endMargin);
+                    AppendContinuousLine(vertices, uvs, triangles, samples, cumulativeDistances, sideOffset, startMargin, endMargin);
+                }
             }
 
             if (vertices.Count > 65535) mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
@@ -2295,7 +2308,9 @@ namespace DeliveryDriver.EditorTools
                 for (int column = 0; column < columns; column++)
                 {
                     float u = column / (float)(columns - 1);
-                    float distanceFromRoad = sidewalkWidth * u;
+                    float distanceFromRoad = batchEndpointDegrees != null
+                        ? BatchSidewalkOffset(column, columns, usableBevelWidth)
+                        : sidewalkWidth * u;
                     float offset = side * (halfRoad + distanceFromRoad);
                     float rampT = usableBevelWidth > 0.001f ? Mathf.Clamp01(distanceFromRoad / usableBevelWidth) : 1f;
                     float heightOffset = Mathf.SmoothStep(0f, sidewalkHeightOffset, rampT);
@@ -2368,10 +2383,21 @@ namespace DeliveryDriver.EditorTools
                 uvs.Add(new Vector2(1f, v));
             }
 
+            int wallTop = vertices.Count;
+            if (batchEndpointDegrees != null)
+            {
+                // A curb wall and its pavement share positions, with separate normals.
+                for (int i = 0; i < samples.Count; i++)
+                {
+                    int top = startVertex + i * columns + columns - 1;
+                    vertices.Add(vertices[top]);
+                    uvs.Add(uvs[top]);
+                }
+            }
             for (int i = 0; i < samples.Count - 1; i++)
             {
-                int topA = startVertex + i * columns + (columns - 1);
-                int topB = startVertex + (i + 1) * columns + (columns - 1);
+                int topA = batchEndpointDegrees != null ? wallTop + i : startVertex + i * columns + columns - 1;
+                int topB = batchEndpointDegrees != null ? wallTop + i + 1 : topA + columns;
                 int botA = skirtStartVertex + i;
                 int botB = skirtStartVertex + i + 1;
 
@@ -2991,7 +3017,17 @@ namespace DeliveryDriver.EditorTools
             float totalDistance = distances[distances.Count - 1];
             float startTrim = GetEndpointTrimDistance(samples[0], totalDistance);
             float endTrim = GetEndpointTrimDistance(samples[samples.Count - 1], totalDistance);
-            if (startTrim <= 0f && endTrim <= 0f)
+            float startLead = 0f, endLead = 0f;
+            if (batchEndpointDegrees != null)
+            {
+                if (batchJunctionTrims.TryGetValue((samples, true), out float plannedStart))
+                    startTrim = Mathf.Min(plannedStart, BatchTrimLimit(samples, true, totalDistance));
+                if (batchJunctionTrims.TryGetValue((samples, false), out float plannedEnd))
+                    endTrim = Mathf.Min(plannedEnd, BatchTrimLimit(samples, false, totalDistance));
+                if (batchMouthSeams.TryGetValue((samples, true), out var startSeam)) startLead = startSeam.lead;
+                if (batchMouthSeams.TryGetValue((samples, false), out var endSeam)) endLead = endSeam.lead;
+            }
+            if (startTrim <= 0f && endTrim <= 0f && startLead <= 0f && endLead <= 0f)
             {
                 return new List<Vector3>(samples);
             }
@@ -3006,6 +3042,8 @@ namespace DeliveryDriver.EditorTools
 
             float fromDistance = Mathf.Clamp(startTrim, 0f, totalDistance);
             float toDistance = Mathf.Clamp(totalDistance - endTrim, fromDistance + 0.2f, totalDistance);
+            float firstInterior = Mathf.Max(fromDistance, startLead);
+            float lastInterior = Mathf.Min(toDistance, totalDistance - endLead);
             List<Vector3> trimmed = new List<Vector3>(samples.Count);
             trimmed.Add(SampleByDistance(samples, distances, fromDistance));
 
@@ -3014,7 +3052,7 @@ namespace DeliveryDriver.EditorTools
                 float distance = distances[i];
                 // Do not create almost-coincident cut rows in a newly baked batch.
                 float tolerance = batchEndpointDegrees != null ? .001f : 0f;
-                if (distance > fromDistance + tolerance && distance < toDistance - tolerance)
+                if (distance > firstInterior + tolerance && distance < lastInterior - tolerance)
                 {
                     trimmed.Add(samples[i]);
                 }
@@ -3487,6 +3525,9 @@ namespace DeliveryDriver.EditorTools
 
         private Vector3 GetPathRight(List<Vector3> samples, int index)
         {
+            if (batchEndpointDegrees != null && (index == 0 || index == samples.Count - 1) &&
+                batchMouthSeams.TryGetValue((samples, index == 0), out var seam))
+                return seam.right;
             int previousIndex = Mathf.Max(0, index - 1);
             int nextIndex = Mathf.Min(samples.Count - 1, index + 1);
             Vector3 tangent = samples[nextIndex] - samples[previousIndex];
@@ -5700,8 +5741,8 @@ namespace DeliveryDriver.EditorTools
                 float v = row/(float)(inner.Count-1);
                 for (int col = 0; col < columns; col++)
                 {
-                    float u = col/(float)(columns-1);
-                    float distance = sidewalkWidth*u;
+                    float distance = BatchSidewalkOffset(col, columns, bevel);
+                    float u = distance / sidewalkWidth;
                     Vector3 p = Vector3.Lerp(inner[row],outer[row],u);
                     // Same expression and height profile as AppendSidewalkSide
                     // at both seams, including its road-side bevel.
@@ -5727,6 +5768,14 @@ namespace DeliveryDriver.EditorTools
             AppendBatchCornerWall(vertices,uv,tris,inner.Count,start,columns,columns-1,false);
             if (bevel <= .001f && sidewalkHeightOffset > .001f)
                 AppendBatchCornerWall(vertices,uv,tris,inner.Count,start,columns,0,true);
+        }
+
+        private float BatchSidewalkOffset(int column, int columns, float bevel)
+        {
+            if (columns < 3 || bevel <= .001f || bevel >= sidewalkWidth - .001f)
+                return sidewalkWidth * (column / (float)(columns - 1));
+            if (column == 0) return 0f;
+            return Mathf.Lerp(bevel, sidewalkWidth, (column - 1) / (float)(columns - 2));
         }
 
         private void AppendBatchCornerWall(List<Vector3> vertices, List<Vector2> uv, List<int> tris,
