@@ -486,14 +486,9 @@ namespace DeliveryDriver.Optimization
             {
                 if (chunk == null) continue;
 
-                Vector3 center = chunk.GetWorldCenter();
-                float dx = center.x - playerPos.x;
-                float dz = center.z - playerPos.z;
-                float sqrDistance = dx * dx + dz * dz;
+                float sqrDistance = ChunkPlanarSqrDistance(chunk, playerPos);
 
-                // Outside the proxy radius even in XZ implies outside in
-                // 3D as well. An already-unloaded chunk needs no queued
-                // transition. Reconsider it on the next ordinary scan.
+                // An already-unloaded chunk outside the grid radius needs no queued transition.
                 if (sqrDistance > proxyDistanceLimitSqr &&
                     chunk.currentState == WorldChunk.ChunkState.Unloaded)
                 {
@@ -501,15 +496,14 @@ namespace DeliveryDriver.Optimization
                     continue;
                 }
 
-                float fullSqrDistance = (center - playerPos).sqrMagnitude;
                 chunkQueueBuffer.Add(new ChunkQueueEntry
                 {
                     chunk = chunk,
                     sqrDistance = sqrDistance,
                     prioritizeFullLoad = chunk.currentState != WorldChunk.ChunkState.LoadedFull &&
                         nearRingDistance >= 0f && proxyDistanceLimit >= 0f &&
-                        fullSqrDistance <= nearRingDistance * nearRingDistance &&
-                        fullSqrDistance <= proxyDistanceLimitSqr,
+                        sqrDistance <= nearRingDistance * nearRingDistance &&
+                        sqrDistance <= proxyDistanceLimitSqr,
                     prioritizeUnload = sqrDistance > proxyDistanceLimitSqr && chunk.currentState != WorldChunk.ChunkState.Unloaded
                 });
             }
@@ -548,7 +542,7 @@ namespace DeliveryDriver.Optimization
                 WorldChunk chunk = chunksToUpdate.Dequeue();
                 if (!IsRegisteredChunk(chunk)) continue;
 
-                float distance = Vector3.Distance(playerPos, chunk.GetWorldCenter());
+                float distance = Mathf.Sqrt(ChunkPlanarSqrDistance(chunk, playerPos));
                 WorldChunk.ChunkState targetState = DetermineChunkState(chunk, distance);
 
                 // Update chunk state if changed
@@ -606,6 +600,15 @@ namespace DeliveryDriver.Optimization
             return WorldChunk.ChunkState.LoadedProxy;
         }
 
+        private static float ChunkPlanarSqrDistance(WorldChunk chunk, Vector3 point)
+        {
+            // Chunk coordinates are an XZ grid; GetWorldCenter uses a nominal Y of zero.
+            Vector3 center = chunk.GetWorldCenter();
+            float dx = center.x - point.x;
+            float dz = center.z - point.z;
+            return dx * dx + dz * dz;
+        }
+
         /// <summary>
         /// Geri vitese geçildiğinde veya geri tuşuna basıldığı anda arkadaki binaların
         /// kamera görüntüsü HUD'a gelene kadar hemen yüklenmesini sağlar.
@@ -637,7 +640,7 @@ namespace DeliveryDriver.Optimization
                 WorldChunk chunk = chunksToUpdate.Dequeue();
                 if (!IsRegisteredChunk(chunk)) continue;
 
-                float distance = Vector3.Distance(playerPos, chunk.GetWorldCenter());
+                float distance = Mathf.Sqrt(ChunkPlanarSqrDistance(chunk, playerPos));
                 WorldChunk.ChunkState targetState = DetermineChunkState(chunk, distance);
 
                 if (chunk.currentState != targetState)

@@ -90,6 +90,24 @@ namespace DeliveryDriver.Tests
         }
 
         [Test]
+        public void ElevatedPlayerLoadsNearbyChunkBeforeDistantUnload()
+        {
+            var manager = InactiveObject("Manager").AddComponent<WorldChunkManager>();
+            var near = Chunk(new Vector2Int(0, 0), WorldChunk.ChunkState.Unloaded);
+            var far = Chunk(new Vector2Int(12, 0), WorldChunk.ChunkState.LoadedFull);
+            Call(near, "CacheComponents");
+            manager.RegisterChunk(far);
+            manager.RegisterChunk(near);
+            manager.maxChunkUpdatesPerFrame = 1;
+            manager.playerTransform = InactiveObject("Elevated player").transform;
+            manager.playerTransform.position = near.GetWorldCenter() + Vector3.up * 500f;
+            Call(manager, "BuildChunkUpdateQueue", manager.playerTransform.position);
+            Call(manager, "ProcessChunkUpdateQueue");
+            Assert.That(near.currentState, Is.EqualTo(WorldChunk.ChunkState.LoadedFull));
+            Assert.That(far.currentState, Is.EqualTo(WorldChunk.ChunkState.LoadedFull));
+        }
+
+        [Test]
         public void UnregisteredOrDuplicateChunkCannotAffectReplacement()
         {
             var manager = InactiveObject("Manager").AddComponent<WorldChunkManager>();
