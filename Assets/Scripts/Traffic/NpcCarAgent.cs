@@ -1556,6 +1556,9 @@ namespace TrafficSystem
             float length = outgoing.GetTotalLength();
             float clear = Mathf.Min(IntersectionExitClearance, length * .5f);
             Vector3 entry = outgoing.GetLanePosition(forward ? 0f : 1f, forward);
+            // All live bodies in this admission check use the same exit
+            // stations. Reset before evaluating any body, including on retry.
+            previewReservationPath.Clear();
             var active = districtPreviewOwner.DistrictPreviewActiveNpcs;
             for (int i = 0; i < active.Count; i++)
             {
@@ -1589,14 +1592,19 @@ namespace TrafficSystem
             float reach = clear + own.Radius + foreign.Radius + 1f;
             if ((otherRoot - Planar(entry)).sqrMagnitude > reach * reach || Mathf.Abs(other.position.y - entry.y) > 3f)
                 return false;
-            int steps = Mathf.Max(1, Mathf.CeilToInt(clear));
-            for (int i = 0; i <= steps; i++)
+            if (previewReservationPath.Count == 0)
             {
-                float station = clear * i / steps;
-                float t = road.DistanceToT(forward ? station : length - station);
-                Vector2 heading = Planar(road.GetTangent(t) * (forward ? 1f : -1f)).normalized;
-                if (heading.sqrMagnitude < .99f) return true;
-                if (FootprintSeparation(own, Planar(road.GetLanePosition(t, forward)), heading, .5f,
+                int steps = Mathf.Max(1, Mathf.CeilToInt(clear));
+                for (int i = 0; i <= steps; i++)
+                {
+                    float station = clear * i / steps;
+                    if (!AppendPreviewReservationLanePose(previewReservationPath, road,
+                        forward ? station : length - station, forward)) return true;
+                }
+            }
+            foreach (var pose in previewReservationPath)
+            {
+                if (FootprintSeparation(own, pose.Root, pose.Heading, .5f,
                     foreign, otherRoot, foreignHeading) <= 0f) return true;
             }
             return false;
