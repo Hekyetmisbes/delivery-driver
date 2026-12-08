@@ -3050,8 +3050,9 @@ namespace DeliveryDriver.EditorTools
             for (int i = 1; i < samples.Count - 1; i++)
             {
                 float distance = distances[i];
-                // Do not create almost-coincident cut rows in a newly baked batch.
-                float tolerance = batchEndpointDegrees != null ? .001f : 0f;
+                // An interpolated mouth can sit millimeters from an input row with
+                // a different tangent. Keep the mouth and avoid folding that strip.
+                float tolerance = batchEndpointDegrees != null ? .05f : 0f;
                 if (distance > firstInterior + tolerance && distance < lastInterior - tolerance)
                 {
                     trimmed.Add(samples[i]);
