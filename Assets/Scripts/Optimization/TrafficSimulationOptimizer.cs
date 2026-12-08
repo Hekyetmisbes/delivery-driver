@@ -146,7 +146,7 @@ namespace DeliveryDriver.Optimization
         /// </summary>
         public void RegisterNPC(NpcCarAgent npc)
         {
-            if (npc == null || registeredNPCs.Contains(npc)) return;
+            if (npc == null || npcUpdateIntervals.ContainsKey(npc)) return;
 
             registeredNPCs.Add(npc);
             npcUpdateIntervals[npc] = 1; // Start with every frame
@@ -163,16 +163,21 @@ namespace DeliveryDriver.Optimization
         /// </summary>
         public void UnregisterNPC(NpcCarAgent npc)
         {
-            if (npc == null) return;
+            // A destroyed Unity object compares equal to null but still has a cache key.
+            if (object.ReferenceEquals(npc, null)) return;
 
             registeredNPCs.Remove(npc);
+            RemoveNpcCacheEntries(npc);
+            totalNPCs = registeredNPCs.Count;
+        }
+
+        private void RemoveNpcCacheEntries(NpcCarAgent npc)
+        {
             npcUpdateIntervals.Remove(npc);
             npcDistances.Remove(npc);
             npcTurnSignals.Remove(npc);
             npcRigidbodies.Remove(npc);
             npcOptimizationStates.Remove(npc);
-
-            totalNPCs = registeredNPCs.Count;
         }
 
         private void Update()
@@ -249,7 +254,14 @@ namespace DeliveryDriver.Optimization
             for (int i = registeredNPCs.Count - 1; i >= 0; i--)
             {
                 NpcCarAgent npc = registeredNPCs[i];
-                if (npc == null || !npc.gameObject.activeInHierarchy) continue;
+                if (npc == null)
+                {
+                    registeredNPCs.RemoveAt(i);
+                    if (!object.ReferenceEquals(npc, null)) RemoveNpcCacheEntries(npc);
+                    continue;
+                }
+                // Inactive pooled instances remain registered for reuse.
+                if (!npc.gameObject.activeInHierarchy) continue;
 
                 // Calculate distance
                 Vector3 npcPos = npc.transform.position;
@@ -435,7 +447,7 @@ namespace DeliveryDriver.Optimization
         /// </summary>
         public float GetNPCDistance(NpcCarAgent npc)
         {
-            return npcDistances.ContainsKey(npc) ? npcDistances[npc] : float.MaxValue;
+            return npc != null && npcDistances.TryGetValue(npc, out float distance) ? distance : float.MaxValue;
         }
 
         /// <summary>
