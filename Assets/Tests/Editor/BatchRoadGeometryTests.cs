@@ -67,7 +67,7 @@ namespace DeliveryDriver.Tests
                 {
                     var junctionAsphalt = Surface(junction.Find("Asphalt"));
                     Surface(junction.Find("SidewalkBase"));
-                    foreach (var roadAsphalt in asphalt) AssertSameVertices(roadAsphalt, junctionAsphalt, 2);
+                    foreach (var roadAsphalt in asphalt) AssertSameVertices(roadAsphalt, junctionAsphalt, 7);
                     asphalt.Add(junctionAsphalt);
                 }
                 Physics.SyncTransforms();

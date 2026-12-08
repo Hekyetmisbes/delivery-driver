@@ -3044,16 +3044,17 @@ namespace DeliveryDriver.EditorTools
             float toDistance = Mathf.Clamp(totalDistance - endTrim, fromDistance + 0.2f, totalDistance);
             float firstInterior = Mathf.Max(fromDistance, startLead);
             float lastInterior = Mathf.Min(toDistance, totalDistance - endLead);
+            // An interpolated mouth can sit millimeters from an input row with
+            // a different tangent. Keep short input segments at untrimmed ends.
+            float startTolerance = batchEndpointDegrees == null ? 0f : startTrim > 0f ? .05f : .001f;
+            float endTolerance = batchEndpointDegrees == null ? 0f : endTrim > 0f ? .05f : .001f;
             List<Vector3> trimmed = new List<Vector3>(samples.Count);
             trimmed.Add(SampleByDistance(samples, distances, fromDistance));
 
             for (int i = 1; i < samples.Count - 1; i++)
             {
                 float distance = distances[i];
-                // An interpolated mouth can sit millimeters from an input row with
-                // a different tangent. Keep the mouth and avoid folding that strip.
-                float tolerance = batchEndpointDegrees != null ? .05f : 0f;
-                if (distance > firstInterior + tolerance && distance < lastInterior - tolerance)
+                if (distance > firstInterior + startTolerance && distance < lastInterior - endTolerance)
                 {
                     trimmed.Add(samples[i]);
                 }
@@ -5190,6 +5191,20 @@ namespace DeliveryDriver.EditorTools
                 int next = (i + 1) % N;
                 // Add mouth points (from mouthR to mouthL in CCW order around origin)
                 asphaltPerimeter.Add(mouthR[i]);
+                if (batchEndpointDegrees != null)
+                {
+                    // Reuse the full road cross-section. At city coordinates the
+                    // rounded intermediate row vertices need their own seam edges.
+                    int segments = Mathf.Max(1, roadCrossSegments);
+                    bool startsHere = sortedBranches[i].IsStart;
+                    Vector3 roadRight = startsHere ? rights[i] : -rights[i];
+                    for (int column = 1; column < segments; column++)
+                    {
+                        float u = (startsHere ? segments - column : column) / (float)segments;
+                        float offset = Mathf.Lerp(-halfRoad, halfRoad, u);
+                        asphaltPerimeter.Add(mouthCenters[i] + roadRight * offset);
+                    }
+                }
                 asphaltPerimeter.Add(mouthL[i]);
 
                 // Corner from branch i CCW edge (mouthL[i]) to branch next CW edge (mouthR[next])
