@@ -90,6 +90,7 @@ namespace DeliveryDriver.Optimization
         {
             public WorldChunk chunk;
             public float sqrDistance;
+            public bool prioritizeFullLoad;
             public bool prioritizeUnload;
         }
 
@@ -199,7 +200,7 @@ namespace DeliveryDriver.Optimization
         /// </summary>
         public void UnregisterChunk(WorldChunk chunk)
         {
-            if (chunk != null && chunks.ContainsKey(chunk.gridPosition))
+            if (IsRegisteredChunk(chunk))
             {
                 chunks.Remove(chunk.gridPosition);
             }
@@ -500,16 +501,27 @@ namespace DeliveryDriver.Optimization
                     continue;
                 }
 
+                float fullSqrDistance = (center - playerPos).sqrMagnitude;
                 chunkQueueBuffer.Add(new ChunkQueueEntry
                 {
                     chunk = chunk,
                     sqrDistance = sqrDistance,
+                    prioritizeFullLoad = chunk.currentState != WorldChunk.ChunkState.LoadedFull &&
+                        nearRingDistance >= 0f && proxyDistanceLimit >= 0f &&
+                        fullSqrDistance <= nearRingDistance * nearRingDistance &&
+                        fullSqrDistance <= proxyDistanceLimitSqr,
                     prioritizeUnload = sqrDistance > proxyDistanceLimitSqr && chunk.currentState != WorldChunk.ChunkState.Unloaded
                 });
             }
 
             chunkQueueBuffer.Sort((a, b) =>
             {
+                // Load nearby physical content before spending the frame budget on distant unloads.
+                if (a.prioritizeFullLoad != b.prioritizeFullLoad)
+                {
+                    return a.prioritizeFullLoad ? -1 : 1;
+                }
+
                 if (a.prioritizeUnload != b.prioritizeUnload)
                 {
                     return a.prioritizeUnload ? -1 : 1;
@@ -534,7 +546,7 @@ namespace DeliveryDriver.Optimization
             while (chunksToUpdate.Count > 0 && updatesThisFrame < maxChunkUpdatesPerFrame)
             {
                 WorldChunk chunk = chunksToUpdate.Dequeue();
-                if (chunk == null) continue;
+                if (!IsRegisteredChunk(chunk)) continue;
 
                 float distance = Vector3.Distance(playerPos, chunk.GetWorldCenter());
                 WorldChunk.ChunkState targetState = DetermineChunkState(chunk, distance);
@@ -570,8 +582,15 @@ namespace DeliveryDriver.Optimization
                 return WorldChunk.ChunkState.Unloaded;
             }
 
-            // Frustum Culling: if chunk is beyond safety radius, check if outside camera view
-            if (enableFrustumCulling && distance > frustumSafetyDistance && chunk != null)
+            // Near-ring physics must not depend on the viewing direction.
+            if (distance <= nearRingDistance)
+            {
+                return WorldChunk.ChunkState.LoadedFull;
+            }
+
+            // No camera evidence means no view-based unload; retain the distance-based proxy.
+            if (enableFrustumCulling && distance > frustumSafetyDistance && chunk != null &&
+                (cachedMainCamera != null || isReverseFrustumValid))
             {
                 Bounds chunkBounds = chunk.GetBounds();
                 bool inMainFrustum = cachedMainCamera != null && GeometryUtility.TestPlanesAABB(cameraFrustumPlanes, chunkBounds);
@@ -582,11 +601,6 @@ namespace DeliveryDriver.Optimization
                     // Outside both camera views: do not render full detail
                     return WorldChunk.ChunkState.Unloaded;
                 }
-            }
-
-            if (distance <= nearRingDistance)
-            {
-                return WorldChunk.ChunkState.LoadedFull;
             }
 
             return WorldChunk.ChunkState.LoadedProxy;
@@ -621,7 +635,7 @@ namespace DeliveryDriver.Optimization
             for (int i = 0; i < immediateBudget && chunksToUpdate.Count > 0; i++)
             {
                 WorldChunk chunk = chunksToUpdate.Dequeue();
-                if (chunk == null) continue;
+                if (!IsRegisteredChunk(chunk)) continue;
 
                 float distance = Vector3.Distance(playerPos, chunk.GetWorldCenter());
                 WorldChunk.ChunkState targetState = DetermineChunkState(chunk, distance);
@@ -631,6 +645,12 @@ namespace DeliveryDriver.Optimization
                     chunk.SetState(targetState);
                 }
             }
+        }
+
+        private bool IsRegisteredChunk(WorldChunk chunk)
+        {
+            return chunk != null && chunks.TryGetValue(chunk.gridPosition, out WorldChunk registered) &&
+                object.ReferenceEquals(registered, chunk);
         }
 
         private float GetProxyDistanceLimit()
