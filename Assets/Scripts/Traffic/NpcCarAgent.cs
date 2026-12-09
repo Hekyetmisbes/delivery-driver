@@ -217,6 +217,52 @@ namespace TrafficSystem
         }
 
         private static readonly Collider[] obstacleOverlapBuffer = new Collider[24];
+        internal static readonly List<NpcCarAgent> ActiveAgents = new List<NpcCarAgent>(64);
+
+        internal bool UsesRoadInActiveRoute(SplineRoad road)
+        {
+            if (road == null || !isActiveAndEnabled) return false;
+            if (currentRoad == road || reservationExitRoad == road || reservationApproachRoad == road)
+                return true;
+            if (previewConnectorGranted && previewConnector != null &&
+                (previewConnector.Incoming == road || previewConnector.Outgoing == road))
+                return true;
+            for (int i = 0; i < plannedRoute.Count; i++)
+            {
+                if (plannedRoute[i] == road) return true;
+            }
+            return false;
+        }
+
+        internal bool HasActiveRouteOrReservation =>
+            currentRoad != null || currentIntersectionReserved != null ||
+            queuedIntersection != null || reservationExitRoad != null;
+
+        internal bool UsesIntersectionInActiveRoute(RoadIntersection node)
+        {
+            if (node == null || !isActiveAndEnabled) return false;
+            if (currentIntersectionReserved == node || queuedIntersection == node ||
+                terminalReservationIntersection == node)
+                return true;
+            if (previewConnectorGranted && previewConnector != null && previewConnector.Node == node)
+                return true;
+            if (currentRoad != null &&
+                (currentRoad.startIntersection == node || currentRoad.endIntersection == node))
+                return true;
+            for (int i = 0; i < plannedRoute.Count; i++)
+            {
+                SplineRoad r = plannedRoute[i];
+                if (r != null && (r.startIntersection == node || r.endIntersection == node))
+                    return true;
+            }
+            return false;
+        }
+
+        private void EnsureActiveAgentRegistered()
+        {
+            if (!ActiveAgents.Contains(this))
+                ActiveAgents.Add(this);
+        }
 
         [Header("External Control")]
         public bool IsControlledExternally = false;
@@ -261,6 +307,7 @@ namespace TrafficSystem
 
         private void Awake()
         {
+            EnsureActiveAgentRegistered();
             rb = GetComponent<Rigidbody>();
             if (rb == null) rb = gameObject.AddComponent<Rigidbody>();
 
@@ -659,6 +706,7 @@ namespace TrafficSystem
 
         public void InitializeOnRoad(SplineRoad road, float t, bool isForwardDirection, bool snapToRoad)
         {
+            EnsureActiveAgentRegistered();
             if (road == null || !road.IsUsable)
             {
                 return;
@@ -3652,8 +3700,14 @@ namespace TrafficSystem
             IsControlledExternally = false;
         }
 
+        private void OnEnable()
+        {
+            EnsureActiveAgentRegistered();
+        }
+
         private void OnDisable()
         {
+            ActiveAgents.Remove(this);
             unchecked { turnaroundPlanningLifetime++; }
             CancelTerminalTurnaroundReservation();
 #if UNITY_EDITOR

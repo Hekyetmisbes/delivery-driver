@@ -36,6 +36,13 @@ namespace DeliveryDriver.Optimization
         [Tooltip("Auto-find player if not set")]
         public bool autoFindPlayer = true;
 
+        [Header("Physical Road & Traffic Protection")]
+        [Tooltip("Preload lookahead time (seconds) along player XZ velocity for physical road/terrain protection")]
+        public float physicalVelocityLookaheadSeconds = 2.0f;
+        [Tooltip("Keep physical road support and active traffic pinned even when visuals cull")]
+        public bool separatePhysicsFromVisualStreaming = true;
+        private Rigidbody playerRb;
+
         [Header("Update Settings")]
         [Tooltip("How often to update chunk states (seconds)")]
         public float updateInterval = 0.25f;
@@ -132,12 +139,17 @@ namespace DeliveryDriver.Optimization
                 if (player != null)
                 {
                     playerTransform = player.transform;
+                    playerRb = player.GetComponent<Rigidbody>();
                     Debug.Log($"[WorldChunkManager] Auto-found player: {player.name}");
                 }
                 else
                 {
                     Debug.LogWarning("[WorldChunkManager] No player found! Set playerTransform manually or add 'Player' tag.");
                 }
+            }
+            else if (playerTransform != null)
+            {
+                playerRb = playerTransform.GetComponent<Rigidbody>();
             }
 
             // Auto-detect chunks in scene
@@ -254,6 +266,7 @@ namespace DeliveryDriver.Optimization
             }
 
             Vector3 playerPos = playerTransform.position;
+            EvaluatePhysicalProtectionImmediate();
             // Rebuild every interval so chunks outside the active circle are unloaded immediately.
             BuildChunkUpdateQueue(playerPos);
         }
@@ -470,6 +483,35 @@ namespace DeliveryDriver.Optimization
             float dx = closest.x - playerXZ.x;
             float dz = closest.z - playerXZ.y;
             return dx * dx + dz * dz <= radiusSqr;
+        }
+
+        public void EvaluatePhysicalProtectionImmediate()
+        {
+            if (playerTransform == null) return;
+            if (playerRb == null || playerRb.transform != playerTransform)
+                playerRb = playerTransform.GetComponent<Rigidbody>();
+
+            Vector3 playerPos = playerTransform.position;
+            Vector3 planarVel = playerRb != null ? new Vector3(playerRb.linearVelocity.x, 0f, playerRb.linearVelocity.z) : Vector3.zero;
+            float speed = planarVel.magnitude;
+            float brakingHorizon = (speed * speed) / 8f + speed * Mathf.Max(0.5f, physicalVelocityLookaheadSeconds);
+            float basePhysicalRadius = Mathf.Max(nearRingDistance, midRingDistance * 0.75f);
+            float physicalRadius = basePhysicalRadius + brakingHorizon + chunkSize;
+            float physicalRadiusSqr = physicalRadius * physicalRadius;
+            Vector3 predictedPos = playerPos + planarVel * Mathf.Max(0f, physicalVelocityLookaheadSeconds);
+
+            foreach (WorldChunk chunk in chunks.Values)
+            {
+                if (chunk == null) continue;
+                if (!separatePhysicsFromVisualStreaming)
+                {
+                    chunk.SetPhysicalSupportProtected(false);
+                    continue;
+                }
+                bool inRange = ChunkPlanarSqrDistance(chunk, playerPos) <= physicalRadiusSqr ||
+                               ChunkPlanarSqrDistance(chunk, predictedPos) <= physicalRadiusSqr;
+                chunk.SetPhysicalSupportProtected(inRange || chunk.HasActiveProtectedTraffic());
+            }
         }
 
         private void BuildChunkUpdateQueue(Vector3 playerPos)

@@ -39,6 +39,12 @@ namespace DeliveryDriver.City
         [Tooltip("Root GameObject for connecting bridges and highways (the transition corridor)")]
         [SerializeField] private GameObject highwaysAndBridgesRoot;
 
+        [Header("Lifecycle Separation")]
+        [Tooltip("Keep physical roads, intersections, terrain and active NPC routes live while hiding off-sector static visuals.")]
+        [SerializeField] private bool separateVisualsFromRoadPhysics = true;
+        [Tooltip("Avoid resetting RoadNetworkManager topology when active NPC routes or junction reservations exist.")]
+        [SerializeField] private bool suppressNetworkRefreshWhenActiveRoutes = true;
+
         [Header("Streaming Settings")]
         [Tooltip("How often to check player sector position (seconds)")]
         [SerializeField] private float updateInterval = 0.5f;
@@ -260,20 +266,71 @@ namespace DeliveryDriver.City
                                       (currentSector == CitySectorType.HighwaysAndBridges) ||
                                       (distToIstanbul < distToAnkara && distToIstanbul <= istanbulRadius + 200f);
 
+            bool ankaraProtected = separateVisualsFromRoadPhysics && SectorHasActiveTrafficOrRoadPhysics(ankaraRoot);
+            bool istanbulProtected = separateVisualsFromRoadPhysics && SectorHasActiveTrafficOrRoadPhysics(istanbulRoot);
+
             if (ankaraRoot != null)
             {
-                ankaraRoot.SetActive(shouldKeepAnkara);
+                if (separateVisualsFromRoadPhysics && ankaraProtected)
+                {
+                    ankaraRoot.SetActive(true);
+                    SetSectorNonRoadVisualsEnabled(ankaraRoot, shouldKeepAnkara);
+                }
+                else
+                {
+                    ankaraRoot.SetActive(shouldKeepAnkara);
+                }
             }
 
             if (istanbulRoot != null)
             {
-                istanbulRoot.SetActive(shouldKeepIstanbul);
+                if (separateVisualsFromRoadPhysics && istanbulProtected)
+                {
+                    istanbulRoot.SetActive(true);
+                    SetSectorNonRoadVisualsEnabled(istanbulRoot, shouldKeepIstanbul);
+                }
+                else
+                {
+                    istanbulRoot.SetActive(shouldKeepIstanbul);
+                }
             }
 
-            // Refresh road network so AI & Pathfinder use the currently active roads
+            // Refresh road network only when it will not sever live NPC routes or junction reservations.
             if (RoadNetworkManager.Instance != null)
             {
-                RoadNetworkManager.Instance.RefreshNetwork();
+                bool hasActiveRoutes = suppressNetworkRefreshWhenActiveRoutes &&
+                    (RoadNetworkManager.Instance.HasAnyActiveTrafficForSector(ankaraRoot) ||
+                     RoadNetworkManager.Instance.HasAnyActiveTrafficForSector(istanbulRoot));
+                if (!hasActiveRoutes)
+                {
+                    RoadNetworkManager.Instance.RefreshNetwork();
+                }
+            }
+        }
+
+        private static bool SectorHasActiveTrafficOrRoadPhysics(GameObject sectorRoot)
+        {
+            if (sectorRoot == null) return false;
+            if (RoadNetworkManager.Instance != null && RoadNetworkManager.Instance.HasAnyActiveTrafficForSector(sectorRoot))
+                return true;
+            // Even without active NPCs, keep road/terrain colliders reachable inside sectors owning road graph pieces.
+            return sectorRoot.GetComponentInChildren<TrafficSystem.Spline.SplineRoad>(true) != null ||
+                   sectorRoot.GetComponentInChildren<TrafficSystem.Spline.RoadIntersection>(true) != null ||
+                   sectorRoot.GetComponentInChildren<TerrainCollider>(true) != null;
+        }
+
+        private static void SetSectorNonRoadVisualsEnabled(GameObject sectorRoot, bool visible)
+        {
+            if (sectorRoot == null) return;
+            var renderers = sectorRoot.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r == null) continue;
+                if (r.GetComponentInParent<TrafficSystem.NpcCarAgent>() != null ||
+                    r.GetComponentInParent<CarController>() != null)
+                    continue;
+                r.enabled = visible;
             }
         }
 

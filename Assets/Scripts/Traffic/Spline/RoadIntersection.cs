@@ -24,6 +24,11 @@ namespace TrafficSystem.Spline
         private int previewBypassGrants;
         internal int DistrictPreviewOwnerCount => vehiclesInIntersection.Count;
         internal int DistrictPreviewBypassGrants => previewBypassGrants;
+        internal bool HasActiveOrQueuedTraffic =>
+            vehiclesInIntersection.Count > 0 ||
+            waitingVehicles.Count > 0 ||
+            terminalOwner != null ||
+            terminalWaiters.Count > 0;
         private readonly HashSet<NpcCarAgent> terminalWaiters = new HashSet<NpcCarAgent>();
 
         private void Awake()

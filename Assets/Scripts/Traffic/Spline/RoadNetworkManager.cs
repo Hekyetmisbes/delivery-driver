@@ -11,6 +11,13 @@ namespace TrafficSystem.Spline
         public List<SplineRoad> roads = new List<SplineRoad>();
         public List<RoadIntersection> intersections = new List<RoadIntersection>();
 
+        [Header("Streaming Lifecycle Preservation")]
+        [Tooltip("Preserve discovered road graph topology and active routes/reservations during visual streaming transitions.")]
+        public bool preserveTopologyDuringStreaming = true;
+
+        private readonly HashSet<SplineRoad> knownStreamingRoads = new HashSet<SplineRoad>();
+        private readonly HashSet<RoadIntersection> knownStreamingIntersections = new HashSet<RoadIntersection>();
+
         private void Awake()
         {
             if (Instance == null)
@@ -41,8 +48,32 @@ namespace TrafficSystem.Spline
                     if (root != null) AddUsableRoads(root.GetComponentsInChildren<SplineRoad>(true));
             }
 
+            if (preserveTopologyDuringStreaming)
+            {
+                foreach (SplineRoad knownRoad in knownStreamingRoads)
+                {
+                    if (knownRoad != null && knownRoad.IsUsable && !roads.Contains(knownRoad))
+                    {
+                        roads.Add(knownRoad);
+                    }
+                }
+            }
+
+            knownStreamingRoads.Clear();
+            for (int i = 0; i < roads.Count; i++)
+            {
+                if (roads[i] != null) knownStreamingRoads.Add(roads[i]);
+            }
+
             intersections.Clear();
             HashSet<RoadIntersection> uniqueIntersections = new HashSet<RoadIntersection>();
+            if (preserveTopologyDuringStreaming)
+            {
+                foreach (RoadIntersection knownNode in knownStreamingIntersections)
+                {
+                    if (knownNode != null) uniqueIntersections.Add(knownNode);
+                }
+            }
             RoadIntersection[] childIntersections = GetComponentsInChildren<RoadIntersection>(true);
             if (childIntersections != null)
             {
@@ -68,6 +99,11 @@ namespace TrafficSystem.Spline
                 if (road.endIntersection != null) uniqueIntersections.Add(road.endIntersection);
             }
             intersections.AddRange(uniqueIntersections);
+            knownStreamingIntersections.Clear();
+            for (int i = 0; i < intersections.Count; i++)
+            {
+                if (intersections[i] != null) knownStreamingIntersections.Add(intersections[i]);
+            }
 
             foreach (var intersection in intersections)
             {
@@ -177,6 +213,42 @@ namespace TrafficSystem.Spline
             }
 
             return (closestRoad, closestT);
+        }
+
+        public bool HasAnyActiveTrafficForSector(GameObject sectorRoot)
+        {
+            if (sectorRoot == null) return false;
+            Transform rootTf = sectorRoot.transform;
+            var sectorNodes = sectorRoot.GetComponentsInChildren<RoadIntersection>(true);
+            for (int i = 0; i < sectorNodes.Length; i++)
+            {
+                RoadIntersection node = sectorNodes[i];
+                if (node == null) continue;
+                if (node.HasActiveOrQueuedTraffic) return true;
+                for (int a = 0; a < TrafficSystem.NpcCarAgent.ActiveAgents.Count; a++)
+                {
+                    var agent = TrafficSystem.NpcCarAgent.ActiveAgents[a];
+                    if (agent != null && agent.UsesIntersectionInActiveRoute(node)) return true;
+                }
+            }
+            var sectorRoads = sectorRoot.GetComponentsInChildren<SplineRoad>(true);
+            for (int i = 0; i < sectorRoads.Length; i++)
+            {
+                SplineRoad r = sectorRoads[i];
+                if (r == null) continue;
+                for (int a = 0; a < TrafficSystem.NpcCarAgent.ActiveAgents.Count; a++)
+                {
+                    var agent = TrafficSystem.NpcCarAgent.ActiveAgents[a];
+                    if (agent != null && agent.UsesRoadInActiveRoute(r)) return true;
+                }
+            }
+            for (int a = 0; a < TrafficSystem.NpcCarAgent.ActiveAgents.Count; a++)
+            {
+                var agent = TrafficSystem.NpcCarAgent.ActiveAgents[a];
+                if (agent != null && agent.isActiveAndEnabled && agent.transform.IsChildOf(rootTf))
+                    return true;
+            }
+            return false;
         }
 
         private void AddUsableRoads(IEnumerable<SplineRoad> discoveredRoads)
