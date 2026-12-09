@@ -1799,9 +1799,10 @@ namespace DeliveryDriver.EditorTools
                 isEndAtIntersection = GetEndpointTrimDistance(samples[samples.Count - 1]) > 0.01f;
             }
 
-            float crosswalkClearance = (crosswalkStripeLength * 0.5f) + 1.2f;
-            float startMargin = isStartAtIntersection ? crosswalkClearance : 0f;
-            float endMargin = isEndAtIntersection ? crosswalkClearance : 0f;
+            float crosswalkClearance = batchAsphalt != null ? crosswalkStripeLength + 0.30f : (crosswalkStripeLength * 0.5f) + 1.2f;
+            float terminalInset = batchAsphalt != null ? 0.02f : 0f;
+            float startMargin = isStartAtIntersection ? crosswalkClearance : terminalInset;
+            float endMargin = isEndAtIntersection ? crosswalkClearance : terminalInset;
 
             if (batchAsphalt != null)
             {
@@ -5838,24 +5839,70 @@ namespace DeliveryDriver.EditorTools
             var output = new List<BatchMarkingVertex>(input.Count + 1);
             if (input.Count == 0) return output;
             BatchMarkingVertex previous = input[input.Count - 1];
-            float last = (lateral ? previous.Param.x : previous.Param.y) - limit;
+            double last = (double)(lateral ? previous.Param.x : previous.Param.y) - limit;
             if (!keepGreater) last = -last;
             foreach (var current in input)
             {
-                float distance = (lateral ? current.Param.x : current.Param.y) - limit;
+                double distance = (double)(lateral ? current.Param.x : current.Param.y) - limit;
                 if (!keepGreater) distance = -distance;
-                if ((last >= 0f) != (distance >= 0f))
+                if ((last >= 0d) != (distance >= 0d))
                 {
-                    float t = last / (last - distance);
-                    output.Add(new BatchMarkingVertex(
-                        Vector2.LerpUnclamped(previous.Param, current.Param, t),
-                        Vector3.LerpUnclamped(previous.Position, current.Position, t)));
+                    double t = last / (last - distance);
+                    Vector2 param = new Vector2(
+                        (float)(previous.Param.x + ((double)current.Param.x - previous.Param.x) * t),
+                        (float)(previous.Param.y + ((double)current.Param.y - previous.Param.y) * t));
+                    Vector3 pos = new Vector3(
+                        (float)(previous.Position.x + ((double)current.Position.x - previous.Position.x) * t),
+                        (float)(previous.Position.y + ((double)current.Position.y - previous.Position.y) * t),
+                        (float)(previous.Position.z + ((double)current.Position.z - previous.Position.z) * t));
+                    output.Add(new BatchMarkingVertex(param, pos));
                 }
-                if (distance >= 0f) output.Add(current);
+                if (distance >= 0d) output.Add(current);
                 previous = current;
                 last = distance;
             }
             return output;
+        }
+
+        private static List<BatchMarkingVertex> CompactBatchMarkingPolygon(
+            List<BatchMarkingVertex> input, double minEdgeLength = 0.001)
+        {
+            if (input == null || input.Count < 4) return input;
+            double minSq = minEdgeLength * minEdgeLength;
+            var compacted = new List<BatchMarkingVertex>(input.Count);
+            for (int i = 0; i < input.Count; i++)
+            {
+                var curr = input[i];
+                if (compacted.Count > 0)
+                {
+                    var prev = compacted[compacted.Count - 1];
+                    double dx = (double)curr.Position.x - prev.Position.x;
+                    double dz = (double)curr.Position.z - prev.Position.z;
+                    if (dx * dx + dz * dz < minSq) continue;
+                }
+                compacted.Add(curr);
+            }
+            if (compacted.Count >= 4)
+            {
+                var first = compacted[0];
+                var last = compacted[compacted.Count - 1];
+                double dx = (double)first.Position.x - last.Position.x;
+                double dz = (double)first.Position.z - last.Position.z;
+                if (dx * dx + dz * dz < minSq) compacted.RemoveAt(compacted.Count - 1);
+            }
+            return compacted.Count >= 3 ? compacted : input;
+        }
+
+        private static bool BatchHasMinimumAltitude(Vector3 a, Vector3 b, Vector3 c, double minAltitude = 0.001)
+        {
+            Vector3 ab = b - a;
+            Vector3 ac = c - a;
+            Vector3 bc = c - b;
+            Vector3 cross = Vector3.Cross(ab, ac);
+            double area2 = cross.magnitude;
+            if (area2 <= 1e-8) return false;
+            double maxEdge = System.Math.Max(ab.magnitude, System.Math.Max(ac.magnitude, bc.magnitude));
+            return maxEdge > 1e-9 && (area2 / maxEdge) >= minAltitude;
         }
 
         private static bool BatchMarkingSeparated(List<BatchMarkingVertex> a,
@@ -5921,10 +5968,9 @@ namespace DeliveryDriver.EditorTools
             float tile = Mathf.Max(1f,tileLength);
             float total = tex[(rows-1)*columns].y * tile;
             float usable = roadWidth - 1f;
-            // Same reserved lane-marking margin as ApplyLaneMarkingsMesh.
-            // Half-road cap also keeps opposite-end crossings disjoint in
-            // road station, including short arms.
-            float far = Mathf.Min(total*.5f - .10f, crosswalkStripeLength*.5f + 1.10f);
+            // Reserve full crosswalk length plus a 0.20m separation before lane
+            // markings on normal roads, while still scaling down on short arms.
+            float far = Mathf.Min(total * .5f - .10f, crosswalkStripeLength + .20f);
             float maxLength = Mathf.Min(crosswalkStripeLength,far-.10f);
             if (!float.IsFinite(total) || !(usable >= .15f) || !(maxLength >= .6f)) return false;
             float lateralMin = .5f, lateralMax = roadWidth - .5f;
@@ -6009,10 +6055,12 @@ namespace DeliveryDriver.EditorTools
                     {
                         var paint = ClipBatchMarking(p,true,from,true);
                         paint = ClipBatchMarking(paint,true,from+stripe,false);
+                        paint = CompactBatchMarkingPolygon(paint, 0.001);
                         if (BatchParamArea(paint) <= 1e-8) continue;
                         for (int j = 1; j+1 < paint.Count; j++)
                         {
                             if (!(BatchUpArea(paint[0].Position,paint[j].Position,paint[j+1].Position)>1e-8)) continue;
+                            if (!BatchHasMinimumAltitude(paint[0].Position,paint[j].Position,paint[j+1].Position, 0.001)) continue;
                             emittedParamArea += System.Math.Abs(BatchParamCross(
                                 paint[0].Param,paint[j].Param,paint[j+1].Param))*.5;
                             int index = vertices.Count;

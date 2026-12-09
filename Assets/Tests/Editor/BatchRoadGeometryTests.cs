@@ -73,7 +73,25 @@ namespace DeliveryDriver.Tests
                 Physics.SyncTransforms();
                 foreach (var road in roads)
                     AssertPaintOnSurface(road.transform.Find("Lane Markings"), asphalt, .015f);
-                if (junction != null) AssertPaintOnSurface(junction.Find("Crosswalks"), asphalt, .027f);
+                if (junction != null)
+                {
+                    AssertPaintOnSurface(junction.Find("Crosswalks"), asphalt, .027f);
+                    var cwMesh = junction.Find("Crosswalks").GetComponent<MeshFilter>().sharedMesh;
+                    var cwVerts = cwMesh.vertices;
+                    var cwUvs = cwMesh.uv;
+                    float maxSpan = 0f;
+                    for (int a = 0; a < cwVerts.Length; a++)
+                    {
+                        if (cwUvs[a].y > .01f) continue;
+                        for (int b = 0; b < cwVerts.Length; b++)
+                        {
+                            if (cwUvs[b].y < .99f || Mathf.Abs(cwUvs[a].x - cwUvs[b].x) > .05f) continue;
+                            float d = Vector2.Distance(new Vector2(cwVerts[a].x, cwVerts[a].z), new Vector2(cwVerts[b].x, cwVerts[b].z));
+                            if (d < 5f) maxSpan = Mathf.Max(maxSpan, d);
+                        }
+                    }
+                    Assert.That(maxSpan, Is.GreaterThanOrEqualTo(4.19f), "Long arms should receive natural 4.2m crosswalks.");
+                }
             }
             finally
             {
@@ -125,7 +143,11 @@ namespace DeliveryDriver.Tests
             for (int i = 0; i < indices.Length; i += 3)
             {
                 Vector3 a = vertices[indices[i]], b = vertices[indices[i + 1]], c = vertices[indices[i + 2]];
-                Assert.That(Vector3.Cross(b - a, c - a).y, Is.GreaterThan(0f), paint.name);
+                Vector3 cross = Vector3.Cross(b - a, c - a);
+                Assert.That(cross.y, Is.GreaterThan(0f), paint.name);
+                float maxEdge = Mathf.Max(Vector3.Distance(a, b), Mathf.Max(Vector3.Distance(a, c), Vector3.Distance(b, c)));
+                Assert.That(cross.magnitude / maxEdge, Is.GreaterThanOrEqualTo(0.001f),
+                    paint.parent.name + "/" + paint.name + " sub-1mm sliver");
                 Vector3 p = (a + b + c) / 3f;
                 var ray = new Ray(p + Vector3.up, Vector3.down);
                 bool supported = asphalt.Any(s => s.Raycast(ray, out var hit, 2f) && Mathf.Abs(p.y - hit.point.y - lift) < .001f);

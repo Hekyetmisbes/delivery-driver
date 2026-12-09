@@ -314,9 +314,11 @@ namespace DeliveryDriver.EditorTools
             paint = ClipBatchMarking(paint, true, right, false);
             paint = ClipBatchMarking(paint, false, from, true);
             paint = ClipBatchMarking(paint, false, to, false);
+            paint = CompactBatchMarkingPolygon(paint, 0.001);
             for (int i = 1; i + 1 < paint.Count; i++)
             {
                 if (!(BatchUpArea(paint[0].Position, paint[i].Position, paint[i + 1].Position) > 1e-8)) continue;
+                if (!BatchHasMinimumAltitude(paint[0].Position, paint[i].Position, paint[i + 1].Position, 0.001)) continue;
                 Append(paint[0]);
                 Append(paint[i]);
                 Append(paint[i + 1]);
