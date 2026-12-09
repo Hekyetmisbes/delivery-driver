@@ -78,6 +78,8 @@ namespace TrafficSystem
         private RoadIntersection queuedIntersection;
         private SplineRoad reservationExitRoad;
         private SplineRoad reservationApproachRoad;
+        private bool reservationApproachForward;
+        private bool reservationExitForward;
         // Explicit opt-in request; normal terminal hold clears only normal
         // junction state. This reservation cannot activate a controller.
         private RoadIntersection terminalReservationIntersection;
@@ -908,10 +910,25 @@ namespace TrafficSystem
         public static long DistrictPreviewFixedSamples { get; private set; }
         public static double DistrictPreviewFixedTotalMs { get; private set; }
         public static double DistrictPreviewFixedMaxMs { get; private set; }
+        public static int DistrictPreviewSequentialGrants { get; private set; }
+        public static int DistrictPreviewSequentialRejects { get; private set; }
+        public static int DistrictPreviewConnectorCompletions { get; private set; }
+        public static long DistrictPreviewJunctionPlanSamples { get; private set; }
+        public static double DistrictPreviewJunctionPlanTotalMs { get; private set; }
+        public static double DistrictPreviewJunctionPlanMaxMs { get; private set; }
         private static readonly double PreviewTickToMs = 1000d / System.Diagnostics.Stopwatch.Frequency;
         public bool HasDistrictPreviewFault => districtPreviewFault;
+        public float DistrictPreviewJunctionWaitSeconds => previewJunctionWaitSeconds;
+        public float DistrictPreviewLongestStopSeconds => previewLongestStop;
+        public float DistrictPreviewMovedMeters => previewDistance;
+        public int DistrictPreviewRoadChangesCount => previewRoadChanges;
+        public int DistrictPreviewSequentialGrantsCount => previewSequentialGrants;
         private float previewStoppedSeconds, previewLongestStop, previewDistance, previewRemaining, previewCommand, previewTargetZ;
         private int previewRoadChanges;
+        private int previewSequentialGrants, previewSequentialRejects, previewJunctionWaits;
+        private float previewJunctionWaitSeconds;
+        private bool previewWasJunctionWaiting;
+        private string previewLastAdmissionReject;
         private bool previewPositionKnown, previewExitBlocked, previewPredictiveStop;
         private Vector3 previewLastPosition;
         private SplineRoad previewIntendedExit;
@@ -1332,6 +1349,7 @@ namespace TrafficSystem
 
         private readonly List<PreviewReservationPose> previewReservationPath=new List<PreviewReservationPose>(256);
         private readonly List<PreviewReservationPose> previewOtherReservationPath=new List<PreviewReservationPose>(256);
+        private readonly List<PreviewReservationPose> previewExitSamples=new List<PreviewReservationPose>(64);
         private readonly List<PreviewReservationSweep> previewReservationSweeps=new List<PreviewReservationSweep>(256);
         private readonly List<PreviewReservationSweep> previewOtherReservationSweeps=new List<PreviewReservationSweep>(256);
 
@@ -1355,7 +1373,8 @@ namespace TrafficSystem
             return true;
         }
 
-        private bool TryPreparePreviewConnector(RoadIntersection node, SplineRoad outgoing, HashSet<NpcCarAgent> owners)
+        private bool TryPreparePreviewConnector(RoadIntersection node, SplineRoad outgoing, HashSet<NpcCarAgent> owners,
+            NpcCarAgent sameDirLeader = null)
         {
             if (previewConnectorGranted) return previewConnector != null && previewConnector.Node == node &&
                 previewConnector.Outgoing == outgoing && previewConnector.Incoming == currentRoad;
@@ -1363,35 +1382,45 @@ namespace TrafficSystem
             PreviewConnector c = previewConnector;
             // Recheck live traffic over the sampled connector before admission.
             if (!TryGetJunctionFootprint(out JunctionFootprint own, out _)) return false;
-            foreach (var go in districtPreviewOwner.DistrictPreviewActiveNpcs)
+            if (districtPreviewOwner != null)
             {
-                if (go == null || go == gameObject || !go.activeInHierarchy) continue;
-                var other = go.GetComponent<NpcCarAgent>();
-                if (other == null || other.rb == null) return false;
-                if (PreviewConnectorBodyBlocks(c, own, other.rb, other.obstacleBodyColliders))
+                foreach (var go in districtPreviewOwner.DistrictPreviewActiveNpcs)
                 {
-                    previewExitBlocker = other.rb;
-                    previewConnectorStatus = "live connector occupied";
-                    return false;
-                }
-                if (PreviewConnectorArrivalBlocks(c, own, other.rb, other.obstacleBodyColliders))
-                {
-                    previewExitBlocker = other.rb;
-                    previewConnectorStatus = "approaching NPC predicted connector conflict";
-                    previewArrivalGapBlocks++;
-                    return false;
+                    if (go == null || go == gameObject || !go.activeInHierarchy) continue;
+                    var other = go.GetComponent<NpcCarAgent>();
+                    if (other == null || other.rb == null) return false;
+                    // Same-direction leader is explicitly verified by PreviewSameDirectionFollowSafe
+                    // (rear progress, physical separation, and full braking envelope).
+                    if (other == sameDirLeader) continue;
+                    if (PreviewConnectorBodyBlocks(c, own, other.rb, other.obstacleBodyColliders))
+                    {
+                        previewExitBlocker = other.rb;
+                        previewConnectorStatus = "live connector occupied";
+                        previewLastAdmissionReject = previewConnectorStatus;
+                        return false;
+                    }
+                    if (PreviewConnectorArrivalBlocks(c, own, other.rb, other.obstacleBodyColliders))
+                    {
+                        previewExitBlocker = other.rb;
+                        previewConnectorStatus = "approaching NPC predicted connector conflict";
+                        previewLastAdmissionReject = previewConnectorStatus;
+                        previewArrivalGapBlocks++;
+                        return false;
+                    }
                 }
             }
-            if (PreviewConnectorBodyBlocks(c, own, districtPreviewPlayer, districtPreviewPlayerColliders))
+            if (districtPreviewPlayer != null && PreviewConnectorBodyBlocks(c, own, districtPreviewPlayer, districtPreviewPlayerColliders))
             {
                 previewExitBlocker = districtPreviewPlayer;
                 previewConnectorStatus = "player occupies connector";
+                previewLastAdmissionReject = previewConnectorStatus;
                 return false;
             }
-            if (PreviewConnectorArrivalBlocks(c, own, districtPreviewPlayer, districtPreviewPlayerColliders))
+            if (districtPreviewPlayer != null && PreviewConnectorArrivalBlocks(c, own, districtPreviewPlayer, districtPreviewPlayerColliders))
             {
                 previewExitBlocker = districtPreviewPlayer;
                 previewConnectorStatus = "approaching player predicted connector conflict";
+                previewLastAdmissionReject = previewConnectorStatus;
                 previewArrivalGapBlocks++;
                 return false;
             }
@@ -1400,18 +1429,21 @@ namespace TrafficSystem
             if (remaining + 1f < c.StartRemaining)
             {
                 RejectPreviewConnector(node, outgoing, "passed connector start");
+                previewLastAdmissionReject = "passed connector start";
                 return false;
             }
-            // A second grant is permitted only when both reserved movement
-            // envelopes are disjoint. Current bodies alone cannot prove that.
+            // A second grant is permitted only when reserved movement
+            // envelopes are disjoint, OR for one safe same-direction follower.
             if (owners != null)
             {
                 foreach (var owner in owners)
                 {
+                    if (owner == sameDirLeader) continue;
                     if (!PreviewReservedPathsClear(c,own,owner,node))
                     {
                         previewExitBlocker = owner != null ? owner.rb : null;
                         previewConnectorStatus = "reserved movement conflict";
+                        previewLastAdmissionReject = previewConnectorStatus;
                         previewReservedPathBlocks++;
                         return false;
                     }
@@ -1423,7 +1455,7 @@ namespace TrafficSystem
             previewPassSpeed = Mathf.Min(targetSpeed, curveSpeed,
                 PreviewCurvatureSpeed(c.MaxCurvature * 1.15f));
             previewConnectorGranted = true;
-            previewConnectorStatus = "granted";
+            previewConnectorStatus = sameDirLeader != null ? "granted sequential" : "granted";
             return true;
         }
 
@@ -1511,6 +1543,9 @@ namespace TrafficSystem
                 ", held exit " + RoadName(reservationExitRoad) + ", wait junction/traffic/terminal/fault " +
                 isWaitingAtIntersection + "/" + isWaitingInTraffic + "/" + isWaitingForTurnaround + "/" + districtPreviewFault +
                 ", connector " + (previewConnectorStatus ?? "none") + ", rejects/completed " + previewConnectorRejects + "/" + previewConnectorCompleted +
+                ", sequential grants/rejects " + previewSequentialGrants + "/" + previewSequentialRejects +
+                ", junction waits/time " + previewJunctionWaits + "/" + previewJunctionWaitSeconds.ToString("F1") + "s" +
+                ", last reject " + (previewLastAdmissionReject ?? "none") +
                 ", early checks/opposing clear " + previewEarlyCheckSteps + "/" + previewOpposingLaneClearSteps +
                 ", dynamic pose retries " + previewDynamicPoseRetries +
                 ", predicted arrival gap blocks " + previewArrivalGapBlocks +
@@ -1547,18 +1582,196 @@ namespace TrafficSystem
         // grant. Never revoke a live owner, never exempt an obstacle.
         internal bool CanEnterDistrictPreviewExit(RoadIntersection node, SplineRoad outgoing, HashSet<NpcCarAgent> owners = null)
         {
+            long planStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                return EvaluateDistrictPreviewExit(node, outgoing, owners);
+            }
+            finally
+            {
+                double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - planStart) * PreviewTickToMs;
+                DistrictPreviewJunctionPlanSamples++;
+                DistrictPreviewJunctionPlanTotalMs += elapsedMs;
+                DistrictPreviewJunctionPlanMaxMs = System.Math.Max(DistrictPreviewJunctionPlanMaxMs, elapsedMs);
+            }
+        }
+
+        private bool IsSameDirectionMovement(NpcCarAgent owner, RoadIntersection node, SplineRoad outgoing, bool exitForward)
+        {
+            if (owner == null || owner == this || !owner.districtPreviewGuard || !owner.isActiveAndEnabled ||
+                owner.currentIntersectionReserved != node || owner.reservationApproachRoad != currentRoad ||
+                owner.reservationApproachForward != isDrivingForwardOnRoad || owner.reservationExitForward != exitForward)
+                return false;
+            SplineRoad ownerExit = owner.previewConnectorGranted && owner.previewConnector != null
+                ? owner.previewConnector.Outgoing
+                : owner.reservationExitRoad;
+            return ownerExit == outgoing;
+        }
+
+        private bool PreviewSameDirectionFollowSafe(NpcCarAgent leader, RoadIntersection node, SplineRoad outgoing,
+            bool exitForward, float outgoingLength, JunctionFootprint own, Vector2 ownHeading,
+            out float extendedExitClear, out string rejectReason)
+        {
+            extendedExitClear = Mathf.Min(IntersectionExitClearance, outgoingLength * .5f);
+            rejectReason = null;
+
+            if (leader == null || leader.districtPreviewFault || leader.isWaitingForTurnaround ||
+                leader.IsControlledExternally || leader.rb == null || leader.rb.isKinematic ||
+                !leader.TryGetJunctionFootprint(out JunctionFootprint leaderFp, out Vector2 leaderHeading))
+            {
+                rejectReason = "sequential leader invalid";
+                return false;
+            }
+
+            float ownLength = own.half.y * 2f;
+            float leaderLength = leaderFp.half.y * 2f;
+            if (outgoingLength < ownLength + leaderLength + 4.0f)
+            {
+                rejectReason = "sequential exit capacity";
+                return false;
+            }
+
+            Vector2 ownRoot = Planar(rb.position);
+            Vector2 leaderRoot = Planar(leader.rb.position);
+            if (FootprintSeparation(own, ownRoot, ownHeading, JunctionFootprintMargin,
+                leaderFp, leaderRoot, leaderHeading) <= 0f)
+            {
+                rejectReason = "sequential body clearance";
+                return false;
+            }
+
+            float leaderForwardSpeed = Vector2.Dot(Planar(leader.rb.linearVelocity), leaderHeading);
+            if (leaderForwardSpeed < -0.1f)
+            {
+                rejectReason = "sequential leader reversing";
+                return false;
+            }
+            if (leader.isWaitingInTraffic || leader.previewPredictiveStop || leader.previewExitBlocked)
+            {
+                rejectReason = "sequential leader braking";
+                return false;
+            }
+
+            Vector2 ownFrontPos = ownRoot + RightOf(ownHeading) * own.center.x + ownHeading * (own.center.y + own.half.y);
+            Vector2 leaderRearPos = leaderRoot + RightOf(leaderHeading) * leaderFp.center.x + leaderHeading * (leaderFp.center.y - leaderFp.half.y);
+            Vector2 gapVec = leaderRearPos - ownFrontPos;
+            float bumperGap = Vector2.Dot(gapVec, ownHeading);
+            float directGap = gapVec.magnitude;
+            float effectiveGap = Mathf.Min(bumperGap, directGap);
+
+            float approachSpeed = Mathf.Max(rb.linearVelocity.magnitude, PreviewGrantedJunctionKmh / 3.6f);
+            float requiredBrakingGap = PreviewStoppingTravel(approachSpeed) + JunctionFootprintMargin + 2.5f;
+            if (bumperGap <= 0f || effectiveGap < requiredBrakingGap)
+            {
+                rejectReason = "sequential braking envelope";
+                return false;
+            }
+
+            float combinedCapacitySpan = ownLength + leaderLength + 4.0f;
+
+            // Require actual physical rear progress past the follower's connector approach
+            // or cleared onto the outgoing road with enough room to store the follower behind.
+            if (leader.currentRoad == currentRoad)
+            {
+                if (leaderForwardSpeed < 0.5f)
+                {
+                    rejectReason = "sequential leader stalled";
+                    return false;
+                }
+                float ownStation = currentRoad.TToDistance(currentT);
+                float leaderStation = currentRoad.TToDistance(currentRoad.GetPreviewClosestT(leader.rb.position));
+                float along = (leaderStation - ownStation) * (isDrivingForwardOnRoad ? 1f : -1f);
+                if (along <= own.half.y + leaderFp.half.y + 1.0f)
+                {
+                    rejectReason = "sequential leader rear progress";
+                    return false;
+                }
+                if (leader.previewConnectorGranted && leader.previewConnector != null && leader.previewConnector.Progress < 2)
+                {
+                    rejectReason = "sequential leader at connector start";
+                    return false;
+                }
+                extendedExitClear = Mathf.Min(outgoingLength, Mathf.Max(extendedExitClear, combinedCapacitySpan));
+            }
+            else if (leader.currentRoad == outgoing)
+            {
+                float leaderExitStation = outgoing.TToDistance(outgoing.GetPreviewClosestT(leader.rb.position));
+                float leaderExitProgress = exitForward ? leaderExitStation : outgoingLength - leaderExitStation;
+                float leaderRearExit = leaderExitProgress - (leaderFp.half.y - leaderFp.center.y);
+                if (leaderRearExit <= 0f)
+                {
+                    rejectReason = "sequential leader rear at exit entry";
+                    return false;
+                }
+                if (leaderForwardSpeed < 0.5f && leaderRearExit < ownLength + 3.0f)
+                {
+                    rejectReason = "sequential leader stopped near exit";
+                    return false;
+                }
+                extendedExitClear = Mathf.Min(outgoingLength,
+                    Mathf.Max(extendedExitClear, combinedCapacitySpan, leaderRearExit + ownLength + 2.5f));
+            }
+            else
+            {
+                rejectReason = "sequential leader road mismatch";
+                return false;
+            }
+
+            return true;
+        }
+
+        private bool EvaluateDistrictPreviewExit(RoadIntersection node, SplineRoad outgoing, HashSet<NpcCarAgent> owners = null)
+        {
             previewExitBlocked = true;
             previewExitBlocker = null;
-            if (!districtPreviewGuard || districtPreviewOwner == null || districtPreviewPlayer == null ||
+            previewExitSamples.Clear();
+            if (!districtPreviewGuard || districtPreviewOwner == null ||
                 outgoing == null || outgoing == currentRoad || !districtPreviewOwner.IsDistrictPreviewThroughRoad(outgoing) ||
                 !TryDirectedEntry(outgoing, node, out bool forward) ||
-                !TryGetJunctionFootprint(out JunctionFootprint own, out _)) return false;
+                !TryGetJunctionFootprint(out JunctionFootprint own, out Vector2 ownHeading))
+            {
+                previewLastAdmissionReject = "invalid preview exit state";
+                return false;
+            }
             float length = outgoing.GetTotalLength();
             float clear = Mathf.Min(IntersectionExitClearance, length * .5f);
+
+            // Detect at most one same-direction leader among current owners.
+            NpcCarAgent sameDirLeader = null;
+            int sameDirCount = 0;
+            if (owners != null)
+            {
+                foreach (var owner in owners)
+                {
+                    if (IsSameDirectionMovement(owner, node, outgoing, forward))
+                    {
+                        sameDirLeader = owner;
+                        sameDirCount++;
+                    }
+                }
+            }
+            if (sameDirCount > 1)
+            {
+                previewSequentialRejects++;
+                DistrictPreviewSequentialRejects++;
+                previewLastAdmissionReject = "sequential depth limit";
+                return false;
+            }
+            if (sameDirLeader != null)
+            {
+                if (!PreviewSameDirectionFollowSafe(sameDirLeader, node, outgoing, forward, length, own, ownHeading,
+                    out float seqClear, out string seqReason))
+                {
+                    previewExitBlocker = sameDirLeader.rb;
+                    previewSequentialRejects++;
+                    DistrictPreviewSequentialRejects++;
+                    previewLastAdmissionReject = seqReason;
+                    return false;
+                }
+                clear = seqClear;
+            }
+
             Vector3 entry = outgoing.GetLanePosition(forward ? 0f : 1f, forward);
-            // All live bodies in this admission check use the same exit
-            // stations. Reset before evaluating any body, including on retry.
-            previewReservationPath.Clear();
             var active = districtPreviewOwner.DistrictPreviewActiveNpcs;
             for (int i = 0; i < active.Count; i++)
             {
@@ -1566,19 +1779,35 @@ namespace TrafficSystem
                 if (go == null || go == gameObject || !go.activeInHierarchy) continue;
                 NpcCarAgent other = go.GetComponent<NpcCarAgent>();
                 if (other == null || other.rb == null) return false;
+                if (other == sameDirLeader) continue;
                 if (PreviewExitBodyBlocks(outgoing, forward, length, clear, entry, own, other.rb, other.obstacleBodyColliders))
                 {
                     previewExitBlocker = other.rb;
+                    previewLastAdmissionReject = "exit lane occupied";
+                    if (sameDirLeader != null) { previewSequentialRejects++; DistrictPreviewSequentialRejects++; }
                     return false;
                 }
             }
-            if (PreviewExitBodyBlocks(outgoing, forward, length, clear, entry, own, districtPreviewPlayer, districtPreviewPlayerColliders))
+            if (districtPreviewPlayer != null &&
+                PreviewExitBodyBlocks(outgoing, forward, length, clear, entry, own, districtPreviewPlayer, districtPreviewPlayerColliders))
             {
                 previewExitBlocker = districtPreviewPlayer;
+                previewLastAdmissionReject = "player blocks exit lane";
+                if (sameDirLeader != null) { previewSequentialRejects++; DistrictPreviewSequentialRejects++; }
                 return false;
             }
-            if (!TryPreparePreviewConnector(node, outgoing, owners)) return false;
+            if (!TryPreparePreviewConnector(node, outgoing, owners, sameDirLeader))
+            {
+                if (sameDirLeader != null) { previewSequentialRejects++; DistrictPreviewSequentialRejects++; }
+                return false;
+            }
+            if (sameDirLeader != null)
+            {
+                previewSequentialGrants++;
+                DistrictPreviewSequentialGrants++;
+            }
             previewExitBlocked = false;
+            previewLastAdmissionReject = null;
             return true;
         }
 
@@ -1592,17 +1821,17 @@ namespace TrafficSystem
             float reach = clear + own.Radius + foreign.Radius + 1f;
             if ((otherRoot - Planar(entry)).sqrMagnitude > reach * reach || Mathf.Abs(other.position.y - entry.y) > 3f)
                 return false;
-            if (previewReservationPath.Count == 0)
+            if (previewExitSamples.Count == 0)
             {
                 int steps = Mathf.Max(1, Mathf.CeilToInt(clear));
                 for (int i = 0; i <= steps; i++)
                 {
                     float station = clear * i / steps;
-                    if (!AppendPreviewReservationLanePose(previewReservationPath, road,
+                    if (!AppendPreviewReservationLanePose(previewExitSamples, road,
                         forward ? station : length - station, forward)) return true;
                 }
             }
-            foreach (var pose in previewReservationPath)
+            foreach (var pose in previewExitSamples)
             {
                 if (FootprintSeparation(own, pose.Root, pose.Heading, .5f,
                     foreign, otherRoot, foreignHeading) <= 0f) return true;
@@ -1617,6 +1846,10 @@ namespace TrafficSystem
             DistrictPreviewMaxContactSpeed = 0f;
             DistrictPreviewFixedSamples = 0;
             DistrictPreviewFixedTotalMs = DistrictPreviewFixedMaxMs = 0d;
+            DistrictPreviewSequentialGrants = DistrictPreviewSequentialRejects = 0;
+            DistrictPreviewConnectorCompletions = 0;
+            DistrictPreviewJunctionPlanSamples = 0;
+            DistrictPreviewJunctionPlanTotalMs = DistrictPreviewJunctionPlanMaxMs = 0d;
             previewLastContactStep.Clear();
         }
 
@@ -1626,6 +1859,10 @@ namespace TrafficSystem
             districtPreviewFault = false;
             previewStoppedSeconds = previewLongestStop = previewDistance = previewRemaining = previewCommand = previewTargetZ = 0f;
             previewRoadChanges = 0;
+            previewSequentialGrants = previewSequentialRejects = previewJunctionWaits = 0;
+            previewJunctionWaitSeconds = 0f;
+            previewWasJunctionWaiting = false;
+            previewLastAdmissionReject = null;
             previewClearSideHits = previewClearRearHits = previewRoadCruiseSamples = 0;
             previewNeighbourAssessment = null;
             previewNeighbourGap = previewNeighbourBudget = 0f;
@@ -1723,7 +1960,7 @@ namespace TrafficSystem
         private bool PreviewMovingConflict(float commandedSpeed)
         {
             if (!TryGetJunctionFootprint(out JunctionFootprint own, out Vector2 heading)) return true;
-            if (districtPreviewOwner == null || districtPreviewPlayer == null) return true;
+            if (districtPreviewOwner == null) return true;
             Vector2 root = Planar(transform.position);
             Vector2 velocity = Planar(rb.linearVelocity);
             if (velocity.sqrMagnitude < .04f && commandedSpeed > .1f)
@@ -1742,7 +1979,8 @@ namespace TrafficSystem
                     return true;
                 }
             }
-            bool conflict = PreviewBodyConflict(own, root, heading, velocity, districtPreviewPlayer, districtPreviewPlayerColliders);
+            bool conflict = districtPreviewPlayer != null &&
+                PreviewBodyConflict(own, root, heading, velocity, districtPreviewPlayer, districtPreviewPlayerColliders);
             if (conflict) previewPredictiveBlocker = districtPreviewPlayer;
             return conflict;
         }
@@ -1992,6 +2230,8 @@ namespace TrafficSystem
                     currentIntersectionReserved = null;
                     reservationExitRoad = null;
                     reservationApproachRoad = null;
+                    reservationApproachForward = false;
+                    reservationExitForward = false;
                     previewPassSpeed = 0f;
                 }
             }
@@ -2056,6 +2296,8 @@ namespace TrafficSystem
                 currentIntersectionReserved.ExitIntersection(this);
                 currentIntersectionReserved = null;
                 reservationApproachRoad = null;
+                reservationApproachForward = false;
+                reservationExitForward = false;
             }
 
             // A repeated immediate leg is a real turnaround intent, not a
@@ -2086,6 +2328,9 @@ namespace TrafficSystem
                 {
                     currentIntersectionReserved = approachingIntersection;
                     reservationApproachRoad = currentRoad;
+                    reservationApproachForward = isDrivingForwardOnRoad;
+                    if (districtPreviewGuard && previewNextRoad != null)
+                        reservationExitForward = DetermineEnterForward(previewNextRoad, approachingIntersection);
                     queuedIntersection = null;
                 }
                 else
@@ -2094,12 +2339,23 @@ namespace TrafficSystem
                     {
                         currentIntersectionReserved = null;
                         reservationApproachRoad = null;
+                        reservationApproachForward = false;
+                        reservationExitForward = false;
                         queuedIntersection = approachingIntersection;
                     }
                     yieldForIntersection = true;
                 }
             }
             isWaitingAtIntersection = yieldForIntersection;
+            if (districtPreviewGuard)
+            {
+                if (yieldForIntersection)
+                {
+                    if (!previewWasJunctionWaiting) previewJunctionWaits++;
+                    previewJunctionWaitSeconds += Time.fixedDeltaTime;
+                }
+                previewWasJunctionWaiting = yieldForIntersection;
+            }
 
             if (yieldForIntersection || terminalHold)
             {
@@ -2156,6 +2412,7 @@ namespace TrafficSystem
                             {
                                 previewRoadChanges++;
                                 previewConnectorCompleted++;
+                                DistrictPreviewConnectorCompletions++;
                                 float completedPassSpeed = previewPassSpeed;
                                 ResetPreviewConnector();
                                 // Retain the same target until physical rear clearance.
@@ -3356,6 +3613,8 @@ namespace TrafficSystem
             currentIntersectionReserved = null;
             reservationExitRoad = null;
             reservationApproachRoad = null;
+            reservationApproachForward = false;
+            reservationExitForward = false;
             isWaitingAtIntersection = false;
         }
 

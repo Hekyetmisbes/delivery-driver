@@ -125,10 +125,12 @@ namespace TrafficSystem.Spline
             if (waitingVehicles.Contains(vehicle) && terminalWaiters.Contains(vehicle) != terminal)
                 return false;
 
-            // Preview-only: up to two compatible directed movement owners.
-            // Legacy and terminal maneuvers stay exclusive, FIFO is retained.
+            // Preview-only: up to three compatible directed movement owners
+            // (e.g. a safe same-direction leader/follower pair plus a disjoint
+            // opposing movement). Legacy and terminal maneuvers stay exclusive;
+            // FIFO and anti-starvation are strictly retained.
             bool mayShare = districtPreview && !terminal && terminalOwner == null &&
-                vehiclesInIntersection.Count == 1;
+                vehiclesInIntersection.Count >= 1 && vehiclesInIntersection.Count < 3;
             if (waitingVehicles.Count == 0 || waitingVehicles.Peek() != previewBypassedHead)
                 previewBypassedHead = null;
             bool bypass = mayShare && CanBypassPreviewHead(vehicle);
