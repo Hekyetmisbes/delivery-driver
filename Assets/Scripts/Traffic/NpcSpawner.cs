@@ -182,6 +182,8 @@ namespace TrafficSystem
         private int spacingRejects, groundRejects, clearanceRejects, poolRejects, previewSpawned, farRecycled, missingRemoved;
 
         public int DistrictPreviewThroughRoadCount => districtThroughRoads.Count;
+        public int DistrictPreviewSpawnedCount => previewSpawned;
+        public int DistrictPreviewDespawnedCount => farRecycled + missingRemoved;
         public int DistrictPreviewSpawnRoadCount => districtSpawnRoads.Count;
         public int DistrictPreviewMaintenanceSamples { get; private set; }
         public double DistrictPreviewMaintenanceMaxMs { get; private set; }
@@ -342,7 +344,7 @@ namespace TrafficSystem
         public void ConfigureDistrictPreview(GameObject prefab, Transform player, int count)
         {
             if (!Application.isPlaying || npcContainer != null || prefab == null || player == null ||
-                count < 1 || count > 8 || prefab.GetComponent<NpcCarAgent>() == null)
+                count < 1 || count > 24 || prefab.GetComponent<NpcCarAgent>() == null)
                 throw new System.InvalidOperationException("Configure the bounded district preview before Start.");
             networkManager = RoadNetworkManager.Instance;
             if (networkManager == null || networkManager.roads == null || networkManager.roads.Count == 0)

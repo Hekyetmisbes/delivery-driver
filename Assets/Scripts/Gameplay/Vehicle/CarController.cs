@@ -314,6 +314,10 @@ public class CarController : MonoBehaviour
         return state;
     }
 
+    private bool districtPreviewAutoDriveOverride;
+    private Vector2 districtPreviewAutoInput;
+    private bool districtPreviewAutoHandbrake;
+
     public void EnableDistrictPreviewDriving()
     {
         districtPreviewDriving = true;
@@ -525,8 +529,30 @@ public class CarController : MonoBehaviour
         smoothedSteerInput = Mathf.MoveTowards(smoothedSteerInput, targetSteer, steerRate * deltaTime);
     }
 
+    public void SetDistrictPreviewDriveInput(float steer, float throttleOrBrake, bool handbrake = false)
+    {
+        if (!districtPreviewDriving) return;
+        districtPreviewAutoDriveOverride = true;
+        districtPreviewAutoInput = new Vector2(Mathf.Clamp(steer, -1f, 1f), Mathf.Clamp(throttleOrBrake, -1f, 1f));
+        districtPreviewAutoHandbrake = handbrake;
+    }
+
+    public void ClearDistrictPreviewDriveInput()
+    {
+        districtPreviewAutoDriveOverride = false;
+        districtPreviewAutoInput = Vector2.zero;
+        districtPreviewAutoHandbrake = false;
+    }
+
     private void HandleInput()
     {
+        if (districtPreviewDriving && districtPreviewAutoDriveOverride)
+        {
+            moveInput = districtPreviewAutoInput;
+            isHandbraking = districtPreviewAutoHandbrake;
+            return;
+        }
+
         Vector2 input = Vector2.zero;
         if (moveAction != null)
         {

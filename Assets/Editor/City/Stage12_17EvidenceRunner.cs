@@ -9,7 +9,9 @@ using DeliveryDriver.Navigation;
 using DeliveryDriver.Quest;
 using TrafficSystem.Spline;
 using UnityEditor;
+using UnityEditor.Profiling;
 using UnityEditor.SceneManagement;
+using UnityEditorInternal;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
@@ -318,8 +320,10 @@ namespace DeliveryDriver.EditorTools
         public static void BuildNewSiblingWindowsPlayer()
         {
             var protectedHashes = SnapshotProtected();
+            bool prevFrameTimingStats = PlayerSettings.enableFrameTimingStats;
             try
             {
+                PlayerSettings.enableFrameTimingStats = true;
                 var scene = EditorSceneManager.OpenScene(NewPlayableScene, OpenSceneMode.Single);
                 string folder = ProceduralWorldPilotDriveCheck.BuildPlayableDistrictWindows();
                 File.WriteAllText(EvidenceDir + "LatestSiblingBuildPath.txt", folder);
@@ -330,6 +334,88 @@ namespace DeliveryDriver.EditorTools
             {
                 VerifyProtected(protectedHashes);
                 throw;
+            }
+            finally
+            {
+                PlayerSettings.enableFrameTimingStats = prevFrameTimingStats;
+            }
+        }
+
+        public static void AnalyzeProfilerRaw()
+        {
+            string profilerDir = EvidenceDir + "Profiler/";
+            Directory.CreateDirectory(profilerDir);
+            string[] counters =
+            {
+                "Draw Calls Count", "Batches Count", "SetPass Calls Count",
+                "Active Dynamic Bodies", "Static Colliders", "Dynamic Colliders",
+                "GC Allocated In Frame", "GPU Frame Time", "Physics.Processing"
+            };
+            foreach (string rawPath in Directory.GetFiles(profilerDir, "*.raw").OrderBy(x => x))
+            {
+                if (!ProfilerDriver.LoadProfile(Path.GetFullPath(rawPath), false))
+                    throw new InvalidOperationException("Unable to load profiler raw file: " + rawPath);
+                string label = Path.GetFileNameWithoutExtension(rawPath);
+                int first = ProfilerDriver.firstFrameIndex;
+                int last = ProfilerDriver.lastFrameIndex;
+                using var csv = new StreamWriter(profilerDir + label + "_frames.csv");
+                using var slow = new StreamWriter(profilerDir + label + "_slow.txt");
+                csv.WriteLine("frame,time_ms,cpu_frame_ms,gpu_frame_ms,gc_alloc_bytes,px_simulate_calls,px_simulate_ms,wheelcollider_calls,wheelcollider_ms," +
+                    string.Join(",", counters));
+                double t0 = -1d;
+                int slowCount = 0;
+                for (int i = first; i <= last; i++)
+                {
+                    using var view = ProfilerDriver.GetRawFrameDataView(i, 0);
+                    if (!view.valid) continue;
+                    if (t0 < 0d) t0 = view.frameStartTimeMs;
+                    double elapsedMs = view.frameStartTimeMs - t0;
+                    long gcBytes = 0;
+                    int simCalls = 0, wcCalls = 0;
+                    float simMs = 0f, wcMs = 0f;
+                    int gcId = view.GetMarkerId("GC.Alloc");
+                    int simId = view.GetMarkerId("Physics.Simulate");
+                    int pxId = view.GetMarkerId("PxScene.simulate");
+                    int wcId = view.GetMarkerId("WheelCollider");
+                    for (int s = 0; s < view.sampleCount; s++)
+                    {
+                        int id = view.GetSampleMarkerId(s);
+                        if (id == gcId && view.GetSampleMetadataCount(s) > 0) gcBytes += view.GetSampleMetadataAsLong(s, 0);
+                        if (id == simId || id == pxId) { simCalls++; simMs += view.GetSampleTimeMs(s); }
+                        if (id == wcId) { wcCalls++; wcMs += view.GetSampleTimeMs(s); }
+                    }
+                    var cvals = new string[counters.Length];
+                    for (int c = 0; c < counters.Length; c++)
+                    {
+                        int cid = view.GetMarkerId(counters[c]);
+                        cvals[c] = cid >= 0 && view.HasCounterValue(cid)
+                            ? view.GetCounterValueAsLong(cid).ToString(CultureInfo.InvariantCulture)
+                            : "";
+                    }
+                    csv.WriteLine(FormattableString.Invariant(
+                        $"{i},{elapsedMs:F3},{view.frameTimeMs:F3},{view.frameGpuTimeMs:F3},{gcBytes},{simCalls},{simMs:F4},{wcCalls},{wcMs:F4},{string.Join(",", cvals)}"));
+
+                    if (elapsedMs >= 5000d && view.frameTimeMs > 33.33f)
+                    {
+                        slowCount++;
+                        slow.WriteLine(FormattableString.Invariant(
+                            $"Frame {i}: t={elapsedMs:F1}ms CPU={view.frameTimeMs:F2}ms GPU={view.frameGpuTimeMs:F2}ms PxSim={simMs:F2}ms GC={gcBytes}B"));
+                        for (int thread = 0; ; thread++)
+                        {
+                            using var tview = ProfilerDriver.GetRawFrameDataView(i, thread);
+                            if (!tview.valid) break;
+                            if (thread > 0 && !tview.threadName.Contains("Render") && !tview.threadName.Contains("Worker")) continue;
+                            slow.WriteLine("  [" + tview.threadName + "]");
+                            foreach (int sample in Enumerable.Range(0, tview.sampleCount).OrderByDescending(tview.GetSampleTimeMs).Take(12))
+                            {
+                                float ms = tview.GetSampleTimeMs(sample);
+                                if (ms < 0.25f) break;
+                                slow.WriteLine(FormattableString.Invariant($"    {ms:F3}ms {tview.GetSampleName(sample)}"));
+                            }
+                        }
+                    }
+                }
+                Debug.Log($"[Stage12.17] Profiler {label}: frames {first}..{last}, post-warmup >33.33ms slow frames={slowCount}");
             }
         }
 

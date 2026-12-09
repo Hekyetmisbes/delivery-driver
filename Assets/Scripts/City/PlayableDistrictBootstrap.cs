@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using TrafficSystem;
 using TrafficSystem.Spline;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -2057,18 +2060,119 @@ namespace DeliveryDriver.City
         private double postWarmupSumMs;
         private float postWarmupMaxMs;
 
+        // Zero/low-GC hardware & profiler frame telemetry (Stage 12.17)
+        private struct FrameMetricSample
+        {
+            public float elapsedSec;
+            public float dtMs;
+            public float ftCpuMs;
+            public float ftGpuMs;
+            public float mainMs;
+            public float renderMs;
+            public float physProcMs;
+            public float physSimMs;
+            public long gcAllocBytes;
+            public long drawCalls;
+            public long batches;
+            public long setPass;
+            public float totalUsedMb;
+            public int activeNpcs;
+            public int npcContacts;
+            public int playerContacts;
+            public int activeRenderers;
+            public int activeColliders;
+        }
+
+        private FrameTiming[] frameTimingsBuf;
+        private int[] gpuBins;
+        private readonly List<float> gpuOverflow = new List<float>(32);
+        private int gpuPostWarmupSamples;
+        private double gpuPostWarmupSumMs;
+        private float gpuPostWarmupMaxMs;
+        private int gpuSlow33, gpuSlow50, gpuSlow100;
+        private double physProcSumMs, physSimSumMs, mainThreadSumMs, renderThreadSumMs;
+        private float physProcMaxMs, physSimMaxMs;
+        private long totalGcAllocBytes, drawCallsSum, batchesSum, memUsedPeakBytes;
+        private int profilerSamplesCount, cachedActiveRenderers, cachedActiveColliders, sceneCountSampleCountdown;
+        private string metricsCsvPath;
+        private List<FrameMetricSample> metricSamples;
+        private bool autoDriveEnabled;
+        private SplineRoad autoDriveRoad;
+        private bool autoDriveForward = true;
+        private float autoDriveT;
+        private readonly List<GameObject> autoDriveNpcScratch = new List<GameObject>(32);
+
+        private ProfilerRecorder recMainThread;
+        private ProfilerRecorder recRenderThread;
+        private ProfilerRecorder recPhysProc;
+        private ProfilerRecorder recPhysSim;
+        private ProfilerRecorder recGcAlloc;
+        private ProfilerRecorder recDrawCalls;
+        private ProfilerRecorder recBatches;
+        private ProfilerRecorder recSetPass;
+        private ProfilerRecorder recTotalMem;
+
         private static double ParseAutoQuitSeconds()
         {
             string[] args = Environment.GetCommandLineArgs();
             for (int i = 0; i + 1 < args.Length; i++)
             {
-                if (string.Equals(args[i], "-districtQuitAfterSeconds", StringComparison.OrdinalIgnoreCase) &&
-                    double.TryParse(args[i + 1], System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out double seconds) &&
+                if ((string.Equals(args[i], "-districtQuitAfterSeconds", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(args[i], "-districtDuration", StringComparison.OrdinalIgnoreCase)) &&
+                    double.TryParse(args[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) &&
                     double.IsFinite(seconds) && seconds > 0d)
                     return seconds;
             }
             return 0d;
+        }
+
+        private static int ParseCliInt(string flag, int fallback, int min, int max)
+        {
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(args[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int val))
+                    return Mathf.Clamp(val, min, max);
+            }
+            return fallback;
+        }
+
+        private static string ParseCliString(string flag)
+        {
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase))
+                    return args[i + 1];
+            }
+            return null;
+        }
+
+        private static bool HasCliFlag(string flag)
+        {
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private static float BinPercentile(int[] bins, List<float> overflow, int sampleCount, double quantile)
+        {
+            if (sampleCount <= 0 || bins == null) return 0f;
+            int target = Mathf.Clamp((int)Math.Ceiling(quantile * sampleCount), 1, sampleCount);
+            int seen = 0;
+            for (int i = 0; i < bins.Length; i++)
+            {
+                seen += bins[i];
+                if (seen >= target) return i * .1f;
+            }
+            overflow.Sort();
+            int index = Mathf.Clamp(target - seen - 1, 0, overflow.Count - 1);
+            return overflow.Count > 0 ? overflow[index] : 0f;
         }
 
         private float FramePercentile(double quantile)
@@ -2165,8 +2269,14 @@ namespace DeliveryDriver.City
                 owned.Add(spawnerObject);
                 result.Spawner = spawnerObject.AddComponent<NpcSpawner>();
                 NpcCarAgent.ResetDistrictPreviewTrafficTelemetry();
+                int targetNpcCount = ParseCliInt("-districtNpcCount", 6, 1, 24);
+                string seedRaw = ParseCliString("-districtSeed");
+                if (!string.IsNullOrEmpty(seedRaw) && int.TryParse(seedRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int seed))
+                {
+                    UnityEngine.Random.InitState(seed);
+                }
                 result.Spawner.CaptureDistrictPreviewSurfaces(visuals);
-                result.Spawner.ConfigureDistrictPreview(npcPrefab, player.transform, 6);
+                result.Spawner.ConfigureDistrictPreview(npcPrefab, player.transform, targetNpcCount);
 
                 var camera = Camera.main;
                 if (camera == null)
@@ -2214,17 +2324,35 @@ namespace DeliveryDriver.City
                 Application.targetFrameRate = 60;
                 ownsRate = true;
                 frameBins = new int[FrameBinCount];
+                gpuBins = new int[FrameBinCount];
+                frameTimingsBuf = new FrameTiming[4];
                 frameOverflow.Clear();
+                gpuOverflow.Clear();
                 postWarmupFrames = postWarmupSlow33 = postWarmupSlow50 = postWarmupSlow100 = 0;
                 postWarmupSumMs = 0d;
                 postWarmupMaxMs = 0f;
+                gpuPostWarmupSamples = gpuSlow33 = gpuSlow50 = gpuSlow100 = 0;
+                gpuPostWarmupSumMs = 0d;
+                gpuPostWarmupMaxMs = 0f;
+                physProcSumMs = physSimSumMs = mainThreadSumMs = renderThreadSumMs = 0d;
+                physProcMaxMs = physSimMaxMs = 0f;
+                totalGcAllocBytes = drawCallsSum = batchesSum = memUsedPeakBytes = 0;
+                profilerSamplesCount = 0;
+                sceneCountSampleCountdown = 0;
                 autoQuitSeconds = ParseAutoQuitSeconds();
                 autoQuitTriggered = false;
+                autoDriveEnabled = HasCliFlag("-districtAutoDrive");
+                metricsCsvPath = ParseCliString("-districtMetricsCsv");
+                if (!string.IsNullOrEmpty(metricsCsvPath))
+                    metricSamples = new List<FrameMetricSample>(4800);
+                StartProfilerRecorders();
+                if (autoDriveEnabled) InitAutoDriveRoute();
                 started = Time.realtimeSinceStartupAsDouble;
                 nextReport = started + 15d;
+                int configuredNpc = ParseCliInt("-districtNpcCount", 6, 1, 24);
                 Debug.Log("[ProceduralWorld] PLAYABLE COPY READY: " + sourceScene + "; " + expectedRoads +
-                    " roads, player " + spawnRoad + ", target 6 NPCs; through-route roads " +
-                    session.Spawner.DistrictPreviewThroughRoadCount + "; graphics " +
+                    " roads, player " + spawnRoad + ", target " + configuredNpc + " NPCs, autoDrive=" + autoDriveEnabled +
+                    "; through-route roads " + session.Spawner.DistrictPreviewThroughRoadCount + "; graphics " +
                     SystemInfo.graphicsDeviceType + " (" + SystemInfo.graphicsDeviceName + "); Full Generate locked.");
             }
             catch (Exception ex)
@@ -2234,11 +2362,39 @@ namespace DeliveryDriver.City
             }
         }
 
+        private void FixedUpdate()
+        {
+            if (session == null || !autoDriveEnabled || session.Controller == null || session.Player == null) return;
+            StepAutoDrive();
+        }
+
         private void Update()
         {
             if (session == null) return;
             double now = Time.realtimeSinceStartupAsDouble;
             double elapsed = now - started;
+
+            FrameTimingManager.CaptureFrameTimings();
+            uint ftCount = frameTimingsBuf != null ? FrameTimingManager.GetLatestTimings((uint)frameTimingsBuf.Length, frameTimingsBuf) : 0u;
+            float ftCpuMs = ftCount > 0u ? (float)frameTimingsBuf[0].cpuFrameTime : 0f;
+            float ftGpuMs = ftCount > 0u ? (float)frameTimingsBuf[0].gpuFrameTime : 0f;
+            float mainMs = ReadRecorderMs(recMainThread);
+            float renderMs = ReadRecorderMs(recRenderThread);
+            float physProcMs = ReadRecorderMs(recPhysProc);
+            float physSimMs = ReadRecorderMs(recPhysSim);
+            long gcBytes = recGcAlloc.Valid && recGcAlloc.Count > 0 ? recGcAlloc.LastValue : 0;
+            long drawCalls = recDrawCalls.Valid && recDrawCalls.Count > 0 ? recDrawCalls.LastValue : 0;
+            long batches = recBatches.Valid && recBatches.Count > 0 ? recBatches.LastValue : 0;
+            long setPass = recSetPass.Valid && recSetPass.Count > 0 ? recSetPass.LastValue : 0;
+            long totalMem = recTotalMem.Valid && recTotalMem.Count > 0 ? recTotalMem.LastValue : 0;
+
+            if (sceneCountSampleCountdown <= 0)
+            {
+                sceneCountSampleCountdown = 60;
+                SampleActiveSceneCounts();
+            }
+            else sceneCountSampleCountdown--;
+
             if (elapsed >= 5d && frameBins != null)
             {
                 float ms = Time.unscaledDeltaTime * 1000f;
@@ -2255,6 +2411,57 @@ namespace DeliveryDriver.City
                     if (bin < FrameBinCount) frameBins[bin]++;
                     else frameOverflow.Add(ms);
                 }
+
+                if (ftCount > 0u && float.IsFinite(ftGpuMs) && ftGpuMs > 0f)
+                {
+                    gpuPostWarmupSamples++;
+                    gpuPostWarmupSumMs += ftGpuMs;
+                    if (ftGpuMs > gpuPostWarmupMaxMs) gpuPostWarmupMaxMs = ftGpuMs;
+                    if (ftGpuMs > 33.33f) gpuSlow33++;
+                    if (ftGpuMs > 50f) gpuSlow50++;
+                    if (ftGpuMs > 100f) gpuSlow100++;
+                    int gbin = (int)(ftGpuMs * 10f + .5f);
+                    if (gbin < 0) gbin = 0;
+                    if (gbin < FrameBinCount) gpuBins[gbin]++;
+                    else gpuOverflow.Add(ftGpuMs);
+                }
+
+                profilerSamplesCount++;
+                mainThreadSumMs += mainMs;
+                renderThreadSumMs += renderMs;
+                physProcSumMs += physProcMs;
+                physSimSumMs += physSimMs;
+                if (physProcMs > physProcMaxMs) physProcMaxMs = physProcMs;
+                if (physSimMs > physSimMaxMs) physSimMaxMs = physSimMs;
+                totalGcAllocBytes += gcBytes;
+                drawCallsSum += drawCalls;
+                batchesSum += batches;
+                if (totalMem > memUsedPeakBytes) memUsedPeakBytes = totalMem;
+
+                if (metricSamples != null)
+                {
+                    metricSamples.Add(new FrameMetricSample
+                    {
+                        elapsedSec = (float)elapsed,
+                        dtMs = ms,
+                        ftCpuMs = ftCpuMs,
+                        ftGpuMs = ftGpuMs,
+                        mainMs = mainMs,
+                        renderMs = renderMs,
+                        physProcMs = physProcMs,
+                        physSimMs = physSimMs,
+                        gcAllocBytes = gcBytes,
+                        drawCalls = drawCalls,
+                        batches = batches,
+                        setPass = setPass,
+                        totalUsedMb = totalMem / (1024f * 1024f),
+                        activeNpcs = session.Spawner != null ? session.Spawner.ActiveNpcCount : 0,
+                        npcContacts = NpcCarAgent.DistrictPreviewNpcContacts,
+                        playerContacts = NpcCarAgent.DistrictPreviewPlayerContacts,
+                        activeRenderers = cachedActiveRenderers,
+                        activeColliders = cachedActiveColliders
+                    });
+                }
             }
             if (autoQuitSeconds > 0d && !autoQuitTriggered && elapsed >= autoQuitSeconds)
             {
@@ -2266,6 +2473,164 @@ namespace DeliveryDriver.City
             if (now < nextReport) return;
             nextReport = now + 15d;
             Report("LIVE");
+        }
+
+        private void StartProfilerRecorders()
+        {
+            recMainThread = ProfilerRecorder.StartNew(ProfilerCategory.Internal, "Main Thread", 15);
+            recRenderThread = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Render Thread", 15);
+            recPhysProc = ProfilerRecorder.StartNew(ProfilerCategory.Physics, "Physics.Processing", 15);
+            recPhysSim = ProfilerRecorder.StartNew(ProfilerCategory.Physics, "Physics.Simulate", 15);
+            recGcAlloc = ProfilerRecorder.StartNew(ProfilerCategory.Memory, "GC Allocated In Frame", 15);
+            recDrawCalls = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count", 15);
+            recBatches = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Batches Count", 15);
+            recSetPass = ProfilerRecorder.StartNew(ProfilerCategory.Render, "SetPass Calls Count", 15);
+            recTotalMem = ProfilerRecorder.StartNew(ProfilerCategory.Memory, "Total Used Memory", 15);
+        }
+
+        private void DisposeProfilerRecorders()
+        {
+            if (recMainThread.Valid) recMainThread.Dispose();
+            if (recRenderThread.Valid) recRenderThread.Dispose();
+            if (recPhysProc.Valid) recPhysProc.Dispose();
+            if (recPhysSim.Valid) recPhysSim.Dispose();
+            if (recGcAlloc.Valid) recGcAlloc.Dispose();
+            if (recDrawCalls.Valid) recDrawCalls.Dispose();
+            if (recBatches.Valid) recBatches.Dispose();
+            if (recSetPass.Valid) recSetPass.Dispose();
+            if (recTotalMem.Valid) recTotalMem.Dispose();
+        }
+
+        private static float ReadRecorderMs(ProfilerRecorder r) =>
+            r.Valid && r.Count > 0 ? r.LastValue * 1e-6f : 0f;
+
+        private void SampleActiveSceneCounts()
+        {
+            var renderers = FindObjectsByType<Renderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            int rCount = 0;
+            for (int i = 0; i < renderers.Length; i++)
+                if (renderers[i] != null && renderers[i].enabled) rCount++;
+            cachedActiveRenderers = rCount;
+
+            var colliders = FindObjectsByType<Collider>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            int cCount = 0;
+            for (int i = 0; i < colliders.Length; i++)
+                if (colliders[i] != null && colliders[i].enabled) cCount++;
+            cachedActiveColliders = cCount;
+        }
+
+        private void InitAutoDriveRoute()
+        {
+            if (RoadNetworkManager.Instance == null || session == null || session.Player == null) return;
+            var best = RoadNetworkManager.Instance.GetClosestRoadPoint(session.Player.position);
+            autoDriveRoad = best.road;
+            autoDriveT = best.t;
+            if (autoDriveRoad != null)
+            {
+                Vector3 tangent = autoDriveRoad.GetTangent(autoDriveT);
+                autoDriveForward = Vector3.Dot(tangent, session.Player.transform.forward) >= 0f;
+            }
+        }
+
+        private void StepAutoDrive()
+        {
+            if (autoDriveRoad == null) InitAutoDriveRoute();
+            if (autoDriveRoad == null) return;
+
+            Rigidbody rb = session.Player;
+            Vector3 pos = rb.position;
+            float totalLen = Mathf.Max(1f, autoDriveRoad.GetTotalLength());
+            autoDriveT = autoDriveRoad.GetClosestT(pos);
+            float station = autoDriveRoad.TToDistance(autoDriveT);
+            float remaining = autoDriveForward ? totalLen - station : station;
+
+            // Advance seamlessly across connected through-road at junction
+            if (remaining < 9f)
+            {
+                RoadIntersection exitNode = autoDriveForward ? autoDriveRoad.endIntersection : autoDriveRoad.startIntersection;
+                if (exitNode != null && exitNode.connectedRoads != null)
+                {
+                    Vector3 curDir = autoDriveRoad.GetTangent(autoDriveForward ? 0.95f : 0.05f) * (autoDriveForward ? 1f : -1f);
+                    curDir.y = 0f;
+                    curDir.Normalize();
+                    SplineRoad bestNext = null;
+                    bool bestNextFwd = true;
+                    float bestScore = float.NegativeInfinity;
+                    for (int i = 0; i < exitNode.connectedRoads.Count; i++)
+                    {
+                        SplineRoad cand = exitNode.connectedRoads[i];
+                        if (cand == null || cand == autoDriveRoad || !cand.IsUsable) continue;
+                        if (session.Spawner != null && !session.Spawner.IsDistrictPreviewThroughRoad(cand)) continue;
+                        bool candFwd = cand.startIntersection == exitNode;
+                        if (!candFwd && cand.endIntersection != exitNode) continue;
+                        Vector3 candDir = cand.GetTangent(candFwd ? 0.05f : 0.95f) * (candFwd ? 1f : -1f);
+                        candDir.y = 0f;
+                        candDir.Normalize();
+                        float align = Vector3.Dot(curDir, candDir);
+                        if (align > bestScore)
+                        {
+                            bestScore = align;
+                            bestNext = cand;
+                            bestNextFwd = candFwd;
+                        }
+                    }
+                    if (bestNext != null && remaining < 6f)
+                    {
+                        autoDriveRoad = bestNext;
+                        autoDriveForward = bestNextFwd;
+                        totalLen = Mathf.Max(1f, autoDriveRoad.GetTotalLength());
+                        autoDriveT = autoDriveForward ? 0.02f : 0.98f;
+                        station = autoDriveRoad.TToDistance(autoDriveT);
+                        remaining = autoDriveForward ? totalLen - station : station;
+                    }
+                }
+            }
+
+            float lookStation = autoDriveForward
+                ? Mathf.Min(totalLen - 0.5f, station + 10f)
+                : Mathf.Max(0.5f, station - 10f);
+            Vector3 lookPos = autoDriveRoad.GetLanePosition(autoDriveRoad.DistanceToT(lookStation), autoDriveForward);
+            Vector3 toTarget = lookPos - pos;
+            toTarget.y = 0f;
+            Vector3 fwd = rb.transform.forward;
+            fwd.y = 0f;
+            float angleDeg = Vector3.SignedAngle(fwd.normalized, toTarget.normalized, Vector3.up);
+            float steer = Mathf.Clamp(angleDeg / 28f, -1f, 1f);
+
+            float targetKmh = (Mathf.Abs(angleDeg) > 12f || remaining < 18f) ? 16f : 27f;
+
+            // Yield cleanly for any NPC vehicle directly ahead in path or inside junction
+            if (session.Spawner != null)
+            {
+                autoDriveNpcScratch.Clear();
+                var active = session.Spawner.DistrictPreviewActiveNpcs;
+                float minLeadDist = float.PositiveInfinity;
+                for (int i = 0; i < active.Count; i++)
+                {
+                    GameObject npcGo = active[i];
+                    if (npcGo == null || !npcGo.activeInHierarchy) continue;
+                    Vector3 delta = npcGo.transform.position - pos;
+                    if (Mathf.Abs(delta.y) > 3f) continue;
+                    delta.y = 0f;
+                    float d = delta.magnitude;
+                    if (d > 22f || d < 0.1f) continue;
+                    float aheadDot = Vector3.Dot(fwd.normalized, delta / d);
+                    if (aheadDot > 0.65f) minLeadDist = Mathf.Min(minLeadDist, d);
+                }
+                if (minLeadDist < 10.5f) targetKmh = 0f;
+                else if (minLeadDist < 17f) targetKmh = Mathf.Min(targetKmh, 12f);
+            }
+
+            float speedKmh = rb.linearVelocity.magnitude * 3.6f;
+            float throttleOrBrake;
+            if (targetKmh <= 0.1f)
+                throttleOrBrake = speedKmh > 0.4f ? -1f : 0f;
+            else if (speedKmh > targetKmh + 2.5f)
+                throttleOrBrake = -0.55f;
+            else
+                throttleOrBrake = Mathf.Clamp01((targetKmh - speedKmh) / 6f);
+
+            session.Controller.SetDistrictPreviewDriveInput(steer, throttleOrBrake, targetKmh <= 0.1f && speedKmh < 0.8f);
         }
 
         private static void LogDistrictSample(string message) =>
@@ -2294,10 +2659,52 @@ namespace DeliveryDriver.City
             session.Spawner.CopyDistrictPreviewActiveAgents(trafficReportAgents);
             double fixedAverage = NpcCarAgent.DistrictPreviewFixedSamples > 0 ?
                 NpcCarAgent.DistrictPreviewFixedTotalMs / NpcCarAgent.DistrictPreviewFixedSamples : 0d;
+            double planAvgMs = NpcCarAgent.DistrictPreviewJunctionPlanSamples > 0
+                ? NpcCarAgent.DistrictPreviewJunctionPlanTotalMs / NpcCarAgent.DistrictPreviewJunctionPlanSamples
+                : 0d;
+            float gpuAvgMs = gpuPostWarmupSamples > 0 ? (float)(gpuPostWarmupSumMs / gpuPostWarmupSamples) : 0f;
+            float gpuP95 = BinPercentile(gpuBins, gpuOverflow, gpuPostWarmupSamples, .95d);
+            float gpuP99 = BinPercentile(gpuBins, gpuOverflow, gpuPostWarmupSamples, .99d);
+            double mainAvg = profilerSamplesCount > 0 ? mainThreadSumMs / profilerSamplesCount : 0d;
+            double renderAvg = profilerSamplesCount > 0 ? renderThreadSumMs / profilerSamplesCount : 0d;
+            double physProcAvg = profilerSamplesCount > 0 ? physProcSumMs / profilerSamplesCount : 0d;
+            double physSimAvg = profilerSamplesCount > 0 ? physSimSumMs / profilerSamplesCount : 0d;
+            double drawAvg = profilerSamplesCount > 0 ? (double)drawCallsSum / profilerSamplesCount : 0d;
+            double batchAvg = profilerSamplesCount > 0 ? (double)batchesSum / profilerSamplesCount : 0d;
+            float peakMemMb = memUsedPeakBytes / (1024f * 1024f);
+            float npcWaitSum = 0f, npcWaitMax = 0f, npcStopMax = 0f;
+            for (int i = 0; i < trafficReportAgents.Count; i++)
+            {
+                var a = trafficReportAgents[i];
+                if (a == null) continue;
+                npcWaitSum += a.DistrictPreviewJunctionWaitSeconds;
+                npcWaitMax = Mathf.Max(npcWaitMax, a.DistrictPreviewJunctionWaitSeconds);
+                npcStopMax = Mathf.Max(npcStopMax, a.DistrictPreviewLongestStopSeconds);
+            }
+            float npcWaitAvg = trafficReportAgents.Count > 0 ? npcWaitSum / trafficReportAgents.Count : 0f;
+
             LogDistrictSample("[ProceduralWorld] TRAFFIC " + label + ": active controllers " +
                 trafficReportAgents.Count + ", predictive brakes " + NpcCarAgent.DistrictPreviewPredictiveBrakeSteps +
+                ", connectorCompletions " + NpcCarAgent.DistrictPreviewConnectorCompletions +
+                ", seqGrants/Rejects " + NpcCarAgent.DistrictPreviewSequentialGrants + "/" + NpcCarAgent.DistrictPreviewSequentialRejects +
+                ", junctionPlanSamples " + NpcCarAgent.DistrictPreviewJunctionPlanSamples + " avg/max " +
+                planAvgMs.ToString("F3") + "/" + NpcCarAgent.DistrictPreviewJunctionPlanMaxMs.ToString("F3") + "ms" +
+                ", npcWait avg/max " + npcWaitAvg.ToString("F2") + "/" + npcWaitMax.ToString("F2") + "s" +
+                ", maxStop " + npcStopMax.ToString("F2") + "s" +
                 ", NPC fixed avg/max " + fixedAverage.ToString("F3") + "/" +
                 NpcCarAgent.DistrictPreviewFixedMaxMs.ToString("F3") + "ms");
+            LogDistrictSample("[ProceduralWorld] TELEMETRY " + label +
+                ": gpuSamples " + gpuPostWarmupSamples + " gpuAvg/p95/p99/max " +
+                gpuAvgMs.ToString("F2") + "/" + gpuP95.ToString("F2") + "/" + gpuP99.ToString("F2") + "/" + gpuPostWarmupMaxMs.ToString("F2") + "ms" +
+                ", gpuSlow>33/50/100 " + gpuSlow33 + "/" + gpuSlow50 + "/" + gpuSlow100 +
+                ", mainAvg " + mainAvg.ToString("F2") + "ms, renderAvg " + renderAvg.ToString("F2") + "ms" +
+                ", physProc avg/max " + physProcAvg.ToString("F2") + "/" + physProcMaxMs.ToString("F2") + "ms" +
+                ", physSim avg/max " + physSimAvg.ToString("F2") + "/" + physSimMaxMs.ToString("F2") + "ms" +
+                ", gcAllocTotalBytes " + totalGcAllocBytes +
+                ", drawAvg " + drawAvg.ToString("F1") + ", batchAvg " + batchAvg.ToString("F1") +
+                ", activeRenderers/Colliders " + cachedActiveRenderers + "/" + cachedActiveColliders +
+                ", peakUsedMemMB " + peakMemMb.ToString("F1") +
+                ", spawnerSpawned/Despawned " + session.Spawner.DistrictPreviewSpawnedCount + "/" + session.Spawner.DistrictPreviewDespawnedCount);
             foreach (var agent in trafficReportAgents)
                 LogDistrictSample("[ProceduralWorld] TRAFFIC AGENT " + label + ": " + agent.DistrictPreviewTrafficSummary());
         }
@@ -2311,11 +2718,42 @@ namespace DeliveryDriver.City
             try
             {
                 if (!summaryWritten) { summaryWritten = true; Report("SESSION SUMMARY"); }
+                WriteMetricsCsv();
             }
             finally
             {
+                if (session != null && session.Controller != null)
+                    session.Controller.ClearDistrictPreviewDriveInput();
+                DisposeProfilerRecorders();
                 Application.targetFrameRate = priorRate;
                 ownsRate = false;
+            }
+        }
+
+        private void WriteMetricsCsv()
+        {
+            if (string.IsNullOrEmpty(metricsCsvPath) || metricSamples == null) return;
+            try
+            {
+                string dir = Path.GetDirectoryName(metricsCsvPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                using var sw = new StreamWriter(metricsCsvPath, false);
+                sw.WriteLine("elapsed_s,dt_ms,ft_cpu_ms,ft_gpu_ms,main_ms,render_ms,phys_proc_ms,phys_sim_ms,gc_alloc_bytes,draw_calls,batches,setpass,used_mem_mb,active_npcs,npc_contacts,player_contacts,active_renderers,active_colliders");
+                for (int i = 0; i < metricSamples.Count; i++)
+                {
+                    var s = metricSamples[i];
+                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                        "{0:F3},{1:F3},{2:F3},{3:F3},{4:F3},{5:F3},{6:F3},{7:F3},{8},{9},{10},{11},{12:F2},{13},{14},{15},{16},{17}",
+                        s.elapsedSec, s.dtMs, s.ftCpuMs, s.ftGpuMs, s.mainMs, s.renderMs,
+                        s.physProcMs, s.physSimMs, s.gcAllocBytes, s.drawCalls, s.batches, s.setPass,
+                        s.totalUsedMb, s.activeNpcs, s.npcContacts, s.playerContacts,
+                        s.activeRenderers, s.activeColliders));
+                }
+                LogDistrictSample("[ProceduralWorld] CSV WRITTEN: " + metricsCsvPath + " (" + metricSamples.Count + " post-warmup frames)");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[ProceduralWorld] Failed writing metrics CSV: " + ex.Message);
             }
         }
     }
