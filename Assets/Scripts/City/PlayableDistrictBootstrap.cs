@@ -2049,7 +2049,7 @@ namespace DeliveryDriver.City
         }
 #endif
         private int priorRate;
-        private bool ownsRate;
+        private bool ownsRate, priorRunInBackground;
         private bool summaryWritten;
         private double started, nextReport, autoQuitSeconds;
         private bool autoQuitTriggered;
@@ -2341,6 +2341,11 @@ namespace DeliveryDriver.City
                 sceneCountSampleCountdown = 0;
                 autoQuitSeconds = ParseAutoQuitSeconds();
                 autoQuitTriggered = false;
+                if (autoQuitSeconds > 0d)
+                {
+                    priorRunInBackground = Application.runInBackground;
+                    Application.runInBackground = true;
+                }
                 autoDriveEnabled = HasCliFlag("-districtAutoDrive");
                 metricsCsvPath = ParseCliString("-districtMetricsCsv");
                 if (!string.IsNullOrEmpty(metricsCsvPath))
@@ -2379,7 +2384,9 @@ namespace DeliveryDriver.City
             float ftCpuMs = ftCount > 0u ? (float)frameTimingsBuf[0].cpuFrameTime : 0f;
             float ftGpuMs = ftCount > 0u ? (float)frameTimingsBuf[0].gpuFrameTime : 0f;
             float mainMs = ReadRecorderMs(recMainThread);
+            if (ftCount > 0u && mainMs <= 0f) mainMs = (float)frameTimingsBuf[0].cpuMainThreadFrameTime;
             float renderMs = ReadRecorderMs(recRenderThread);
+            if (ftCount > 0u && renderMs <= 0f) renderMs = (float)frameTimingsBuf[0].cpuRenderThreadFrameTime;
             float physProcMs = ReadRecorderMs(recPhysProc);
             float physSimMs = ReadRecorderMs(recPhysSim);
             long gcBytes = recGcAlloc.Valid && recGcAlloc.Count > 0 ? recGcAlloc.LastValue : 0;
@@ -2725,6 +2732,7 @@ namespace DeliveryDriver.City
                 if (session != null && session.Controller != null)
                     session.Controller.ClearDistrictPreviewDriveInput();
                 DisposeProfilerRecorders();
+                if (autoQuitSeconds > 0d) Application.runInBackground = priorRunInBackground;
                 Application.targetFrameRate = priorRate;
                 ownsRate = false;
             }
