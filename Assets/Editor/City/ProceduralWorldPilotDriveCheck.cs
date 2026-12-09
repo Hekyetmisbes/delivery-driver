@@ -340,10 +340,13 @@ namespace DeliveryDriver.EditorTools
             var scene=SceneManager.GetActiveScene();
             if(PilotManualDriveWindow.HasLiveSession)
                 throw new InvalidOperationException("Close the active pilot manual drive session first.");
+            bool isGeneratedWide = scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Generator_Wide_", StringComparison.Ordinal) &&
+                scene.name.StartsWith("GeneratedDistrictPilot_", StringComparison.Ordinal);
             if(EditorApplication.isPlayingOrWillChangePlaymode||EditorApplication.isCompiling||
-                SceneManager.sceneCount!=1||scene.isDirty||!scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_",StringComparison.Ordinal)||
-                (wide?(!scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal)&&!scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal)):scene.name!="PhysicalPilot"))
-                throw new InvalidOperationException(wide?"Open only the clean saved audited MixedUsePilot or verified RoadRepairPilot in Edit Mode.":"Open only a saved, unchanged V7.4 building pilot scene in Edit Mode.");
+                SceneManager.sceneCount!=1||scene.isDirty||
+                (!isGeneratedWide && !scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_",StringComparison.Ordinal))||
+                (wide?(!isGeneratedWide && !scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal)&&!scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal)):scene.name!="PhysicalPilot"))
+                throw new InvalidOperationException(wide?"Open only the clean saved audited MixedUsePilot, RoadRepairPilot, or GeneratedDistrictPilot in Edit Mode.":"Open only a saved, unchanged V7.4 building pilot scene in Edit Mode.");
             Action verifyEvidence=wide?ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(scene):null;
             if(wide&&verifyEvidence==null)return;
             string reportPath=Path.Combine(Path.GetDirectoryName(scene.path),"PilotReport.txt");

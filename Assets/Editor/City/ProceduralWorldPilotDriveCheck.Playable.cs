@@ -51,6 +51,17 @@ namespace DeliveryDriver.EditorTools
             EditorApplication.playModeStateChanged+=OnPlayableDistrictState;
         }
 
+        internal static bool IsAuditedDistrictSourceScene(Scene scene) =>
+            scene.IsValid() && scene.isLoaded &&
+            (scene.name.StartsWith("RoadRepairPilot_", StringComparison.Ordinal) ||
+             scene.name.StartsWith("GeneratedDistrictPilot_", StringComparison.Ordinal));
+
+        internal static bool IsPlayableDistrictCopyScene(Scene scene) =>
+            scene.IsValid() && scene.isLoaded &&
+            (scene.name.StartsWith("PlayableDistrict_RoadRepairPilot_", StringComparison.Ordinal) ||
+             scene.name.StartsWith("PlayableDistrict_GeneratedDistrictPilot_", StringComparison.Ordinal)) &&
+            scene.path.StartsWith("Assets/ProceduralPilotTests/", StringComparison.Ordinal);
+
         [MenuItem(PlayableMenu,true)]
         private static bool CanPlayDistrict()=>CanRun()&&!PilotManualDriveWindow.HasLiveSession;
 
@@ -61,8 +72,8 @@ namespace DeliveryDriver.EditorTools
             {
                 var scene=SceneManager.GetActiveScene();
                 if(!CanPlayDistrict()||SceneManager.sceneCount!=1||scene.isDirty||
-                    !scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
-                    throw new InvalidOperationException("Open only the clean audited RoadRepairPilot scene.");
+                    !IsAuditedDistrictSourceScene(scene))
+                    throw new InvalidOperationException("Open only the clean audited RoadRepairPilot or GeneratedDistrictPilot scene.");
                 var verify=ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(scene);
                 if(verify==null)throw new InvalidOperationException("Missing district evidence.");
                 verify();
@@ -181,13 +192,13 @@ namespace DeliveryDriver.EditorTools
         {
             var scene=SceneManager.GetActiveScene();
             return CanPlayDistrict()&&SceneManager.sceneCount==1&&!scene.isDirty&&
-                scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal);
+                IsAuditedDistrictSourceScene(scene);
         }
 
         internal static string ExportPlayableDistrict()
         {
             if(!CanExportPlayableDistrict())
-                throw new InvalidOperationException("Open only the clean audited RoadRepairPilot scene.");
+                throw new InvalidOperationException("Open only the clean audited RoadRepairPilot or GeneratedDistrictPilot scene.");
             var source=SceneManager.GetActiveScene();
             string sourcePath=source.path;
             var verify=ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(source);
@@ -251,9 +262,7 @@ namespace DeliveryDriver.EditorTools
         {
             var scene=SceneManager.GetActiveScene();
             return CanPlayDistrict()&&!BuildPipeline.isBuildingPlayer&&SceneManager.sceneCount==1&&
-                scene.IsValid()&&scene.isLoaded&&!scene.isDirty&&
-                scene.name.StartsWith("PlayableDistrict_RoadRepairPilot_",StringComparison.Ordinal)&&
-                scene.path.StartsWith("Assets/ProceduralPilotTests/",StringComparison.Ordinal);
+                !scene.isDirty&&IsPlayableDistrictCopyScene(scene);
         }
 
         private static string BuildSceneListSignature()
@@ -287,7 +296,8 @@ namespace DeliveryDriver.EditorTools
                 !root.activeInHierarchy||player==null||npc==null||
                 AssetDatabase.GetAssetPath(player)!=PrefabPath||AssetDatabase.GetAssetPath(npc)!=PreviewNpcPrefab||
                 string.IsNullOrEmpty(source)||!source.StartsWith("Assets/ProceduralPilotTests/",StringComparison.Ordinal)||
-                !Path.GetFileNameWithoutExtension(source).StartsWith("RoadRepairPilot_",StringComparison.Ordinal)||
+                (!Path.GetFileNameWithoutExtension(source).StartsWith("RoadRepairPilot_",StringComparison.Ordinal)&&
+                 !Path.GetFileNameWithoutExtension(source).StartsWith("GeneratedDistrictPilot_",StringComparison.Ordinal))||
                 AssetDatabase.LoadAssetAtPath<SceneAsset>(source)==null||roads<3||asphalt<roads)
                 throw new InvalidOperationException("Exported district source or prefab metadata is invalid.");
             var visuals=root.transform.Find("Roads and junction visuals");
@@ -552,8 +562,7 @@ namespace DeliveryDriver.EditorTools
                 report.summary.platform != BuildTarget.StandaloneWindows64 ||
                 !string.Equals(Path.GetFullPath(report.summary.outputPath), Path.GetFullPath(expected),
                     StringComparison.OrdinalIgnoreCase) ||
-                !scene.path.StartsWith("Assets/ProceduralPilotTests/", StringComparison.Ordinal) ||
-                !scene.name.StartsWith("PlayableDistrict_RoadRepairPilot_", StringComparison.Ordinal)) return;
+                !ProceduralWorldPilotDriveCheck.IsPlayableDistrictCopyScene(scene)) return;
             var entries = scene.GetRootGameObjects().SelectMany(o =>
                 o.GetComponentsInChildren<PlayableDistrictBootstrap>(true)).ToArray();
             if (entries.Length != 1 || !entries[0].isActiveAndEnabled)

@@ -270,11 +270,99 @@ namespace DeliveryDriver.EditorTools
         }
 
 
+        [Serializable]
+        internal sealed class GeneratorDistrictEvidence
+        {
+            public string scene, sceneSha256;
+            public string sourceAnchorsScene, sourceAnchorsSha256;
+            public string sourceDistrictScene, sourceDistrictSha256;
+            public string determinismRun1Sha256, determinismRun2Sha256;
+            public int roads, roadGraphNodes, multiArmJunctions, degreeTwoNodes, roadDeadEnds;
+            public int buildings, props, accessMeshes;
+            public int asphaltColliders, curbColliders, enabledColliderCount, rendererCount;
+            public int validatorRays;
+            public float validatorMaxYError, roadLength;
+            public string limitation;
+        }
+
+        internal static Action RequireGeneratedDistrictEvidence(Scene scene)
+        {
+            if (!scene.name.StartsWith("GeneratedDistrictPilot_", StringComparison.Ordinal) ||
+                !scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Generator_Wide_", StringComparison.Ordinal) ||
+                scene.isDirty)
+                throw new InvalidOperationException("Expected clean saved GeneratedDistrictPilot scene.");
+            string dir = Path.GetDirectoryName(scene.path).Replace('\\', '/');
+            string evidencePath = dir + "/GeneratorDistrictEvidence.json";
+            if (!File.Exists(evidencePath))
+                throw new InvalidOperationException("Missing GeneratorDistrictEvidence.json for " + scene.path);
+            var ev = JsonUtility.FromJson<GeneratorDistrictEvidence>(File.ReadAllText(evidencePath));
+            if (ev == null || ev.scene != scene.path || ev.sceneSha256 != InfillHash(scene.path) ||
+                string.IsNullOrEmpty(ev.sourceAnchorsScene) || !File.Exists(ev.sourceAnchorsScene) ||
+                ev.sourceAnchorsSha256 != InfillHash(ev.sourceAnchorsScene) ||
+                string.IsNullOrEmpty(ev.sourceDistrictScene) || !File.Exists(ev.sourceDistrictScene) ||
+                ev.sourceDistrictSha256 != InfillHash(ev.sourceDistrictScene) ||
+                string.IsNullOrEmpty(ev.determinismRun1Sha256) || ev.determinismRun1Sha256 != ev.determinismRun2Sha256 ||
+                ev.roads < 3 || ev.roadGraphNodes < 3 || ev.multiArmJunctions < 1 || ev.buildings < 1 ||
+                ev.asphaltColliders < ev.roads || ev.curbColliders < ev.roads || ev.validatorRays < 1000)
+                throw new InvalidOperationException("Invalid or stale GeneratorDistrictEvidence.json.");
+
+            var root = scene.GetRootGameObjects().Single(o => o.name == "PW Physical Pilot - Neighborhood and Buildings");
+            var roads = root.GetComponentsInChildren<SplineRoad>(false);
+            if (roads.Length != ev.roads || roads.Any(r => !r.IsUsable || r.startIntersection == null || r.endIntersection == null))
+                throw new InvalidOperationException("Generated district road graph differs from evidence.");
+            var nodes = roads.SelectMany(r => new[] { r.startIntersection, r.endIntersection }).GroupBy(n => n).ToArray();
+            if (nodes.Length != ev.roadGraphNodes || nodes.Count(g => g.Count() >= 3) != ev.multiArmJunctions ||
+                nodes.Count(g => g.Count() == 2) != ev.degreeTwoNodes || nodes.Count(g => g.Count() == 1) != ev.roadDeadEnds ||
+                Mathf.Abs(roads.Sum(r => r.GetTotalLength()) - ev.roadLength) > .05f ||
+                root.GetComponentsInChildren<Collider>(false).Count(c => c.enabled) != ev.enabledColliderCount ||
+                root.GetComponentsInChildren<Renderer>(false).Count(r => r.enabled) != ev.rendererCount)
+                throw new InvalidOperationException("Generated district structural inventory differs from evidence.");
+
+            Transform visuals = root.transform.Find("Roads and junction visuals");
+            if (visuals == null) throw new InvalidOperationException("Missing road visuals.");
+            int asphaltCount = 0, curbCount = 0;
+            foreach (var col in visuals.GetComponentsInChildren<MeshCollider>(false))
+            {
+                if (!col.enabled || col.sharedMesh == null) continue;
+                var filter = col.GetComponent<MeshFilter>();
+                if (filter == null || filter.sharedMesh != col.sharedMesh)
+                    throw new InvalidOperationException("Mismatched render/collider mesh on " + col.name);
+                if (col.name == "Asphalt") asphaltCount++;
+                else if (col.name == "Sidewalks" || col.name == "SidewalkBase") curbCount++;
+            }
+            if (asphaltCount != ev.asphaltColliders || curbCount != ev.curbColliders)
+                throw new InvalidOperationException("Generated road/curb collider count differs from evidence.");
+
+            var files = new[] { scene.path, evidencePath, ev.sourceAnchorsScene, ev.sourceDistrictScene }
+                .Distinct().ToDictionary(x => x, x => InfillHash(x));
+            var assets = root.GetComponentsInChildren<MeshFilter>(false).Select(x => (UnityEngine.Object)x.sharedMesh)
+                .Concat(root.GetComponentsInChildren<MeshCollider>(false).Select(x => (UnityEngine.Object)x.sharedMesh))
+                .Concat(root.GetComponentsInChildren<TerrainCollider>(false).Select(x => (UnityEngine.Object)x.terrainData))
+                .Where(x => x != null).Distinct().ToArray();
+            if (assets.Any(x => !AssetDatabase.Contains(x) || EditorUtility.IsDirty(x)))
+                throw new InvalidOperationException("Generated district shared geometry must be persisted and clean.");
+
+            void Verify()
+            {
+                if (!scene.IsValid() || !scene.isLoaded || scene.isDirty || SceneManager.sceneCount != 1 || SceneManager.GetActiveScene() != scene ||
+                    files.Any(x => InfillHash(x.Key) != x.Value) || assets.Any(x => x == null || EditorUtility.IsDirty(x)))
+                    throw new InvalidOperationException("Generated district source, evidence or shared geometry changed.");
+            }
+            Verify();
+            Debug.Log("[ProceduralWorld] STAGE 12.17 GENERATED DISTRICT EVIDENCE READY: " + evidencePath +
+                "; roads " + ev.roads + ", multi-arm junctions " + ev.multiArmJunctions + ", buildings " + ev.buildings +
+                ", colliders " + ev.enabledColliderCount + ", determinism " + ev.determinismRun1Sha256.Substring(0, 12) +
+                ". Full Generate locked.");
+            return Verify;
+        }
+
         // V9.1 consumes the saved V9.0 proof; no re-audit or source mutation.
         // A matching scene hash is mandatory, and relevant input files are
         // protected for the whole isolated session.
         internal static Action RequireWideDriveEvidence(Scene scene)
         {
+            if (scene.name.StartsWith("GeneratedDistrictPilot_", StringComparison.Ordinal))
+                return RequireGeneratedDistrictEvidence(scene);
             bool repaired=scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal);
             if(!scene.path.StartsWith("Assets/ProceduralPilotTests/Istanbul_Buildings_Wide_",StringComparison.Ordinal)||
                 (!repaired&&!scene.name.StartsWith("MixedUsePilot_",StringComparison.Ordinal))||scene.isDirty)

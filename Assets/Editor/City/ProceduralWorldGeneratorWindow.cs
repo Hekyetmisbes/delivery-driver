@@ -88,7 +88,7 @@ namespace DeliveryDriver.EditorTools
             scroll = EditorGUILayout.BeginScrollView(scroll);
             EditorGUILayout.LabelField("Procedural World Generator V7.2 - Local Optimization Preview", EditorStyles.boldLabel);
             EditorGUILayout.HelpBox("Layout preview does not modify scene, mesh or terrain assets. Full generation remains locked.", MessageType.Info);
-            if(SceneManager.GetActiveScene().name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
+            if(ProceduralWorldPilotDriveCheck.IsAuditedDistrictSourceScene(SceneManager.GetActiveScene()))
             {
                 EditorGUILayout.LabelField("Audited district to gameplay",EditorStyles.boldLabel);
                 EditorGUILayout.HelpBox("Create a separate playable scene from the clean audited district. Normal Play uses the same native player, camera and traffic as Play Istanbul District. Source assets and build scene list stay unchanged; runtime acceptance remains open.",MessageType.Info);
@@ -96,7 +96,7 @@ namespace DeliveryDriver.EditorTools
                     if(GUILayout.Button("Create Playable District Copy",GUILayout.Height(32f)))
                         Run(()=>SetStatus("Playable copy opened: "+ProceduralWorldPilotDriveCheck.ExportPlayableDistrict(),MessageType.Info));
             }
-            if(SceneManager.GetActiveScene().name.StartsWith("PlayableDistrict_RoadRepairPilot_",StringComparison.Ordinal))
+            if(ProceduralWorldPilotDriveCheck.IsPlayableDistrictCopyScene(SceneManager.GetActiveScene()))
             {
                 EditorGUILayout.LabelField("Playable district Windows build",EditorStyles.boldLabel);
                 EditorGUILayout.HelpBox("Build only this saved copy as a Windows x64 development player. The production scene list is preserved; the build uses a separate product identity for test saves. No automatic launch.",MessageType.Info);

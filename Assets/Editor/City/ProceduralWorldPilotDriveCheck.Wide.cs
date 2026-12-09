@@ -62,8 +62,8 @@ namespace DeliveryDriver.EditorTools
         {
             var scene=SceneManager.GetActiveScene();
             if(!CanAuditWideTraffic()||SceneManager.sceneCount!=1||scene.isDirty||
-                !scene.name.StartsWith("RoadRepairPilot_",StringComparison.Ordinal))
-                throw new InvalidOperationException("Open only the clean verified wide RoadRepairPilot in Edit Mode.");
+                !IsAuditedDistrictSourceScene(scene))
+                throw new InvalidOperationException("Open only the clean verified wide RoadRepairPilot or GeneratedDistrictPilot in Edit Mode.");
             Action verify=ProceduralWorldGeneratorWindow.RequireWideDriveEvidence(scene);
             if(verify==null)throw new InvalidOperationException("Missing wide drive evidence.");
             verify();
